@@ -268,10 +268,38 @@ fn paths(v: &BTreeSet<StorePath>) -> Value {
 mod tests {
     use super::*;
     use rstest::rstest;
+    use std::collections::BTreeMap;
 
     fn json_of(aterm: &str, name: &str) -> String {
         let drv = Derivation::parse(aterm.as_bytes(), name).unwrap();
         derivation(&drv).unwrap().to_string()
+    }
+
+    #[test]
+    fn dynamic_inputs_preserve_every_layer_and_static_outputs() {
+        let leaf = InputNode::of(BTreeSet::from(["bin".into(), "dev".into()]));
+        let nested = InputNode {
+            outputs: BTreeSet::from(["log".into()]),
+            children: BTreeMap::from([("drv".into(), leaf)]),
+        };
+        let root = InputNode {
+            outputs: BTreeSet::from(["out".into()]),
+            children: BTreeMap::from([("generated".into(), nested)]),
+        };
+        assert_eq!(
+            input_drv(&root),
+            serde_json::json!({
+                "outputs": ["out"],
+                "dynamicOutputs": {
+                    "generated": {
+                        "outputs": ["log"],
+                        "dynamicOutputs": {
+                            "drv": {"outputs": ["bin", "dev"], "dynamicOutputs": {}}
+                        }
+                    }
+                }
+            })
+        );
     }
 
     #[rstest]
