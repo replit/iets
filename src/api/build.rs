@@ -19,6 +19,7 @@ use crate::provenance::Provenance;
 use crate::remote::plan;
 use crate::remote::worker::Missing;
 use crate::settings;
+pub use crate::store::derived::DerivedPath;
 use crate::store::locate::locate_in_store;
 use crate::store::path::StorePath;
 use crate::store::source::SourceOrigin;
@@ -34,23 +35,23 @@ use crate::store::drv::Derivation;
 /// One derivation and one of its outputs a command asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Root {
-    pub drv: StorePath,
+    pub drv: DerivedPath,
     pub output: String,
 }
 
 impl Root {
     pub fn paths(roots: &[Root]) -> Vec<StorePath> {
-        roots.iter().map(|r| r.drv.clone()).collect()
+        roots.iter().map(|r| r.drv.root.clone()).collect()
     }
 }
 
 /// Wanted outputs per derivation in first-seen order. Each root adds its context
 /// output to the command-line selections. With no flags a bare root wants all
 /// outputs, including when another root names one output of the same drv.
-pub fn root_outputs(
-    roots: &[(StorePath, Option<String>)],
+pub fn root_outputs<P: Clone + Eq + std::hash::Hash>(
+    roots: &[(P, Option<String>)],
     wanted: &[String],
-) -> Vec<(StorePath, Vec<String>)> {
+) -> Vec<(P, Vec<String>)> {
     let mut indices = HashMap::new();
     let mut targets = Vec::new();
     for (drv, output) in roots {

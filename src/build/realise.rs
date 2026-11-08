@@ -843,7 +843,7 @@ impl Build for Store {
         let sub = submit(&mut self.d, &mut self.up, &drvs);
         for o in &sub.outcomes {
             if drvs.contains(&o.drv) {
-                self.built.insert(o.drv.clone(), verdict_of(o));
+                self.built.insert(o.drv.root.clone(), verdict_of(o));
             }
         }
         let mut lost = sub.lost;
@@ -1440,7 +1440,7 @@ mod tests {
     fn a_skipped_target_is_unreachable() {
         let outcome = |success, skipped| Outcome {
             attr: "a".into(),
-            drv: path("a"),
+            drv: path("a").into(),
             success,
             skipped,
             reason: Some("an earlier build in the batch failed".into()),
