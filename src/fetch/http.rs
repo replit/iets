@@ -303,6 +303,28 @@ fn drain(
     }
 }
 
+/// One body for [`Compression::reader`] and [`Compression::send_reader`]: each
+/// decoder is `Send` exactly when its input is.
+macro_rules! decoder {
+    ($method:expr, $input:expr) => {{
+        let input = $input;
+        Ok(match $method {
+            Compression::None => input,
+            Compression::Brotli => Box::new(brotli_decompressor::Decompressor::new(input, 8192)),
+            Compression::Bzip2 => Box::new(bzip2::read::MultiBzDecoder::new(input)),
+            Compression::Gzip => Box::new(MultiGz {
+                at: flate2::bufread::GzDecoder::new(BufReader::new(input)),
+            }),
+            Compression::Lz4 => Box::new(Lz4Frames(lz4_flex::frame::FrameDecoder::new(
+                BufReader::new(input),
+            ))),
+            Compression::Lzip => Box::new(lzma_rust2::LzipReader::new(input)),
+            Compression::Xz => Box::new(lzma_rust2::XzReader::new(input, true)),
+            Compression::Zstd => Box::new(zstd::stream::read::Decoder::new(input)?),
+        })
+    }};
+}
+
 /// The compression methods available to archive and binary cache readers.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Compression {
@@ -351,20 +373,16 @@ impl Compression {
     }
 
     pub(crate) fn reader<'a>(self, input: Box<dyn Read + 'a>) -> io::Result<Box<dyn Read + 'a>> {
-        Ok(match self {
-            Self::None => input,
-            Self::Brotli => Box::new(brotli_decompressor::Decompressor::new(input, 8192)),
-            Self::Bzip2 => Box::new(bzip2::read::MultiBzDecoder::new(input)),
-            Self::Gzip => Box::new(MultiGz {
-                at: flate2::bufread::GzDecoder::new(BufReader::new(input)),
-            }),
-            Self::Lz4 => Box::new(Lz4Frames(lz4_flex::frame::FrameDecoder::new(
-                BufReader::new(input),
-            ))),
-            Self::Lzip => Box::new(lzma_rust2::LzipReader::new(input)),
-            Self::Xz => Box::new(lzma_rust2::XzReader::new(input, true)),
-            Self::Zstd => Box::new(zstd::stream::read::Decoder::new(input)?),
-        })
+        decoder!(self, input)
+    }
+
+    /// [`Compression::reader`] for a stream another thread consumes, such as a
+    /// store upload whose sender runs beside the daemon's log reader.
+    pub(crate) fn send_reader<'a>(
+        self,
+        input: Box<dyn Read + Send + 'a>,
+    ) -> io::Result<Box<dyn Read + Send + 'a>> {
+        decoder!(self, input)
     }
 }
 
@@ -405,11 +423,28 @@ impl Read for Sniffed {
 /// the last one is not a gzip header. `MultiGzDecoder` makes that an error;
 /// libarchive's filter bids on the bytes and, finding no filter, hands the rest
 /// to the tar reader, which stops at its own end-of-archive marker.
-struct MultiGz<'a> {
-    at: flate2::bufread::GzDecoder<BufReader<Box<dyn Read + 'a>>>,
+struct MultiGz<R> {
+    at: flate2::bufread::GzDecoder<BufReader<R>>,
 }
 
-impl Read for MultiGz<'_> {
+/// A reader with nothing in it, to stand in while [`MultiGz`] swaps members.
+trait Empty {
+    fn empty() -> Self;
+}
+
+impl<'a> Empty for Box<dyn Read + 'a> {
+    fn empty() -> Self {
+        Box::new(&[][..])
+    }
+}
+
+impl<'a> Empty for Box<dyn Read + Send + 'a> {
+    fn empty() -> Self {
+        Box::new(&[][..])
+    }
+}
+
+impl<R: Read + Empty> Read for MultiGz<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             match self.at.read(buf)? {
@@ -420,7 +455,7 @@ impl Read for MultiGz<'_> {
             if !BufRead::fill_buf(rest)?.starts_with(&[0x1f, 0x8b]) {
                 return Ok(0);
             }
-            let inner = mem::replace(rest, BufReader::new(Box::new(&[][..])));
+            let inner = mem::replace(rest, BufReader::new(R::empty()));
             self.at = flate2::bufread::GzDecoder::new(inner);
         }
     }
