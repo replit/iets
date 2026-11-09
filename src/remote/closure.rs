@@ -56,7 +56,12 @@ pub fn objects(missing: &[Arc<Fetched>]) -> Result<Vec<Object>> {
 }
 
 /// Writes one path to a connection, calling the hook before its last byte.
-pub type Add<C> = dyn Fn(&mut C, &Fetched, &mut dyn Read, &mut dyn FnMut() -> io::Result<()>) -> Result<u64>
+pub type Add<C> = dyn Fn(
+        &mut C,
+        &Fetched,
+        &mut (dyn Read + Send),
+        &mut (dyn FnMut() -> io::Result<()> + Send),
+    ) -> Result<u64>
     + Sync;
 
 struct Slot {
@@ -240,7 +245,7 @@ pub fn send<C>(
 fn streamed(
     f: &Fetched,
     limits: Limits,
-    use_: impl FnOnce(&mut dyn Read) -> Result<u64>,
+    use_: impl FnOnce(&mut (dyn Read + Send)) -> Result<u64>,
 ) -> Result<u64> {
     let decode_error = |e| Error::io("cannot decode the fetched NAR", e);
     let method = http::Compression::nar_method(&f.info.compression).map_err(decode_error)?;
@@ -251,7 +256,7 @@ fn streamed(
             http::get_or_read(&url, &[], limits, false, &mut w)
         }));
         let used = method
-            .reader(Box::new(&mut r))
+            .send_reader(Box::new(&mut r))
             .map_err(decode_error)
             .and_then(|mut r| use_(&mut r));
         // A decoder can stop before the download does. Keep the pipe open
