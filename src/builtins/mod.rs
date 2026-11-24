@@ -10,6 +10,7 @@ mod drv_options;
 pub mod fetch;
 pub mod fetch_closure;
 pub mod fetch_git;
+mod go2nix;
 pub mod lists;
 pub mod math;
 pub mod paths;
@@ -68,6 +69,10 @@ pub fn install(ev: &mut Evaluator) {
     text::register(&mut r);
     derivation::register(&mut r);
     wasm::register(&mut r);
+    if ev.session().env.non_empty("IETS_GO2NIX_RESOLVER").is_some() {
+        ev.trace().mark_uncacheable();
+        go2nix::register(&mut r);
+    }
 
     r.constant("true", Word::TRUE);
     r.constant("false", Word::FALSE);
