@@ -17,6 +17,7 @@ pub mod paths;
 pub mod store_hooks;
 pub mod strings;
 pub mod text;
+pub mod wasm;
 
 use crate::eval::{Evaluator, Pos};
 use crate::runtime::{PrimFn, Word};
@@ -67,6 +68,7 @@ pub fn install(ev: &mut Evaluator) {
     context::register(&mut r);
     text::register(&mut r);
     derivation::register(&mut r);
+    wasm::register(&mut r);
     if ev.session().env.non_empty("IETS_GO2NIX_RESOLVER").is_some() {
         ev.trace().mark_uncacheable();
         go2nix::register(&mut r);
