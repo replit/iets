@@ -16,134 +16,42 @@ use crate::error::{Error, Result};
 use crate::session::Session;
 use crate::{ignored, log};
 
-/// Settings whose values are whitespace-separated lists, so `extra-<name>`
-/// appends instead of replacing (configuration.cc:Config::set, `isAppendable`).
-const APPENDABLE: &[&str] = &[
-    "access-tokens",
-    "allowed-uris",
-    "allowed-users",
-    "build-hook",
-    "experimental-features",
-    "extra-platforms",
-    "hashed-mirrors",
-    "ignored-acls",
-    "impure-env",
-    "nix-path",
-    "sandbox-paths",
-    "secret-key-files",
-    "substituters",
-    "system-features",
-    "trusted-public-keys",
-    "trusted-substituters",
-    "trusted-users",
-];
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Bool,
+    Int,
+    /// Whitespace-separated, so `extra-<name>` appends instead of replacing
+    /// (configuration.cc:Config::set, `isAppendable`).
+    List,
+    Other,
+}
 
-/// Every setting of Nix 2.34.8 (`nix config show`); `ALIASES` has the old
-/// names. A name in neither list is `warning: unknown setting 'NAME'`, the
-/// text Nix gives (configuration.cc:warnUnknownSettings).
-const KNOWN: &str = "\
-    abort-on-warn accept-flake-config access-tokens allow-dirty \
-    allow-dirty-locks allow-import-from-derivation allow-new-privileges \
-    allow-symlinked-store allow-unsafe-native-code-during-evaluation \
-    allowed-impure-host-deps allowed-uris allowed-users \
-    always-allow-substitutes auto-allocate-uids auto-optimise-store \
-    bash-prompt bash-prompt-prefix bash-prompt-suffix build-dir build-hook \
-    build-poll-interval build-users-group builders builders-use-substitutes \
-    commit-lock-file-summary compress-build-log connect-timeout cores \
-    debugger-on-trace debugger-on-warn diff-hook download-attempts \
-    download-buffer-size download-speed \
-    eval-attrset-update-layer-rhs-threshold eval-cache eval-profile-file \
-    eval-profiler eval-profiler-frequency eval-system experimental-features \
-    external-builders extra-platforms fallback filter-syscalls \
-    flake-registry fsync-metadata fsync-store-paths gc-reserved-space \
-    hashed-mirrors http-connections http2 id-count ignore-try ignored-acls \
-    impersonate-linux-26 impure-env json-log-path keep-build-log \
-    keep-derivations keep-env-derivations keep-failed keep-going \
-    keep-outputs lint-absolute-path-literals lint-short-path-literals \
-    lint-url-literals log-lines max-build-log-size max-call-depth max-free \
-    max-jobs max-silent-time max-substitution-jobs min-free \
-    min-free-check-interval nar-buffer-size narinfo-cache-meta-ttl \
-    narinfo-cache-negative-ttl narinfo-cache-positive-ttl netrc-file \
-    nix-path nix-shell-always-looks-for-shell-nix \
-    nix-shell-shebang-arguments-relative-to-script plugin-files \
-    post-build-hook pre-build-hook preallocate-contents print-missing \
-    pure-eval require-drop-supplementary-groups require-sigs restrict-eval \
-    run-diff-hook sandbox sandbox-build-dir sandbox-dev-shm-size \
-    sandbox-fallback sandbox-paths secret-key-files show-trace \
-    ssl-cert-file stalled-download-timeout start-id store substitute \
-    substituters sync-before-registering system system-features tarball-ttl \
-    timeout trace-function-calls trace-import-from-derivation trace-verbose \
-    trust-tarballs-from-git-forges trusted-public-keys trusted-substituters \
-    trusted-users upgrade-nix-store-path-url use-case-hack use-cgroups \
-    use-registries use-sqlite-wal use-xdg-base-directories \
-    user-agent-suffix warn-dirty warn-large-path-threshold \
-    warn-short-path-literals";
+mod nix;
 
-/// The Boolean settings of Nix 2.34.8 (`nix config show`). Nix parses a value
-/// the moment it is set, so a spelling outside `parse_bool` stops the run.
-const BOOLS: &str = "\
-    abort-on-warn accept-flake-config allow-dirty allow-dirty-locks \
-    allow-import-from-derivation allow-new-privileges allow-symlinked-store \
-    allow-unsafe-native-code-during-evaluation always-allow-substitutes \
-    auto-allocate-uids auto-optimise-store builders-use-substitutes \
-    compress-build-log debugger-on-trace debugger-on-warn eval-cache fallback \
-    filter-syscalls fsync-metadata fsync-store-paths http2 ignore-try \
-    impersonate-linux-26 keep-build-log keep-derivations keep-env-derivations \
-    keep-failed keep-going keep-outputs nix-shell-always-looks-for-shell-nix \
-    nix-shell-shebang-arguments-relative-to-script preallocate-contents \
-    print-missing pure-eval require-drop-supplementary-groups require-sigs \
-    restrict-eval run-diff-hook sandbox-fallback show-trace substitute \
-    sync-before-registering trace-function-calls \
-    trace-import-from-derivation trace-verbose trust-tarballs-from-git-forges \
-    use-case-hack use-cgroups use-registries use-sqlite-wal \
-    use-xdg-base-directories warn-dirty warn-short-path-literals";
+/// `sandbox` also takes `relaxed`, and `max-jobs` `auto`: `check_value` has
+/// these two.
+fn kind(name: &str) -> Option<Kind> {
+    match name {
+        "sandbox" | "max-jobs" => Some(Kind::Other),
+        _ => nix::SETTINGS
+            .binary_search_by_key(&name, |s| s.0)
+            .ok()
+            .map(|i| nix::SETTINGS[i].1),
+    }
+}
 
-/// The integer settings. `sandbox` and `max-jobs` take a word beside their
-/// type and are checked on their own.
-const INTS: &str = "\
-    build-poll-interval connect-timeout cores download-attempts \
-    download-buffer-size download-speed \
-    eval-attrset-update-layer-rhs-threshold eval-profiler-frequency \
-    gc-reserved-space http-connections id-count log-lines max-build-log-size \
-    max-call-depth max-free max-silent-time max-substitution-jobs min-free \
-    min-free-check-interval nar-buffer-size narinfo-cache-meta-ttl \
-    narinfo-cache-negative-ttl narinfo-cache-positive-ttl \
-    stalled-download-timeout start-id tarball-ttl timeout \
-    warn-large-path-threshold";
+fn is(name: &str, k: Kind) -> bool {
+    kind(name) == Some(k)
+}
 
 /// The integer settings Nix keeps in a 32-bit field, so a larger value is an
 /// error there. `max-jobs` is one of them.
 const NARROW: &str = "\
-    build-poll-interval cores download-attempts download-speed \
-    eval-attrset-update-layer-rhs-threshold eval-profiler-frequency id-count \
+    build-poll-interval cores download-speed \
+    eval-attrset-update-layer-rhs-threshold eval-profiler-frequency \
+    filetransfer-retry-attempts id-count \
     max-call-depth max-jobs max-substitution-jobs narinfo-cache-meta-ttl \
     narinfo-cache-negative-ttl narinfo-cache-positive-ttl start-id tarball-ttl";
-
-const ALIASES: &[(&str, &str)] = &[
-    ("binary-cache-public-keys", "trusted-public-keys"),
-    ("binary-caches", "substituters"),
-    ("binary-caches-parallel-connections", "http-connections"),
-    ("build-chroot-dirs", "sandbox-paths"),
-    ("build-compress-log", "compress-build-log"),
-    ("build-cores", "cores"),
-    ("build-fallback", "fallback"),
-    ("build-impersonate-linux-26", "impersonate-linux-26"),
-    ("build-keep-log", "keep-build-log"),
-    ("build-max-jobs", "max-jobs"),
-    ("build-max-log-size", "max-build-log-size"),
-    ("build-max-silent-time", "max-silent-time"),
-    ("build-sandbox-paths", "sandbox-paths"),
-    ("build-timeout", "timeout"),
-    ("build-use-chroot", "sandbox"),
-    ("build-use-sandbox", "sandbox"),
-    ("build-use-substitutes", "substitute"),
-    ("commit-lockfile-summary", "commit-lock-file-summary"),
-    ("env-keep-derivations", "keep-env-derivations"),
-    ("gc-keep-derivations", "keep-derivations"),
-    ("gc-keep-outputs", "keep-outputs"),
-    ("substitution-max-jobs", "max-substitution-jobs"),
-    ("trusted-binary-caches", "trusted-substituters"),
-];
 
 const NO_DEBUGGER: &str = "iets has no debugger";
 const NO_RESTRICTED_MODE: &str =
@@ -259,9 +167,6 @@ const CLIENT: &[&str] = &[
     "use-registries",
     "warn-dirty",
 ];
-fn env(name: &str) -> Option<String> {
-    Session::current().env.non_empty(name)
-}
 
 /// `$XDG_CONFIG_HOME` or `~/.config` (unix/xdg-dirs.cc:getConfigHome).
 pub fn config_home() -> PathBuf {
@@ -277,8 +182,8 @@ pub fn config_home_in(e: &Env) -> PathBuf {
 }
 
 /// `$XDG_CONFIG_DIRS` or `/etc/xdg` (unix/xdg-dirs.cc:getConfigDirs).
-fn config_dirs() -> Vec<PathBuf> {
-    env("XDG_CONFIG_DIRS")
+fn config_dirs(env: &Env) -> Vec<PathBuf> {
+    env.non_empty("XDG_CONFIG_DIRS")
         .unwrap_or_else(|| "/etc/xdg".into())
         .split(':')
         .filter(|s| !s.is_empty())
@@ -288,7 +193,12 @@ fn config_dirs() -> Vec<PathBuf> {
 
 /// `$NIX_CONF_DIR` or the compiled-in `/etc/nix` (globals.cc:nixConfDir).
 pub fn conf_dir() -> PathBuf {
-    env("NIX_CONF_DIR").map_or_else(|| PathBuf::from("/etc/nix"), PathBuf::from)
+    conf_dir_in(&Session::current().env)
+}
+
+fn conf_dir_in(env: &Env) -> PathBuf {
+    env.non_empty("NIX_CONF_DIR")
+        .map_or_else(|| PathBuf::from("/etc/nix"), PathBuf::from)
 }
 
 /// globals.cc:nixUserConfFiles. `$NIX_USER_CONF_FILES` replaces the XDG list
@@ -297,28 +207,31 @@ pub fn conf_dir() -> PathBuf {
 /// A set but empty variable is an empty list, so no user file is read at all:
 /// globals.cc:167 tests `has_value()`, not the text.
 pub fn user_conf_files() -> Vec<PathBuf> {
-    if let Some(files) = Session::current().env.var_os("NIX_USER_CONF_FILES") {
+    user_conf_files_in(&Session::current().env)
+}
+
+fn user_conf_files_in(env: &Env) -> Vec<PathBuf> {
+    if let Some(files) = env.var_os("NIX_USER_CONF_FILES") {
         return split_paths(&files)
             .filter(|p| !p.as_os_str().is_empty())
             .collect();
     }
     let mut files = vec![
-        env("NIX_CONFIG_HOME")
-            .map_or_else(|| config_home().join("nix"), PathBuf::from)
+        env.non_empty("NIX_CONFIG_HOME")
+            .map_or_else(|| config_home_in(env).join("nix"), PathBuf::from)
             .join("nix.conf"),
     ];
-    files.extend(config_dirs().into_iter().map(|d| d.join("nix/nix.conf")));
+    files.extend(config_dirs(env).into_iter().map(|d| d.join("nix/nix.conf")));
     files
 }
 
-/// Whether an evaluation may read a derivation output that is already in the
-/// store. Nix refuses that read when `allow-import-from-derivation` is off and
-/// warns with `trace-import-from-derivation`, so both leave it to the real nix.
-pub fn reads_built_outputs(s: &Session) -> bool {
-    s.nix_conf.get().is_none_or(|c| {
-        c.bool("allow-import-from-derivation").ok().flatten() != Some(false)
-            && c.bool("trace-import-from-derivation").ok().flatten() != Some(true)
-    })
+/// `allow-import-from-derivation` and `trace-import-from-derivation`.
+pub fn import_from_derivation(s: &Session) -> (bool, bool) {
+    let get = |name| s.nix_conf.get().and_then(|c| c.bool(name).ok().flatten());
+    (
+        get("allow-import-from-derivation") != Some(false),
+        get("trace-import-from-derivation") == Some(true),
+    )
 }
 
 /// `configuration.cc:BaseSetting<bool>::parse`.
@@ -354,7 +267,7 @@ fn in_list(list: &str, name: &str) -> bool {
 /// The value check Nix does when a setting is set. `name` is canonical.
 pub fn check_value(name: &str, v: &str) -> Result<()> {
     let bad = |text: String| Err(Error::Config(text));
-    if in_list(BOOLS, name) {
+    if is(name, Kind::Bool) {
         return parse_bool(name, v).map(|_| ());
     }
     match name {
@@ -365,10 +278,28 @@ pub fn check_value(name: &str, v: &str) -> Result<()> {
         "max-jobs" if v != "auto" && parse_int(v, true).is_none() => {
             bad("configuration setting 'max-jobs' should be 'auto' or an integer".into())
         }
-        n if in_list(INTS, n) && parse_int(v, in_list(NARROW, n)).is_none() => {
+        n if is(n, Kind::Int) && parse_int(v, in_list(NARROW, n)).is_none() => {
             bad(format!("setting '{name}' has invalid value '{v}'"))
         }
         _ => Ok(()),
+    }
+}
+
+/// The setting the flag `s` sets, and its value unless that is the next
+/// argument. Nix makes these of every setting, but not of an alias
+/// (config-impl.hh:convertToArg).
+pub fn flag(s: &str) -> Option<(&str, Option<&'static str>)> {
+    let name = s.strip_prefix("--")?;
+    let is_bool = |n| is(n, Kind::Bool);
+    let is_list = |n: &str| n.strip_prefix("extra-").is_some_and(|b| is(b, Kind::List));
+    match name.strip_prefix("no-") {
+        // globals.cc: `sandbox` is no Boolean, and makes its own three flags
+        _ if name == "sandbox" => Some((name, Some("true"))),
+        _ if name == "no-sandbox" => Some(("sandbox", Some("false"))),
+        _ if name == "relaxed-sandbox" => Some(("sandbox", Some("relaxed"))),
+        Some(bare) if is_bool(bare) => Some((bare, Some("false"))),
+        _ if is_known(name) || is_list(name) => Some((name, is_bool(name).then_some("true"))),
+        _ => None,
     }
 }
 
@@ -384,15 +315,15 @@ pub struct Config {
 }
 
 fn is_known(name: &str) -> bool {
-    KNOWN.split_ascii_whitespace().any(|k| k == name)
+    kind(name).is_some()
 }
 
 /// `name` as the setting it sets: no `extra-`, no alias.
 fn canonical(name: &str) -> &str {
-    let alias = |n| ALIASES.iter().find(|(a, _)| *a == n).map(|(_, to)| *to);
+    let alias = |n: &str| nix::SETTINGS.iter().find(|s| s.2.contains(&n)).map(|s| s.0);
     let bare = name.strip_prefix("extra-").map(|b| alias(b).unwrap_or(b));
     match bare {
-        Some(b) if APPENDABLE.contains(&b) => b,
+        Some(b) if is(b, Kind::List) => b,
         _ => alias(name).unwrap_or(name),
     }
 }
@@ -403,21 +334,61 @@ fn acts_in_store(name: &str) -> bool {
 }
 
 /// One `ignored-setting` warning for each `--option` that acts in the store
-/// and is not in `applied`, for a command line whose store takes none.
+/// and is not in `applied` or read by iets's own fetcher, for a command line
+/// whose store takes none.
 pub fn note_unsent(overrides: &[(String, String)], applied: &[&str], why: &str) {
     for (name, _) in overrides {
         let name = canonical(name);
-        if acts_in_store(name) && !applied.contains(&name) {
+        if acts_in_store(name) && !applied.contains(&name) && !FETCHER_READS.contains(&name) {
             let raw = format!("setting '{name}' is ignored: {why}");
             ignored::note("ignored-setting", name, raw);
         }
     }
 }
 
+/// The settings `worker::Options` sends as fields of `SetOptions`, and
+/// `store`, which names the daemon this goes to and is not a setting for it.
+const SET_OPTIONS_FIELDS: &[&str] = &[
+    "store",
+    "keep-failed",
+    "keep-going",
+    "fallback",
+    "max-jobs",
+    "max-silent-time",
+    "cores",
+    "substitute",
+];
+
+/// The store settings iets's own fetcher reads as well (`fetch::http`): every
+/// command evaluates, so it applies them whatever its store takes.
+const FETCHER_READS: &[&str] = &["connect-timeout", "stalled-download-timeout", "netrc-file"];
+
+/// `note_unsent` for `iets build` over `ssh-ng://`, which sends no
+/// `SetOptions` at all, as Nix's `SSHStore` does (ssh-store.cc).
+pub fn note_ssh(overrides: &[(String, String)]) {
+    let why = "an ssh-ng:// builder gets no SetOptions, as in Nix; its daemon's own settings apply";
+    note_unsent(overrides, &["store", "system"], why);
+    ignored::flush();
+}
+
+/// `note_unsent` for `iets build` over the worker protocol: it sends the
+/// fields of `SetOptions` and no override map.
+pub fn note_unsent_overrides(overrides: &[(String, String)]) {
+    let why =
+        "'iets build' sends the daemon only the fields of SetOptions; classic mode sends the rest";
+    note_unsent(overrides, SET_OPTIONS_FIELDS, why);
+    ignored::flush();
+}
+
+/// The settings a `grpc://` builder applies: `store` and `system` name and
+/// route it, and each `BuildDerivationRequest` carries the build limits
+/// (`remote::grpc::build::Limits`).
+pub const GRPC_APPLIED: &[&str] = &["store", "system", "timeout", "max-silent-time"];
+
 /// `note_unsent` for a `grpc://` builder, which has no `SetOptions`.
 pub fn note_grpc(overrides: &[(String, String)]) {
-    let why = "a grpc:// builder takes no settings; its URL has 'max-builds'";
-    note_unsent(overrides, &["store", "system"], why);
+    let why = "a grpc:// builder takes only timeout and max-silent-time; its URL has 'max-builds'";
+    note_unsent(overrides, GRPC_APPLIED, why);
     ignored::flush();
 }
 
@@ -491,9 +462,11 @@ impl Config {
         }
     }
 
-    /// `load` for iets's own commands, which send a daemon no settings.
+    /// `load` for iets's own commands but `iets build`, which send a daemon no
+    /// kay
+    /// settings.
     pub fn load_native(overrides: &[(String, String)]) -> Result<Config> {
-        let why = "iets's own commands send a daemon no settings; classic mode does";
+        let why = "this command sends a daemon no settings; classic mode does";
         note_unsent(overrides, &[], why);
         Config::load(overrides)
     }
@@ -501,14 +474,18 @@ impl Config {
     /// `load` without the warnings, for a reader inside iets: the log sink,
     /// the fetcher.
     pub fn read(overrides: &[(String, String)]) -> Result<Config> {
+        Self::read_in(&Session::current().env, overrides)
+    }
+
+    pub(crate) fn read_in(env: &Env, overrides: &[(String, String)]) -> Result<Config> {
         let mut c = Config::empty();
-        c.apply_file_if_present(&conf_dir().join("nix.conf"))?;
+        c.apply_file_if_present(&conf_dir_in(env).join("nix.conf"), env)?;
         c.overridden.clear();
-        for f in user_conf_files().iter().rev() {
-            c.apply_file_if_present(f)?;
+        for f in user_conf_files_in(env).iter().rev() {
+            c.apply_file_if_present(f, env)?;
         }
-        if let Some(text) = env("NIX_CONFIG") {
-            c.apply(&text, Path::new("NIX_CONFIG"))?;
+        if let Some(text) = env.non_empty("NIX_CONFIG") {
+            c.apply_in(&text, Path::new("NIX_CONFIG"), env)?;
         }
         for (name, value) in overrides {
             check_value(canonical(name), value)?;
@@ -518,19 +495,23 @@ impl Config {
     }
 
     /// An unreadable file is skipped, as loadConfFile's `catch (SystemError &)` does.
-    fn apply_file_if_present(&mut self, path: &Path) -> Result<()> {
+    fn apply_file_if_present(&mut self, path: &Path, env: &Env) -> Result<()> {
         match fs::read_to_string(path) {
-            Ok(text) => self.apply(&text, path),
+            Ok(text) => self.apply_in(&text, path, env),
             Err(_) => Ok(()),
         }
     }
 
     pub fn apply(&mut self, text: &str, origin: &Path) -> Result<()> {
+        self.apply_in(text, origin, &Session::current().env)
+    }
+
+    fn apply_in(&mut self, text: &str, origin: &Path, env: &Env) -> Result<()> {
+        let has_nix_path = env.var_os("NIX_PATH").is_some();
         for e in parse(text, origin)? {
             // NIX_PATH, even an empty one, must override the setting
             // (configuration.cc:192)
-            let set = Session::current().env.var_os("NIX_PATH").is_some();
-            if (e.name == "nix-path" || e.name == "extra-nix-path") && set {
+            if has_nix_path && (e.name == "nix-path" || e.name == "extra-nix-path") {
                 continue;
             }
             check_value(canonical(&e.name), &e.value)?;
@@ -545,7 +526,7 @@ impl Config {
     pub fn set(&mut self, name: &str, value: &str) {
         let to = canonical(name);
         self.overridden.insert(to.to_string());
-        if name.starts_with("extra-") && APPENDABLE.contains(&to) {
+        if name.starts_with("extra-") && is(to, Kind::List) {
             if !self.settings.contains_key(to) {
                 self.extra_only.insert(to.to_string());
             }
@@ -565,18 +546,7 @@ impl Config {
     /// `worker::Options` sends as fields. A list that only got `extra-`
     /// values goes as `extra-<name>`, which the daemon appends to its own.
     pub fn forwarded(&self) -> Vec<(String, String)> {
-        // `store` names the daemon this goes to; it is not a setting for it
-        const FIELDS: &[&str] = &[
-            "store",
-            "keep-failed",
-            "keep-going",
-            "fallback",
-            "max-jobs",
-            "max-silent-time",
-            "cores",
-            "substitute",
-        ];
-        let sent = |n: &&String| acts_in_store(n) && !FIELDS.contains(&n.as_str());
+        let sent = |n: &&String| acts_in_store(n) && !SET_OPTIONS_FIELDS.contains(&n.as_str());
         let pair = |n: &String| {
             let name = match self.extra_only.contains(n) {
                 true => format!("extra-{n}"),
@@ -690,6 +660,8 @@ pub const DEFAULT_SYSTEM: &str = "aarch64-darwin";
 pub const DEFAULT_SYSTEM: &str = "x86_64-windows";
 #[cfg(all(target_arch = "aarch64", target_os = "windows"))]
 pub const DEFAULT_SYSTEM: &str = "aarch64-windows";
+#[cfg(target_os = "wasi")]
+pub const DEFAULT_SYSTEM: &str = "wasm32-wasi";
 
 fn cpus() -> u64 {
     thread::available_parallelism().map_or(1, |n| n.get() as u64)
@@ -826,26 +798,15 @@ mod tests {
 
     #[test]
     fn the_setting_tables_name_nix_settings() {
-        let aliased = ALIASES.iter().map(|(_, to)| *to);
+        // `kind` searches it
+        assert!(nix::SETTINGS.is_sorted_by_key(|s| s.0));
         let ignored = UNIMPLEMENTED.iter().map(|(n, _, _)| *n);
-        let all = aliased.chain(ignored).chain(CLIENT.iter().copied());
-        for name in all.chain(APPENDABLE.iter().copied()) {
+        for name in ignored.chain(CLIENT.iter().copied()) {
             assert!(is_known(name), "{name}");
         }
-        assert!(ALIASES.iter().all(|(a, _)| !is_known(a)));
         assert!(CLIENT.iter().all(|n| unimplemented(n).is_none()));
-        let typed = BOOLS
-            .split_ascii_whitespace()
-            .chain(INTS.split_ascii_whitespace());
-        for name in typed.chain(NARROW.split_ascii_whitespace()) {
-            assert!(is_known(name), "{name}");
-            assert!(!APPENDABLE.contains(&name), "{name}");
-        }
-        for name in BOOLS.split_ascii_whitespace() {
-            assert!(!in_list(INTS, name), "{name}");
-        }
         for name in NARROW.split_ascii_whitespace() {
-            assert!(in_list(INTS, name) || name == "max-jobs", "{name}");
+            assert!(is(name, Kind::Int) || name == "max-jobs", "{name}");
         }
     }
 
@@ -896,6 +857,70 @@ mod tests {
                 pair("timeout", "9"),
                 pair("extra-trusted-public-keys", "k:1 k:2"),
             ]
+        );
+    }
+
+    /// A `grpc://` builder gets the build limits with each request, so only
+    /// the other store settings are noted.
+    #[test]
+    fn a_grpc_builder_takes_the_build_limits() {
+        let o = |n: &str| (n.to_string(), "1".to_string());
+        note_grpc(&[
+            o("timeout"),
+            o("max-silent-time"),
+            o("build-max-silent-time"),
+            o("cores"),
+        ]);
+        let ignored = ignored::noted("ignored-setting");
+        assert!(ignored.iter().any(|n| n == "cores"));
+        for applied in ["timeout", "max-silent-time"] {
+            assert!(!ignored.iter().any(|n| n == applied), "{applied}");
+        }
+    }
+
+    /// iets's own fetcher reads these, so a command that sends a daemon
+    /// nothing does not call them ignored.
+    #[test]
+    fn a_native_command_applies_what_its_fetcher_reads() {
+        let session = Session::with_env(Env::isolated());
+        let _entered = session.enter();
+        let o = |n: &str, v: &str| (n.to_string(), v.to_string());
+        let read = [
+            o("netrc-file", "/run/netrc"),
+            o("connect-timeout", "5"),
+            o("keep-outputs", "true"),
+        ];
+        Config::load_native(&read).unwrap();
+        let ignored = ignored::noted("ignored-setting");
+        assert_eq!(ignored, ["keep-outputs"]);
+    }
+
+    /// `iets build` evaluates too, so whatever its builder takes, the
+    /// fetcher applies what it reads.
+    #[test]
+    fn a_builder_leaves_what_the_fetcher_reads_unnoted() {
+        let read: Vec<_> = FETCHER_READS
+            .iter()
+            .map(|n| (n.to_string(), "1".to_string()))
+            .collect();
+        note_ssh(&read);
+        note_grpc(&read);
+        note_unsent_overrides(&read);
+        let ignored = ignored::noted("ignored-setting");
+        for applied in FETCHER_READS {
+            assert!(!ignored.iter().any(|n| n == applied), "{applied}");
+        }
+    }
+
+    /// An `ssh-ng://` builder gets no `SetOptions`, so even its fields are
+    /// noted.
+    #[test]
+    fn an_ssh_builder_takes_no_settings() {
+        note_ssh(&[("cores".to_string(), "3".to_string())]);
+        assert!(
+            ignored::noted("ignored-setting")
+                .iter()
+                .any(|n| n == "cores")
         );
     }
 
@@ -1092,8 +1117,12 @@ mod tests {
 
     #[test]
     fn user_conf_files_are_in_precedence_order() {
-        let files = user_conf_files();
-        assert!(!files.is_empty());
-        assert!(files[0].ends_with("nix/nix.conf"), "{files:?}");
+        let env = Env::from_pairs([
+            ("XDG_CONFIG_HOME", "/user"),
+            ("XDG_CONFIG_DIRS", "/first:/second"),
+        ]);
+        let expected =
+            ["/user", "/first", "/second"].map(|dir| Path::new(dir).join("nix/nix.conf"));
+        assert_eq!(user_conf_files_in(&env), expected);
     }
 }

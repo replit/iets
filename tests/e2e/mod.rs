@@ -43,6 +43,45 @@ pub fn which(prog: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// Wait for the daemon to open its store and complete a client handshake.
+fn wait_for_daemon(env: &Path, root: &Path, daemon: &mut Child) {
+    let socket = root.join("socket");
+    let nix = resolved("nix-daemon").with_file_name("nix");
+    let mut info = Command::new(if nix.is_file() { nix } else { resolved("nix") });
+    Store::env(env, &mut info);
+    info.args(["store", "info", "--store"])
+        .arg(format!("unix://{}", socket.display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut client: Option<Child> = None;
+    loop {
+        if let Some(child) = &mut client
+            && let Some(status) = child.try_wait().unwrap()
+        {
+            if status.success() {
+                return;
+            }
+            client = None;
+        }
+        if daemon.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+            if let Some(mut child) = client {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            panic!(
+                "daemon at {} did not answer: {}",
+                socket.display(),
+                fs::read_to_string(root.join("daemon.log")).unwrap_or_default()
+            );
+        }
+        if client.is_none() && socket.exists() {
+            client = Some(info.spawn().expect("spawn nix store info"));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// `prog` on `PATH` in the real store, out of any profile.
 pub fn resolved(prog: &str) -> PathBuf {
     let p = which(prog).unwrap_or_else(|| panic!("{prog} on PATH"));
@@ -105,16 +144,8 @@ impl Store {
             bin: hermetic::bin(),
         };
         store.write_pkgs();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !store.socket().exists() {
-            let exited = store.daemon.try_wait().unwrap().is_some();
-            assert!(
-                !exited && Instant::now() < deadline,
-                "no daemon socket: {}",
-                store.daemon_log()
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
+        let root = store.dir.path();
+        wait_for_daemon(root, root, &mut store.daemon);
         Some(store)
     }
 
@@ -206,10 +237,6 @@ impl Store {
         self.daemon.id()
     }
 
-    pub fn daemon_log(&self) -> String {
-        fs::read_to_string(self.dir().join("daemon.log")).unwrap_or_default()
-    }
-
     /// iets, talking to this daemon only.
     pub fn iets(&self) -> Command {
         self.iets_as(env!("CARGO_BIN_EXE_iets"))
@@ -291,9 +318,12 @@ impl Store {
         let mut cmd = Command::new(which("nix-daemon").unwrap());
         Store::env(self.dir(), &mut cmd);
         let log = fs::File::create(root.join("daemon.log")).unwrap();
+        let store = builder_store(&root, &self.store_dir());
+        // A daemon that execs a worker for each connection inherits NIX_REMOTE.
+        // Without a sandbox a builder would write into the first store's paths.
         cmd.env("NIX_DAEMON_SOCKET_PATH", root.join("socket"))
-            .arg("--store")
-            .arg(builder_store(&root, &self.store_dir()))
+            .env("NIX_REMOTE", &store)
+            .args(["--option", "sandbox-fallback", "false"])
             .args(["--option", "sandbox-paths", "/nix/store"]);
         for (k, v) in opts {
             cmd.args(["--option", k, v]);
@@ -304,19 +334,10 @@ impl Store {
             .process_group(0);
         let mut b = Builder {
             daemon: cmd.spawn().expect("spawn nix-daemon"),
-            store: builder_store(&root, &self.store_dir()),
+            store,
             root,
         };
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !b.socket().exists() {
-            let exited = b.daemon.try_wait().unwrap().is_some();
-            assert!(
-                !exited && Instant::now() < deadline,
-                "no builder socket: {}",
-                fs::read_to_string(b.root.join("daemon.log")).unwrap_or_default()
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
+        wait_for_daemon(self.dir(), &b.root, &mut b.daemon);
         b
     }
 }
@@ -364,8 +385,11 @@ const CHECKS_FLAKE: &str = r#"{
         chain = drv system "fb-chain" {
           args = [ "-c" "echo building fb-chain ${nonce}; while read -r l; do echo \"$l\"; done < ${dep} > $out" ];
         };
+        # On macOS the daemon loses the lines of a builder that exits right
+        # after it printed them, so this one stays for a moment. The builder
+        # has no sleep.
         bad = drv system "fb-bad" {
-          args = [ "-c" "echo about to fail ${nonce}; echo line2; exit 1" ];
+          args = [ "-c" "echo about to fail ${nonce}; echo line2; i=0; while [ $i -lt 100000 ]; do i=$((i+1)); done; exit 1" ];
         };
       });
       packages = forAll (system: {

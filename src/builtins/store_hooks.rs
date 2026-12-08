@@ -20,9 +20,13 @@
 //! The readers below record what they saw in the read set of the tracing
 //! cache.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read};
+use std::mem;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 
 use crate::sys::errno;
 use crate::sys::{self, OsStrExt, OsStringExt};
@@ -35,6 +39,7 @@ use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::lint::{LintId, purity};
 use crate::source::scm;
 use crate::store::hash::{HashAlgo, Hasher};
+use crate::store::locate::references_in;
 use crate::store::nar::{FileType, PathFilter, dump_path, dump_string, nar_hash_filtered};
 use crate::store::path::{StorePath, split_store_path};
 use crate::store::source::{SourceOrigin, Src, SrcPath};
@@ -46,19 +51,37 @@ use crate::treestore::{self, StoredTree};
 /// (`"${./x}"`, `builtins.path`, the flake root, a `path:` input) reads the
 /// local tree instead, and a path under a fetched input reads that input's
 /// spool. The content is the same by construction: the store path is the NAR
-/// hash of exactly those bytes. `None` when `path` is under no such store
-/// path.
+/// hash of exactly those bytes. A copied output reads its copy
+/// (`crate::build::outputs`). `None` for any other path.
 pub fn locate(ev: &Evaluator, path: &[u8]) -> Option<SrcPath> {
+    let (at, copied) = locate_in(ev, path)?;
+    // follow the links above the entry, which can lead out of the copy and
+    // which no kernel follows for us
+    if copied
+        && let Ok(to) = resolve_links(ev, path, Follow::Ancestors, Pos::NONE)
+        && to != path
+    {
+        return Some(locate_in(ev, &to).map_or_else(|| fs_path(&to), |(at, _)| at));
+    }
+    Some(at)
+}
+
+/// [`locate`] without following links, and whether the path is under a
+/// copied output.
+fn locate_in(ev: &Evaluator, path: &[u8]) -> Option<(SrcPath, bool)> {
     let (base, sub) = split_store_path(path)?;
     let sub = sub.strip_prefix(b"/").unwrap_or(sub);
     let base = from_utf8(base).ok()?;
     let sp = StorePath::from_base_name(base).ok()?;
-    let at = match ev.known.origin(&sp) {
-        Some(o) => o.at,
-        None if base.ends_with(".drv") => SrcPath {
-            src: Src::Mem(ev.drv.drvs.get(&sp)?.aterm?),
-            rel: Vec::new(),
-        },
+    let (at, copied) = match ev.known.at(&sp) {
+        Some(at) => at,
+        None if base.ends_with(".drv") => (
+            SrcPath {
+                src: Src::Mem(ev.drv.aterm(&sp)?),
+                rel: Vec::new(),
+            },
+            false,
+        ),
         None => return None,
     };
     // a vanished entry falls back to the store, which a build has usually filled by then
@@ -67,7 +90,7 @@ pub fn locate(ev: &Evaluator, path: &[u8]) -> Option<SrcPath> {
     {
         return None;
     }
-    Some(at.join(sub))
+    Some((at.join(sub), copied))
 }
 
 /// [`locate`], else `path` itself on the real file system.
@@ -83,7 +106,35 @@ pub fn resolve(ev: &Evaluator, path: &[u8]) -> SrcPath {
 /// derivation depends on where the checkout is, and `impure-path-in-drv`
 /// reports it (docs/explanation/flakes-and-sources.md).
 pub fn allowed(ev: &Evaluator, path: &[u8]) -> bool {
-    !ev.pure() || ev.known.under(path).is_some() || ev.in_project(path)
+    !ev.pure() || ev.known.under(path).is_some() || ev.in_project(path) || allow_closures(ev, path)
+}
+
+/// primops.cc:realiseContext's `allowClosure`, done lazily: most imports
+/// stay inside their output. Allows the closures of the realised outputs
+/// and says whether `path` is among them. Readers wait for a running walk.
+#[cold]
+fn allow_closures(ev: &Evaluator, path: &[u8]) -> bool {
+    let mut closures = ev.realise.closures();
+    let mut todo = mem::take(&mut closures.pending);
+    while let Some(p) = todo.pop() {
+        if !closures.walked.insert(p.clone()) {
+            continue;
+        }
+        // a copied output's references are the builder's, kept with the copy
+        let refs = match ev.known.pulled(&p) {
+            Some(pulled) => pulled.references.clone(),
+            None => references_in(&p, ev.session()),
+        };
+        for r in refs {
+            ev.known.add_on_disk(r.clone());
+            // one on the builder only is walked once a read copies it,
+            // which marks it realised (`paths::pull_path`)
+            if ev.known.pulled(&r).is_some() || fs::symlink_metadata(r.on_disk()).is_ok() {
+                todo.push(r);
+            }
+        }
+    }
+    ev.known.under(path).is_some()
 }
 
 /// [`allowed`] for the path a read of `path` reaches: a path in the project
@@ -99,14 +150,24 @@ pub fn admits(
     if !allowed(ev, path) {
         return Ok(false);
     }
-    if at.is_some()
-        || !ev.pure()
-        || !ev.in_project(path)
-        || ev.beneath_project(path, mode == Follow::Full)
-    {
+    if at.is_some() || !ev.pure() || !ev.in_project(path) {
         return Ok(true);
     }
-    Ok(allowed(ev, &resolve_links(ev, path, mode, pos)?))
+    let beneath = ev.beneath_project(path, mode == Follow::Full);
+    if beneath && !ev.trace().is_on() {
+        return Ok(true);
+    }
+    // A successful kernel shortcut supplies no persistent proof. Under a
+    // recorder, require an independently sufficient, repeatable lexical
+    // grant before publishing a result that used that shortcut.
+    let resolved = resolve_links(ev, path, mode, pos);
+    if beneath {
+        if !resolved.is_ok_and(|p| allowed(ev, &p)) {
+            ev.trace().mark_uncacheable();
+        }
+        return Ok(true);
+    }
+    Ok(allowed(ev, &resolved?))
 }
 
 /// Which components a resolution follows (source-accessor.hh:SymlinkResolution).
@@ -125,37 +186,62 @@ pub enum Follow {
 /// judge the result. A link the filter hides, or one a pure evaluation may not
 /// read, is left alone, as `maybeLstat` leaves it (filtering-source-accessor.cc).
 pub fn resolve_links(ev: &Evaluator, path: &[u8], mode: Follow, pos: Pos) -> EvalResult<Vec<u8>> {
-    let split = |p: &[u8], out: &mut Vec<Vec<u8>>| {
-        out.extend(
-            p.split(|&b| b == b'/')
-                .filter(|c| !c.is_empty())
-                .rev()
-                .map(<[u8]>::to_vec),
-        );
+    let split = |p: &[u8], out: &mut Vec<u8>| {
+        for c in p.split(|&b| b == b'/').filter(|c| !c.is_empty()).rev() {
+            out.push(b'/');
+            out.extend_from_slice(c);
+        }
     };
-    let mut todo = Vec::new();
+    let mut todo = Vec::with_capacity(path.len());
     split(path, &mut todo);
     let mut res: Vec<u8> = Vec::with_capacity(path.len());
     let mut hops = 0u32;
-    while let Some(c) = todo.pop() {
-        if c == b"." {
-            continue;
+    while let Some(i) = todo.iter().rposition(|&b| b == b'/') {
+        match &todo[i..] {
+            b"/." => {
+                todo.truncate(i);
+                continue;
+            }
+            b"/.." => {
+                todo.truncate(i);
+                res.truncate(res.iter().rposition(|&b| b == b'/').unwrap_or(0));
+                continue;
+            }
+            component => res.extend_from_slice(component),
         }
-        if c == b".." {
-            res.truncate(res.iter().rposition(|&b| b == b'/').unwrap_or(0));
-            continue;
-        }
-        res.push(b'/');
-        res.extend_from_slice(&c);
+        todo.truncate(i);
         if mode == Follow::Ancestors && todo.is_empty() {
             break;
         }
-        let Some(target) = resolve(ev, &res).read_link() else {
-            continue;
-        };
         if !allowed(ev, &res) {
             continue;
         }
+        // the links above the last component are resolved already
+        let target = match locate_in(ev, &res) {
+            Some((at, _)) => at.read_link(),
+            None if ev.pure() => ev.trace().read_link(&res).map_err(|e| {
+                Error::boxed(
+                    ErrorKind::Io,
+                    format!(
+                        "resolving '{}': {}",
+                        String::from_utf8_lossy(&res),
+                        crate::error::io_text(&e)
+                    ),
+                    pos,
+                )
+            })?,
+            // Record the link, so a cached result is dropped when it changes.
+            // An impure walk skips a link it cannot read. Nothing is recorded
+            // for such a link, so the evaluation is not cached.
+            None if ev.trace().is_on() => ev.trace().read_link(&res).unwrap_or_else(|_| {
+                ev.trace().mark_uncacheable();
+                fs_path(&res).read_link()
+            }),
+            None => fs_path(&res).read_link(),
+        };
+        let Some(target) = target else {
+            continue;
+        };
         hops += 1;
         if hops > 1024 {
             bail!(
@@ -181,9 +267,10 @@ pub fn resolve_links(ev: &Evaluator, path: &[u8], mode: Follow, pos: Pos) -> Eva
 /// Where a read of `path` goes once the symlinks `mode` names are resolved,
 /// and its place in the (virtual) store, `None` for one the real file system
 /// answers. [`resolve_links`] runs under a store path copied from a local
-/// tree, and in a pure evaluation under the project, where the kernel would
-/// follow a link out of an allow list judged on the text of the path.
-/// Elsewhere the kernel or the spool resolves as the accessor would.
+/// tree, and in a pure evaluation under the project or a store path on disk,
+/// where the kernel would follow a link out of an allow list judged on the
+/// text of the path. Elsewhere the kernel or the spool resolves as the
+/// accessor would.
 pub fn located(
     ev: &Evaluator,
     path: Vec<u8>,
@@ -193,7 +280,7 @@ pub fn located(
     let at = locate(ev, &path);
     let walk = match &at {
         Some(at) => matches!(at.src, Src::Fs { .. }),
-        None => ev.pure() && ev.in_project(&path),
+        None => ev.pure() && (ev.in_project(&path) || ev.known.under(&path).is_some()),
     };
     if !walk {
         return Ok((path, at));
@@ -201,11 +288,6 @@ pub fn located(
     let res = resolve_links(ev, &path, mode, pos)?;
     if res == path {
         return Ok((path, at));
-    }
-    if at.is_none() {
-        // no tree observation covers a link of the project
-        let full = sys::fs::canonicalize(&os(&path));
-        ev.trace().canon(&path, full.ok().as_deref());
     }
     let at = locate(ev, &res);
     Ok((res, at))
@@ -381,11 +463,44 @@ pub enum At<'a> {
 /// A failed read: the verb Nix names the failed step with, and the error.
 pub type Failed = (&'static str, io::Error);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadMode {
+    FileBuiltin,
+    Import,
+    Transport,
+}
+
 const STAT: &str = "getting status of";
 const READ: &str = "reading file";
 
 fn os(p: &[u8]) -> PathBuf {
     sys::path_from_internal(p)
+}
+
+fn read_disk(file: impl Read, size: u64, sized: bool) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(if sized { size } else { u64::MAX })
+        .read_to_end(&mut bytes)?;
+    if sized && (bytes.len() as u64) < size {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(bytes)
+}
+
+fn read_failure(error: io::Error, file: &fs::File, name: &[u8]) -> Failed {
+    if error.kind() != io::ErrorKind::UnexpectedEof {
+        return (READ, error);
+    }
+    #[cfg(target_os = "linux")]
+    let path = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()));
+    #[cfg(not(target_os = "linux"))]
+    let path = {
+        let _ = file;
+        sys::fs::canonicalize(&os(name))
+    };
+    let path = path.unwrap_or_else(|_| os(name));
+    let message = format!("unexpected end-of-file reading from {path:?}");
+    (READ, io::Error::new(error.kind(), message))
 }
 
 fn enoent() -> io::Error {
@@ -406,15 +521,6 @@ fn below(root: &Path, rel: &[u8]) -> PathBuf {
     }
 }
 
-fn kind_of(t: FileType) -> Kind {
-    match t {
-        FileType::Directory => Kind::Directory,
-        FileType::Regular => Kind::Regular,
-        FileType::Symlink => Kind::Symlink,
-        FileType::Unknown => Kind::Other,
-    }
-}
-
 impl SrcPath {
     /// The path on disk, for [`Src::Fs`].
     pub fn local(&self) -> Option<PathBuf> {
@@ -424,18 +530,17 @@ impl SrcPath {
         Some(below(root, &self.rel))
     }
 
+    fn filter(&self) -> Option<&HashSet<PathBuf>> {
+        match &self.src {
+            Src::Fs { accepted, .. } | Src::Spool { accepted, .. } => accepted.as_deref(),
+            Src::Mem(_) => None,
+        }
+    }
+
     /// Whether the tree's filter kept `p`: a path on disk, or a member's
     /// path in its spool.
     pub fn accepts(&self, p: &Path) -> bool {
-        match &self.src {
-            Src::Fs {
-                accepted: Some(a), ..
-            }
-            | Src::Spool {
-                accepted: Some(a), ..
-            } => a.contains(p),
-            _ => true,
-        }
+        self.filter().is_none_or(|accepted| accepted.contains(p))
     }
 
     /// Where a spool dump names this path: `/` plus its path in the entry.
@@ -452,8 +557,8 @@ impl SrcPath {
                 (self.rel.is_empty() || self.accepts(&p))
                     .then(|| At::Disk(sys::path_to_internal(&p)))
             }
-            Src::Spool { name, .. } => {
-                if !self.accepts(&self.in_spool()) {
+            Src::Spool { name, accepted, .. } => {
+                if matches!(accepted, Some(paths) if !paths.contains(&self.in_spool())) {
                     return None;
                 }
                 Some(At::Spool(treestore::get(name)?, name))
@@ -481,18 +586,14 @@ impl SrcPath {
     pub fn stat(&self, ev: &Evaluator, follow: bool) -> io::Result<Kind> {
         match self.at().ok_or_else(missing)? {
             At::Disk(p) => {
-                let r = if follow {
-                    fs::metadata(os(&p))
-                } else {
-                    fs::symlink_metadata(os(&p))
-                };
-                let kind = Kind::of(&r);
-                ev.trace().stat(&p, follow, kind);
+                let r = trace::stat_metadata(&os(&p), follow);
+                let kind = ev.trace().record_stat(&p, follow, &r);
                 r.map(|_| kind)
             }
             At::Spool(tree, name) => {
                 treestore::record(ev, &tree, name);
-                Ok(kind_of(tree.stat(&self.rel, follow).ok_or_else(missing)?))
+                let kind = tree.stat(&self.rel, follow).ok_or_else(missing)?;
+                Ok(trace::nar_kind(kind))
             }
             At::Mem(_) => Ok(Kind::Regular),
         }
@@ -511,29 +612,47 @@ impl SrcPath {
         Ok(self.stat(ev, true)? == Kind::Directory)
     }
 
-    /// A regular file's bytes, recorded in the read set. `sized` is `readFile`'s
-    /// read: a stat first, `EISDIR` for a file that is not regular, then
-    /// `st_size` bytes. Otherwise the file is read to its end (`import`,
-    /// `hashFile`).
+    /// A sized Nix source read requires exactly `st_size` bytes. A raw
+    /// transport read streams to the end.
     pub fn read(&self, ev: &Evaluator, sized: bool) -> Result<Vec<u8>, Failed> {
+        self.read_with(
+            ev,
+            if sized {
+                ReadMode::FileBuiltin
+            } else {
+                ReadMode::Transport
+            },
+        )
+    }
+
+    pub(crate) fn read_import(&self, ev: &Evaluator) -> Result<Vec<u8>, Failed> {
+        self.read_with(ev, ReadMode::Import)
+    }
+
+    fn read_with(&self, ev: &Evaluator, mode: ReadMode) -> Result<Vec<u8>, Failed> {
+        let sized = mode == ReadMode::FileBuiltin;
         match self.at().ok_or((STAT, enoent()))? {
             At::Disk(p) => {
-                let (meta, f) = if sized {
-                    let meta = fs::metadata(os(&p)).map_err(|e| (STAT, e))?;
-                    if !meta.is_file() {
+                let path = os(&p);
+                let f = if sized {
+                    // Reject devices before opening them. A replacement may have a different type.
+                    if !fs::metadata(&path).map_err(|e| (STAT, e))?.is_file() {
                         return Err((STAT, errno::is_a_directory()));
                     }
-                    (meta, fs::File::open(os(&p)).map_err(|e| (READ, e))?)
+                    sys::fs::open_nonblocking(&path)
                 } else {
-                    let f = fs::File::open(os(&p)).map_err(|e| (READ, e))?;
-                    (f.metadata().map_err(|e| (STAT, e))?, f)
-                };
-                let mut bytes = Vec::with_capacity(meta.len() as usize);
-                f.take(if sized { meta.len() } else { u64::MAX })
-                    .read_to_end(&mut bytes)
-                    .map_err(|e| (READ, e))?;
-                ev.trace().file(&p, &meta, &bytes);
-                Ok(bytes)
+                    fs::File::open(&path)
+                }
+                .map_err(|e| (READ, e))?;
+                let meta = f.metadata().map_err(|e| (STAT, e))?;
+                if sized && !meta.is_file() {
+                    return Err((STAT, errno::is_a_directory()));
+                }
+                // Imports can also read streams, including completion's FIFO.
+                let sized = sized || mode == ReadMode::Import && meta.is_file();
+                ev.trace()
+                    .read_with(&p, &f, &meta, |f| read_disk(f, meta.len(), sized))
+                    .map_err(|e| read_failure(e, &f, &p))
             }
             At::Spool(tree, name) => match tree.read(&self.rel) {
                 // the type of the member is what the stat would have said
@@ -554,6 +673,7 @@ impl SrcPath {
     /// (untracked files of a git tree); the `Dir` observation keeps the full
     /// listing, the one validation can re-read.
     pub fn read_dir(&self, ev: &Evaluator) -> Result<Vec<(Vec<u8>, FileType)>, Failed> {
+        let filter = self.filter();
         let notdir = || (STAT, errno::not_a_directory());
         match self.at().ok_or((STAT, enoent()))? {
             At::Disk(p) => {
@@ -562,21 +682,12 @@ impl SrcPath {
                 let mut listing = Vec::new();
                 for e in rd {
                     let e = e.map_err(|e| ("reading directory", e))?;
-                    let ft = e.file_type().map_err(|e| (STAT, e))?;
-                    let (t, kind) = if ft.is_symlink() {
-                        (FileType::Symlink, Kind::Symlink)
-                    } else if ft.is_dir() {
-                        (FileType::Directory, Kind::Directory)
-                    } else if ft.is_file() {
-                        (FileType::Regular, Kind::Regular)
-                    } else {
-                        (FileType::Unknown, Kind::Other)
-                    };
+                    let t = FileType::of(e.file_type().map_err(|e| (STAT, e))?);
                     let name = e.file_name().into_vec();
                     if ev.trace().is_on() {
-                        listing.push((name.clone(), kind));
+                        listing.push((name.clone(), trace::nar_kind(t)));
                     }
-                    if self.accepts(&e.path()) {
+                    if filter.is_none_or(|accepted| accepted.contains(&e.path())) {
                         out.push((name, t));
                     }
                 }
@@ -591,10 +702,13 @@ impl SrcPath {
             At::Spool(tree, name) => {
                 let entries = tree.list(&self.rel).map_err(|e| (STAT, e))?;
                 treestore::record(ev, &tree, name);
+                let Some(accepted) = filter else {
+                    return Ok(entries);
+                };
                 let here = self.in_spool();
                 Ok(entries
                     .into_iter()
-                    .filter(|(n, _)| self.accepts(&here.join(OsStr::from_bytes(n))))
+                    .filter(|(n, _)| accepted.contains(&here.join(OsStr::from_bytes(n))))
                     .collect())
             }
             At::Mem(_) => Err(notdir()),
@@ -662,15 +776,14 @@ pub fn copy_path_to_store(
     let (sp, origin, hash, nar_size) = match at.at() {
         None => return Err(copy_err(enoent())),
         Some(At::Mem(_)) => return Err(recopy_unsupported(path, pos)),
-        // the input itself needs no hashing: its store path is the one the
-        // lock named and its NAR hash is in the index
+        // the top is a store path, which fetchToStore copies again under its
+        // base name, as it does once the tree is on disk
         Some(At::Spool(tree, base))
             if at.rel.is_empty() && matches!(at.src, Src::Spool { accepted: None, .. }) =>
         {
             treestore::record(ev, &tree, base);
-            let sp = StorePath::from_base_name(base)
-                .map_err(|e| Error::boxed(ErrorKind::Eval, e.0, pos))?;
-            (sp, at.clone(), tree.nar_hash(), tree.nar_size())
+            let hash = tree.nar_hash();
+            (fixed(&hash)?, at.clone(), hash, tree.nar_size())
         }
         Some(At::Spool(tree, base)) => {
             treestore::record(ev, &tree, base);
@@ -709,12 +822,11 @@ pub fn copy_path_to_store(
             };
             let (hash, nar_size) =
                 nar_hash_filtered(&local, HashAlgo::Sha256, &mut filter).map_err(copy_err)?;
-            ev.trace().tree(
-                &local,
-                trace::hash_to_digest(&hash),
-                accepted.as_deref(),
-                fp,
-            );
+            let digest = trace::hash_to_digest(&hash);
+            match accepted.as_deref() {
+                Some(set) => ev.trace().tree_external(&local, digest, set, fp),
+                None => ev.trace().tree(&local, digest, None, fp),
+            }
             if saw_git {
                 purity::git_in_source(ev, path, pos)?;
             }
@@ -724,7 +836,6 @@ pub fn copy_path_to_store(
     };
     let full = ev.arena.alloc_bytes(sp.to_full_string().as_bytes());
     ev.note_store_add(&sp, "tree", nar_size, &origin, pos);
-    ev.src_to_store.insert(path.to_vec(), full);
     let origin_on_disk = origin.local().is_some();
     let o = SourceOrigin::tree(origin, hash, nar_size);
     if origin_on_disk {
@@ -732,6 +843,8 @@ pub fn copy_path_to_store(
     } else {
         ev.known.add(sp, o);
     }
+    // A cache hit can immediately read through the virtual store path.
+    ev.src_to_store.insert(path.to_vec(), full);
     Ok(full)
 }
 
@@ -743,9 +856,33 @@ pub fn is_git_entry(root: &Path, p: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
 
+    use crate::eval::EvalConfig;
     use crate::store::hash::Hash;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    #[test]
+    fn filtered_directory_observes_the_full_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("keep"), b"a").unwrap();
+        fs::write(dir.path().join("hide"), b"b").unwrap();
+        let ev = EvalConfig::new().trace(true).build();
+        let source = SrcPath::fs(
+            dir.path(),
+            Some(Arc::new(HashSet::from([dir.path().join("keep")]))),
+        );
+        assert_eq!(
+            source.read_dir(&ev).unwrap(),
+            vec![(b"keep".to_vec(), FileType::Regular)]
+        );
+        assert_eq!(
+            ev.trace().take(),
+            vec![Obs::Dir {
+                path: sys::path_to_internal(dir.path()),
+                hash: trace::dir_hash(dir.path(), &mut trace::DirBuf::default()).unwrap(),
+            }]
+        );
+    }
 
     #[test]
     fn virtual_tree_reads_go_to_the_local_files() {
@@ -782,11 +919,65 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_cache_hit_requires_a_registered_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("source");
+        fs::write(&file, b"copied bytes").unwrap();
+        let mut writer = Evaluator::new();
+        let path = writer.arena.alloc_bytes(&sys::path_to_internal(&file));
+        let mut reader = writer.clone();
+        let full = copy_path_to_store(&mut writer, path, Pos::NONE).unwrap();
+        assert_eq!(
+            copy_path_to_store(&mut reader, path, Pos::NONE).unwrap(),
+            full
+        );
+        assert_eq!(reader.nr_store_adds, 0);
+        assert_eq!(
+            resolve(&reader, full).read(&reader, true).unwrap(),
+            b"copied bytes"
+        );
+
+        // Make registration fail at its lock on a fresh pair of evaluators.
+        let mut writer = Evaluator::new();
+        let mut reader = writer.clone();
+        let known = writer.known.clone();
+        catch_unwind(AssertUnwindSafe(|| {
+            let _guard = known.lock();
+            panic!("poison the origin index");
+        }))
+        .unwrap_err();
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| copy_path_to_store(
+                &mut writer,
+                path,
+                Pos::NONE
+            )))
+            .is_err()
+        );
+        assert_eq!(writer.nr_store_adds, 1, "the copy reached registration");
+        // A miss must now report the missing source. An early cache publication
+        // would let the cloned reader return the store path despite the failure.
+        fs::remove_file(file).unwrap();
+        assert!(copy_path_to_store(&mut reader, path, Pos::NONE).is_err());
+    }
+
+    #[test]
     fn a_relative_path_inside_an_entry_joins_once() {
         let rel = |rel: &[u8], sub: &[u8]| SrcPath::spool("x", rel).join(sub).rel;
         assert_eq!(rel(b"", b""), b"");
         assert_eq!(rel(b"lib", b""), b"lib");
         assert_eq!(rel(b"", b"lib"), b"lib");
         assert_eq!(rel(b"lib", b"x.nix"), b"lib/x.nix");
+    }
+
+    #[test]
+    fn sized_source_reads_require_the_reported_byte_count() {
+        let src = b"42".as_slice();
+        let read = |size| read_disk(src, size, true);
+        assert_eq!(read(3).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(read(2).unwrap(), src);
+        assert_eq!(read(1).unwrap(), b"4");
+        assert!(read(0).unwrap().is_empty());
+        assert_eq!(read_disk(src, 0, false).unwrap(), src);
     }
 }

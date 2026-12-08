@@ -49,10 +49,11 @@ pub fn register(r: &mut Registry) {
 fn import_path(ev: &mut Evaluator, w: Word, pos: Pos) -> EvalResult<Vec<u8>> {
     let w = ev.force(w)?;
     match w.view() {
-        Value::Path(p) => Ok(p.path.to_vec()),
+        Value::Path(p) => paths::import_target(ev, p.path.to_vec(), pos),
         Value::String(s) => {
             purity::ifd(ev, s.ctx, pos)?;
-            paths::realise_path(ev, w, pos)
+            let p = paths::realise_path(ev, w, pos)?;
+            paths::import_target(ev, p, pos)
         }
         // eval.cc:coerceToString tries `tryAttrsToString` before `outPath`
         Value::Attrs(a) => {
@@ -195,7 +196,7 @@ fn say(ev: &mut Evaluator, line: String) {
     // parallel: helpers journal, the demand path prints
     if !parallel::journal(ev) {
         ev.lints.flush();
-        log::line(&line);
+        log::evaluation_message(&line);
     }
 }
 
@@ -227,15 +228,22 @@ fn add_error_context(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<
         Ok(v) => Ok(v),
         Err(mut e) => {
             let mut ctx = Vec::new();
-            let msg = ev.coerce_to_string(
-                args[0],
-                &mut ctx,
-                pos,
-                "while evaluating the error message passed to builtins.addErrorContext",
-                false,
-                false,
-                true,
-            )?;
+            let msg = ev
+                .coerce_to_string(
+                    args[0],
+                    &mut ctx,
+                    pos,
+                    "while evaluating the error message passed to builtins.addErrorContext",
+                    false,
+                    false,
+                    true,
+                )
+                .inspect_err(|message_error| {
+                    // Retrying the helper may make the original operation succeed.
+                    if !e.is_catchable() && message_error.is_catchable() {
+                        parallel::journal(ev);
+                    }
+                })?;
             e.add_trace(Pos::NONE, String::from_utf8_lossy(&msg).into_owned());
             Err(e)
         }
@@ -244,7 +252,11 @@ fn add_error_context(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<
 
 fn try_eval(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
     #[cfg(feature = "stats2")]
-    let scope = ev.arena.stats.census.scope_enter(ev.arena.bytes_allocated);
+    let scope = ev
+        .arena
+        .stats
+        .census
+        .scope_enter(ev.arena.bytes_allocated, ev.par.on);
     let r = ev.force(args[0]);
     #[cfg(feature = "stats2")]
     if scope {
@@ -265,7 +277,7 @@ fn try_eval(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
         Err(e) if e.is_catchable() => (Word::FALSE, Word::FALSE),
         Err(e) => return Err(e),
     };
-    let mut entries = vec![
+    let mut entries = [
         (ev.s.success, Pos::NONE, success),
         (ev.s.value, Pos::NONE, value),
     ];

@@ -9,6 +9,13 @@ let
       ln -sf "$f" "seeds/$(echo "$f" | sha1sum | cut -c1-40)"
     done
   '';
+  cachedSeeds = script: let
+    corpus = pkgs.runCommand "iets-parse-seeds" { } ''
+      mkdir seeds
+      ${script}
+      mv seeds "$out"
+    '';
+  in ''cp -R ${corpus}/. seeds/'';
   # what each libFuzzer binary is run with; the seeds go to a directory `seeds`.
   # `runs` is the number of inputs of a check, seeds included; the comments of
   # the checks give the time this takes on an x86_64 builder.
@@ -16,7 +23,7 @@ let
     parse = {
       flags = "-max_len=4096 -dict=${../fuzz/parse.dict}";
       # an eighth of nixpkgs in a check
-      seeds = every: ''
+      seeds = every: cachedSeeds ''
         find ${nixpkgs} -name '*.nix' -size -32k | awk 'NR % ${toString every} == 0' | while read -r f; do
           ln -s "$f" "seeds/$(echo "$f" | sha1sum | cut -c1-40)"
         done
@@ -73,7 +80,9 @@ let
       meta.license = lib.licenses.lgpl21Plus;
     });
   # the libFuzzer binaries, built as cargo-fuzz 0.13 builds them (cargo fuzz
-  # build -v), in one cargo call for every target and on cached deps
+  # build -v), in one cargo call for every target and on cached deps. Without
+  # its -Ccodegen-units=1: one unit compiles iets on a single core, which takes
+  # most of the build, and the fuzzers run only some 6 % faster for it
   fuzzerArgs = {
     pname = "iets-fuzzers";
     version = "0.0.0";
@@ -92,7 +101,6 @@ let
       "--cfg fuzzing"
       "-Cllvm-args=-simplifycfg-branch-fold-threshold=0"
       "-Cllvm-args=-sanitizer-coverage-stack-depth"
-      "-Ccodegen-units=1"
     ];
   };
   fuzzerBuild = what: ''
@@ -100,6 +108,7 @@ let
       --config 'profile.release.debug="line-tables-only"' ${what}
   '';
   fuzzers = craneLib.mkCargoDerivation (fuzzerArgs // {
+    doInstallCargoArtifacts = false;
     # the dummy bins of the deps cannot link without libFuzzer
     cargoArtifacts = craneLib.buildDepsOnly (fuzzerArgs // { buildPhaseCargoCommand = fuzzerBuild "--lib"; });
     buildPhaseCargoCommand = fuzzerBuild (lib.concatMapStringsSep " " (t: "--bin ${t}") (builtins.attrNames targets));

@@ -8,7 +8,7 @@ use crate::sys::fs::symlink;
 use crate::sys::net::UnixStream;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Path, PathBuf, absolute};
 use std::process::{Child, Command, Stdio};
 use std::{env, fs, mem, str, thread};
 
@@ -19,6 +19,7 @@ use super::event::{Event, Failed, Log, Phase, Started, Stopped};
 use super::grpc::GrpcConfig;
 use super::grpc::drvwire::PathInfo;
 use crate::config::{self, Config};
+use crate::env::Env;
 use crate::error::{self, Error, Result};
 use crate::log::{
     self, ACT_BUILD, ACT_BUILDS, LVL_INFO, RES_BUILD_LOG_LINE, RES_PROGRESS, RES_SET_PHASE,
@@ -43,6 +44,9 @@ pub struct Options {
     pub try_fallback: bool,
     /// `max-silent-time` in seconds; `0` is no limit.
     pub max_silent_time: u64,
+    /// `timeout` in seconds; `0` is no limit. The daemon gets it with the
+    /// overrides, a gRPC build with the request.
+    pub build_timeout: u64,
     /// The override map: `Config::forwarded`.
     pub overrides: Vec<(String, String)>,
 }
@@ -57,6 +61,7 @@ impl Default for Options {
             substitutes: true,
             try_fallback: false,
             max_silent_time: 0,
+            build_timeout: 0,
             overrides: Vec::new(),
         }
     }
@@ -67,6 +72,17 @@ impl TryFrom<&Config> for Options {
 
     fn try_from(c: &Config) -> Result<Options> {
         Ok(Options {
+            overrides: c.forwarded(),
+            ..Options::fields(c)?
+        })
+    }
+}
+
+impl Options {
+    /// Native builds send the fixed fields only. Classic mode also forwards
+    /// store overrides, which can change the keys and substituters a daemon trusts.
+    pub(crate) fn fields(c: &Config) -> Result<Options> {
+        Ok(Options {
             max_jobs: c.max_jobs()?,
             cores: c.cores()?,
             keep_going: c.keep_going()?,
@@ -74,7 +90,8 @@ impl TryFrom<&Config> for Options {
             substitutes: c.bool("substitute")?.unwrap_or(true),
             try_fallback: c.bool("fallback")?.unwrap_or(false),
             max_silent_time: c.int("max-silent-time")?.unwrap_or(0),
-            overrides: c.forwarded(),
+            build_timeout: c.int("timeout")?.unwrap_or(0),
+            overrides: Vec::new(),
         })
     }
 }
@@ -133,7 +150,11 @@ const DEFAULT_SOCKET: &str = "/nix/var/nix/daemon-socket/socket";
 /// The local daemon's socket, as uds-remote-store.cc:getDaemonSocketPath
 /// picks it.
 pub fn default_socket() -> PathBuf {
-    let var = |n| env::var_os(n).filter(|v| !v.is_empty());
+    default_socket_in(&Env::process())
+}
+
+fn default_socket_in(env: &Env) -> PathBuf {
+    let var = |n| env.var_os(n).filter(|v| !v.is_empty());
     if let Some(p) = var("NIX_DAEMON_SOCKET_PATH") {
         return PathBuf::from(p);
     }
@@ -179,7 +200,7 @@ impl Transport {
         if let Some(cfg) = GrpcConfig::parse(url, default_system) {
             return Ok(Some(Transport::Grpc(Box::new(cfg?))));
         }
-        Transport::parse_worker(url)
+        Transport::parse_worker(url, &Env::process())
     }
 
     /// The store as Nix's getHumanReadableURI names it, for the log.
@@ -197,11 +218,11 @@ impl Transport {
         }
     }
 
-    fn parse_worker(url: &str) -> Result<Option<Transport>> {
+    pub(crate) fn parse_worker(url: &str, env: &Env) -> Result<Option<Transport>> {
         // `auto` is nix.conf's default `store`, which iets answers with the
         // daemon: it has no local store of its own (docs/reference/settings.md).
         if url == "daemon" || url == "unix://" || url == "auto" || url.is_empty() {
-            return Ok(Some(Transport::Unix(default_socket())));
+            return Ok(Some(Transport::Unix(default_socket_in(env))));
         }
         if let Some(path) = url.strip_prefix("unix://") {
             return Ok(Some(Transport::Unix(PathBuf::from(path))));
@@ -484,6 +505,8 @@ pub struct BuildResult {
     pub path: String,
     pub status: u64,
     pub msg: String,
+    /// Resolved paths, including outputs of deferred derivations.
+    pub outputs: BTreeMap<String, Option<String>>,
 }
 
 impl BuildResult {
@@ -498,6 +521,8 @@ pub struct Connection {
     to: BufWriter<Counting<Box<dyn Write + Send>>>,
     from: BufReader<Box<dyn Read + Send>>,
     child: Option<Child>,
+    /// An upload permits another op only after its complete daemon reply.
+    upload_pending: bool,
     pub minor: u64,
     pub daemon_nix_version: String,
     /// `Some(true)` when the daemon trusts us (protocol >= 1.35).
@@ -664,6 +689,7 @@ impl Connection {
             ),
             from: BufReader::with_capacity(1 << 20, from),
             child,
+            upload_pending: false,
             minor: 0,
             daemon_nix_version: String::new(),
             trusted: None,
@@ -690,7 +716,8 @@ impl Connection {
         self.to.flush().map_err(conn)
     }
 
-    fn sync_stats(&mut self) {
+    fn end_stderr(&mut self) {
+        self.upload_pending = false;
         self.stats.bytes_sent = self.bytes_sent();
     }
 
@@ -749,7 +776,18 @@ impl Connection {
         Ok(())
     }
 
+    fn check_upload(&self) -> Result<()> {
+        if self.upload_pending {
+            return Err(Error::Protocol(
+                "incomplete store upload; reopen the connection".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn op(&mut self, op: Op) -> Result<()> {
+        self.check_upload()?;
+        self.upload_pending = matches!(op, Op::AddMultipleToStore);
         self.stats.ops += 1;
         self.stats.round_trips += 1;
         write_u64(self.w(), op as u64)
@@ -789,7 +827,7 @@ impl Connection {
         loop {
             match read_u64(self.r())? {
                 STDERR_LAST => {
-                    self.sync_stats();
+                    self.end_stderr();
                     return Ok(());
                 }
                 STDERR_NEXT => {
@@ -884,7 +922,7 @@ impl Connection {
                 }
                 STDERR_ERROR => {
                     let e = self.read_error()?;
-                    self.sync_stats();
+                    self.end_stderr();
                     return Err(e);
                 }
                 STDERR_READ | STDERR_WRITE => {
@@ -997,6 +1035,7 @@ impl Connection {
         paths: &[impl AsRef<str>],
         on_event: &mut dyn FnMut(Event),
     ) -> Result<usize> {
+        self.check_upload()?;
         let mut chunks = paths.chunks(TEMP_ROOT_CHUNK).peekable();
         while let Some(chunk) = chunks.next() {
             for path in chunk {
@@ -1060,9 +1099,17 @@ impl Connection {
         write_u64(self.w(), u64::from(dont_check_sigs))?;
         self.flush()?;
         let mut sink = FramedSink::new(&mut self.to);
-        body(&mut sink).map_err(conn)?;
-        sink.finish().map_err(conn)?;
-        self.process_stderr(on_event)
+        let result = body(&mut sink);
+        if result.is_err() {
+            // Do not send the tail of an object the producer failed to complete.
+            sink.discard_buffer();
+        }
+        let reply = sink
+            .finish()
+            .map_err(conn)
+            .and_then(|()| self.process_stderr(on_event));
+        result.map_err(conn)?;
+        reply
     }
 
     /// `BuildPathsWithResults` in normal mode; `paths` are legacy derived paths
@@ -1119,11 +1166,21 @@ impl Connection {
         }
         let r = self.r();
         let outputs = read_u64(r)?;
+        let mut built_outputs = BTreeMap::new();
         for _ in 0..outputs {
-            wire::drv_output(&read_str(r)?).map_err(conn)?;
-            wire::realisation(&wire::read_bytes(r, wire::MAX_STRING)?).map_err(conn)?;
+            let id = read_str(r)?;
+            wire::drv_output(&id).map_err(conn)?;
+            let name = id.split_once('!').expect("validated output id").1;
+            check_name(name).map_err(|e| Error::Protocol(e.to_string()))?;
+            let path = wire::realisation(&wire::read_bytes(r, wire::MAX_STRING)?).map_err(conn)?;
+            built_outputs.insert(name.to_string(), Some(path.to_string()));
         }
-        Ok(BuildResult { path, status, msg })
+        Ok(BuildResult {
+            path,
+            status,
+            msg,
+            outputs: built_outputs,
+        })
     }
 
     /// `QueryMissing`; `paths` are derived paths, as for `BuildPathsWithResults`.
@@ -1187,9 +1244,21 @@ impl Connection {
     /// `AddIndirectRoot` (uds-remote-store.cc:addIndirectRoot): registers `path`, an
     /// existing symlink into the store that the caller created, as a GC root. The daemon
     /// links `/nix/var/nix/gcroots/auto/<hash>` to it.
-    pub fn add_indirect_root(&mut self, path: &str, on_event: &mut dyn FnMut(Event)) -> Result<()> {
+    pub fn add_indirect_root(
+        &mut self,
+        path: impl AsRef<Path>,
+        on_event: &mut dyn FnMut(Event),
+    ) -> Result<()> {
+        let path = path.as_ref();
+        let full;
+        let path = if path.is_relative() {
+            full = absolute(path)?;
+            &full
+        } else {
+            path
+        };
         self.op(Op::AddIndirectRoot)?;
-        write_str(self.w(), path.as_bytes())?;
+        write_str(self.w(), path.as_os_str().as_encoded_bytes())?;
         self.process_stderr(on_event)?;
         // uds-remote-store.cc:addIndirectRoot: readInt
         wire::read_num(self.r(), u32::MAX.into()).map_err(conn)?;
@@ -1235,10 +1304,7 @@ impl Connection {
         free_for_a_root(root)?;
         replace_symlink(store_path, root)
             .map_err(|e| Error::io(format!("cannot create {}", root.display()), e))?;
-        let root_s = root
-            .to_str()
-            .ok_or_else(|| Error::Usage("gc root path is not UTF-8".into()))?;
-        self.add_indirect_root(root_s, &mut |_| {})
+        self.add_indirect_root(root, &mut |_| {})
     }
 
     /// `NarFromPath`: `sink` reads exactly the NAR from the connection.
@@ -1259,21 +1325,28 @@ impl Connection {
 /// indirect-root-store.cc:addPermRoot: a root replaces nothing but a symlink
 /// that already points into the store. Everything else stays as it is.
 pub fn free_for_a_root(root: &Path) -> Result<()> {
-    let Ok(m) = fs::symlink_metadata(root) else {
-        return Ok(());
-    };
-    let into_store = m.file_type().is_symlink()
-        && fs::read_link(root).is_ok_and(|t| {
-            t.to_string_lossy()
-                .starts_with(&format!("{}/", super::super::store::path::store_dir()))
-        });
-    if into_store {
+    if root_is_replaceable(root) {
         return Ok(());
     }
     Err(Error::Store(format!(
         "cannot create symlink \"{}\"; already exists",
         root.display()
     )))
+}
+
+pub(crate) fn root_is_replaceable(root: &Path) -> bool {
+    let Ok(m) = fs::symlink_metadata(root) else {
+        return true;
+    };
+    m.file_type().is_symlink()
+        && fs::read_link(root).is_ok_and(|target| {
+            target.strip_prefix(path::store_dir()).is_ok_and(|rest| {
+                matches!(
+                    rest.components().next(),
+                    Some(std::path::Component::Normal(_))
+                )
+            })
+        })
 }
 
 /// file-system.cc:replaceSymlink: a temporary link renamed over `link`.
@@ -1314,6 +1387,7 @@ mod tests {
             path: String::new(),
             status,
             msg: String::new(),
+            outputs: BTreeMap::new(),
         };
         assert!(r(0).success() && r(13).success());
         assert!(!r(256).success() && !r(269).success() && !r(3).success());

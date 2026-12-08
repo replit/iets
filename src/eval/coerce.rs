@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use super::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::builtins::store_hooks;
 use crate::lint::{LintId, coerce};
+use crate::parallel::fanout_list_coerce;
 use crate::runtime::{Cell, Ctx, Taint, Value, ValueType, Word};
 
 impl Evaluator {
@@ -26,6 +27,32 @@ impl Evaluator {
         copy_to_store: bool,
         canonicalize: bool,
     ) -> EvalResult<Cow<'static, [u8]>> {
+        self.coerce_string_with(
+            w,
+            ctx,
+            pos,
+            err_ctx,
+            coerce_more,
+            copy_to_store,
+            canonicalize,
+            |_, bytes| bytes,
+        )
+    }
+
+    /// Complete a coercion with the value that supplied its bytes. Following
+    /// outPath or __toString preserves the leaf without evaluating it twice.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn coerce_string_with<T>(
+        &mut self,
+        w: Word,
+        ctx: &mut Vec<Ctx>,
+        pos: Pos,
+        err_ctx: &str,
+        coerce_more: bool,
+        copy_to_store: bool,
+        canonicalize: bool,
+        finish: impl FnOnce(Word, Cow<'static, [u8]>) -> T,
+    ) -> EvalResult<T> {
         self.enter_call(pos)?;
         let r = self.coerce_inner(
             w,
@@ -35,13 +62,14 @@ impl Evaluator {
             coerce_more,
             copy_to_store,
             canonicalize,
+            finish,
         );
         self.call_depth -= 1;
         r
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn coerce_inner(
+    fn coerce_inner<T>(
         &mut self,
         w: Word,
         ctx: &mut Vec<Ctx>,
@@ -50,9 +78,10 @@ impl Evaluator {
         coerce_more: bool,
         copy_to_store: bool,
         canonicalize: bool,
-    ) -> EvalResult<Cow<'static, [u8]>> {
+        finish: impl FnOnce(Word, Cow<'static, [u8]>) -> T,
+    ) -> EvalResult<T> {
         let w = self.force(w)?;
-        match w.view() {
+        let bytes: EvalResult<Cow<'static, [u8]>> = match w.view() {
             Value::String(s) => {
                 ctx.extend_from_slice(s.ctx);
                 Ok(Cow::Borrowed(s.bytes))
@@ -74,9 +103,10 @@ impl Evaluator {
             }
             Value::Attrs(a) => {
                 if let Some(f) = a.get(self.s.to_string) {
+                    self.to_string_calls = self.to_string_calls.wrapping_add(1);
                     let f = self.force_cell(&f.cell)?;
                     let r = self.call1(f, w, pos)?;
-                    return self.coerce_to_string(
+                    return self.coerce_string_with(
                         r,
                         ctx,
                         pos,
@@ -84,12 +114,13 @@ impl Evaluator {
                         coerce_more,
                         copy_to_store,
                         canonicalize,
+                        finish,
                     );
                 }
-                match a.get(self.s.out_path) {
+                return match a.get(self.s.out_path) {
                     Some(o) => {
                         let v = o.cell.get();
-                        self.coerce_to_string(
+                        self.coerce_string_with(
                             v,
                             ctx,
                             pos,
@@ -97,10 +128,11 @@ impl Evaluator {
                             coerce_more,
                             copy_to_store,
                             canonicalize,
+                            finish,
                         )
                     }
                     None => self.cannot_coerce(w, pos, err_ctx),
-                }
+                };
             }
             Value::Bool(b) if coerce_more => Ok(Cow::Borrowed(if b { b"1" } else { b"" })),
             Value::Int(i) if coerce_more => Ok(Cow::Owned(i.to_string().into_bytes())),
@@ -115,6 +147,9 @@ impl Evaluator {
             )),
             Value::Null if coerce_more => Ok(Cow::Borrowed(b"")),
             Value::List(l) if coerce_more => {
+                // a helper that walks ahead skips this list while its cell is
+                // being forced here, and would not come back to it
+                fanout_list_coerce(self, l);
                 let mut out: Vec<u8> = Vec::new();
                 let cells = l.cells();
                 for (n, c) in cells.iter().enumerate() {
@@ -145,7 +180,8 @@ impl Evaluator {
                 Ok(Cow::Owned(out))
             }
             _ => self.cannot_coerce(w, pos, err_ctx),
-        }
+        };
+        Ok(finish(w, bytes?))
     }
 
     /// `path` lies under the store directory.
@@ -226,7 +262,7 @@ impl Evaluator {
         let (a, b) = (x.get(), y.get());
         let fa = self.force_cell(x)?;
         let fb = self.force_cell(y)?;
-        self.eq_values(a, fa, b, fb, pos)
+        self.deeper(pos, |ev| ev.eq_values(a, fa, b, fb, pos))
     }
 
     fn eq_forced(&mut self, a: Word, b: Word, pos: Pos) -> EvalResult<bool> {
@@ -285,19 +321,12 @@ impl Evaluator {
             (Value::Path(x), Value::Path(y)) => Ok(x.path < y.path),
             (Value::List(x), Value::List(y)) => {
                 let (cx, cy) = (x.cells(), y.cells());
-                let mut i = 0;
-                loop {
-                    if i == cy.len() {
-                        return Ok(false);
+                for (left, right) in cx.iter().zip(cy) {
+                    if !self.eq_cells(left, right, pos)? {
+                        return self.less_than(left.get(), right.get(), pos);
                     }
-                    if i == cx.len() {
-                        return Ok(true);
-                    }
-                    if !self.eq_cells(&cx[i], &cy[i], pos)? {
-                        return self.less_than(cx[i].get(), cy[i].get(), pos);
-                    }
-                    i += 1;
                 }
+                Ok(cx.len() < cy.len())
             }
             _ => bail!(
                 ErrorKind::Eval,

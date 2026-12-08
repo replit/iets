@@ -19,6 +19,80 @@ use e2e::classic::{Both, Checks, Farm, NAMES, show};
 use e2e::{Store, ok, resolved, stderr, stdout};
 use sha2::{Digest, Sha256};
 
+/// `UPDATE_NIX_SETTINGS=1` writes `src/config/nix.rs`, on Linux. The Nix on
+/// `PATH` is the pinned one in the flake check only, so this runs there.
+#[test]
+fn the_settings_are_those_of_nix() {
+    let update = env::var_os("UPDATE_NIX_SETTINGS").is_some();
+    if !update && env::var_os("IETS_TEST_E2E").is_none() {
+        return;
+    }
+    let nix = |args: &[&str]| -> serde_json::Value {
+        // the sandbox of the flake check has no nix.conf to enable it
+        let out = Command::new(resolved("nix"))
+            .args(args)
+            .env("NIX_CONFIG", "extra-experimental-features = nix-command")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "nix {args:?}: {}", stderr(&out));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let flags = nix(&["__dump-cli"])["args"]["flags"].take();
+    let mut rows = Vec::new();
+    for (name, s) in nix(&["config", "show", "--json"]).as_object().unwrap() {
+        let default = &s["defaultValue"];
+        let kind = if default.is_boolean() {
+            "Bool"
+        } else if default.is_number() {
+            "Int"
+        } else if flags.get(format!("extra-{name}")).is_some() {
+            "List"
+        } else {
+            "Other"
+        };
+        let aliases = s["aliases"].as_array().unwrap().iter();
+        let mut aliases: Vec<String> = aliases.map(|a| a.to_string()).collect();
+        aliases.sort();
+        let aliases = aliases.join(", ");
+        rows.push(format!("    (\"{name}\", Kind::{kind}, &[{aliases}]),\n"));
+    }
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/config/nix.rs");
+    if cfg!(target_os = "macos") {
+        // Nix has no setting of the Linux sandbox here
+        let have = fs::read_to_string(&file).unwrap();
+        for row in rows {
+            assert!(have.contains(&row), "{row}");
+        }
+    } else {
+        // the one setting that Nix has on macOS only
+        rows.push("    (\"darwin-log-sandbox-violations\", Kind::Bool, &[]),\n".into());
+        rows.sort();
+        let want = format!(
+            "//! The settings of Nix on Linux and on macOS, each with its old names.\n\
+             //! tests/classic_fallback.rs writes this file.\n\n\
+             use super::Kind;\n\n\
+             #[rustfmt::skip]\n\
+             pub const SETTINGS: &[(&str, Kind, &[&str])] = &[\n{}];\n",
+            rows.concat()
+        );
+        if update {
+            fs::write(&file, &want).unwrap();
+        }
+        let have = fs::read_to_string(&file).unwrap();
+        assert!(have == want, "{} is not what Nix says", file.display());
+    }
+
+    let settings = flags
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, f)| f["category"] == "Options to override configuration settings");
+    for (name, f) in settings {
+        let ours = iets::config::flag(&format!("--{name}")).map(|(_, v)| u64::from(v.is_none()));
+        assert_eq!(ours, f["arity"].as_u64(), "--{name}");
+    }
+}
+
 #[test]
 fn fallbacks() {
     let s = store!();
@@ -216,9 +290,8 @@ fn fallbacks() {
         .output()
         .unwrap();
     c.check(
-        "iets eval refuses import from derivation",
-        o.status.code() == Some(3)
-            && stderr(&o).contains("import from derivation is not supported"),
+        "iets eval builds an import from derivation",
+        o.status.success() && stdout(&o) == "42",
         stderr(&o),
     );
 
@@ -378,7 +451,7 @@ fn fetchers() {
     fs::write(Path::new(&t).join("f"), "stale\n").unwrap();
 
     c.same(
-        "fetchTarball falls back and prints the real result",
+        "fetchTarball without a hash prints the real result",
         &f.both(
             "nix-instantiate",
             &["--eval", "-E", &format!("builtins.fetchTarball \"{tgz}\"")],
@@ -403,7 +476,7 @@ fn fetchers() {
             ),
         ),
         (
-            "fetchurl without a hash falls back in an impure evaluation",
+            "fetchurl without a hash in an impure evaluation",
             "nix-instantiate",
             vec!["--eval", "-E"],
             format!(r#"builtins.fetchurl "{fu}""#),
@@ -433,7 +506,16 @@ fn fetchers() {
     ];
     for (label, name, mut a, e) in cases {
         a.push(&e);
-        c.same(label, &f.both(name, &a));
+        let b = f.both(name, &a);
+        // Nix 2.36 reads the tree at the path of a `fetchTarball` with a
+        // hash when the store did not register it (docs/reference/divergences.md)
+        if label == "fetchTarball does not take an invalid path" {
+            let ran = b.ours.status.success() && b.real.status.success();
+            let ok = ran && stdout(&b.ours) == "hi" && stdout(&b.real) == "stale";
+            c.check(label, ok, show(&b));
+            continue;
+        }
+        c.same(label, &b);
     }
     // a mismatch exits 1, where nix exits 102 (docs/reference/builtins.md)
     let e = format!(
@@ -511,7 +593,7 @@ fn fetch_git() {
     };
     for (label, arg, mode) in [
         ("of a clean working tree", path.clone(), "--impure"),
-        ("of a file URL", url, "--impure"),
+        ("of a file URL", url.clone(), "--impure"),
         (
             "with name, shallow and exportIgnore = false",
             format!(r#"{{ url = {path}; name = "x"; shallow = true; exportIgnore = false; }}"#),
@@ -565,6 +647,49 @@ fn fetch_git() {
     ] {
         one(&mut c, label, &arg, mode);
     }
+    let tree_cases = [
+        ("of a set", format!(r#"{{ type = "git"; url = {url}; }}"#)),
+        (
+            "of a rev",
+            format!(r#"{{ type = "git"; url = {url}; rev = "{rev}"; }}"#),
+        ),
+        (
+            "that is not shallow",
+            format!(r#"{{ type = "git"; url = {url}; shallow = false; }}"#),
+        ),
+        ("of a URL", format!("\"git+{}", &url[1..])),
+    ];
+    let tree = |c: &mut Checks, state: &str| {
+        for (label, arg) in &tree_cases {
+            let expr = format!(
+                r#"let r = builtins.fetchTree ({arg}); in builtins.removeAttrs r [ "outPath" ] // {{ out = r.outPath; }}"#
+            );
+            let args = ["eval", "--impure", "--json", "--expr", &expr];
+            c.same(
+                &format!("fetchTree {label}, {state}"),
+                &native(&f, &s, &args),
+            );
+        }
+    };
+    tree(&mut c, "clean");
+    let empty = s.dir().join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    git(&empty, &["init", "-q"]);
+    let no_commit = |c: &mut Checks, state: &str| {
+        let expr = format!(
+            r#"builtins.removeAttrs (builtins.fetchTree {{ type = "git"; url = "file://{}"; }}) [ "outPath" ]"#,
+            empty.display()
+        );
+        let args = ["eval", "--impure", "--json", "--expr", &expr];
+        c.same(
+            &format!("fetchTree without a commit, {state}"),
+            &native(&f, &s, &args),
+        );
+    };
+    no_commit(&mut c, "clean");
+    fs::write(empty.join("staged"), "s\n").unwrap();
+    git(&empty, &["add", "staged"]);
+    no_commit(&mut c, "dirty");
     // a rev locks the result, not where a pure evaluation reads it from: the
     // repository is no part of the run, so iets refuses where nix reads it
     // (docs/reference/divergences.md)
@@ -587,6 +712,7 @@ fn fetch_git() {
     fs::write(repo.join(".gitattributes"), "sub/b export-ignore\n").unwrap();
     git(&repo, &["add", ".gitattributes"]);
     one(&mut c, "of a dirty working tree", &path, "--impure");
+    tree(&mut c, "dirty");
     let o = f
         .ours("nix")
         .args([
@@ -1074,6 +1200,13 @@ fn fetch_git_lfs() {
         format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {size}\n");
     fs::write(work.join("big.bin"), pointer).unwrap();
     fs::write(work.join("small"), "small\n").unwrap();
+    fs::write(
+        work.join("flake.nix"),
+        r#"{
+          inputs.self.lfs = true;
+          outputs = { self }: { result = [ self.outPath (builtins.readFile (self + "/big.bin")) ]; };
+        }"#,
+    ).unwrap();
     git(&work, &["add", "-A"]);
     e2e::git_commit(&work, "lfs", "1700000000 +0000");
     let rev_was = git(&work, &["rev-parse", "HEAD"]);
@@ -1084,6 +1217,15 @@ fn fetch_git_lfs() {
     );
     let args = ["eval", "--impure", "--raw", "--expr", &expr];
     c.same("fetchGit lfs", &native(&f, &s, &args));
+    let flake = format!("git+file://{}?rev={rev}#result", work.display());
+    let result = native(&f, &s, &["eval", "--json", &flake]);
+    c.check(
+        "pinned root flake LFS tree and contents",
+        result.real.status.success()
+            && result.ours.status.success()
+            && result.ours.stdout == result.real.stdout,
+        show(&result),
+    );
     // git-lfs takes an `lfs.url` as it is, also from a committed `.lfsconfig`
     git(&work, &["remote", "remove", "origin"]);
     let lfsconfig = format!("[lfs]\n\turl = {base}/custom\n");

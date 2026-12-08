@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -11,28 +12,32 @@ use crate::api::build as apibuild;
 use crate::api::build::Dispatch;
 use crate::api::installable::roots_of;
 use crate::api::render::{Outcomes, Report};
+use crate::argv;
 use crate::build::fixhash::{self, Answer};
 use crate::build::render::Style;
 use crate::build::{Outcome, Target};
 use crate::cli::help::{arg_error, each_arg};
 use crate::cli::render::{self, text};
 use crate::cli::{
-    self, EvalArgs, Input, Run, build_targets, devenv, parse_eval_args, report, run_for,
+    self, EvalArgs, Input, Run, devenv, parse_eval_args_with_overrides, report, run_for,
 };
+use crate::config;
 use crate::error::Error as CrateError;
 use crate::eval::{self, Evaluator};
 use crate::log;
 use crate::provenance::{Provenance, SourceMap};
 use crate::remote::plan::{Inputs, Plan};
 use crate::remote::worker::{self, Missing};
-use crate::session::Session;
+use crate::session::{self, Session};
 use crate::settings::FixHashes;
 use crate::store::path::{StorePath, drv_name};
 use crate::syntax::symbol::FxHashMap;
-use crate::trace::run::{BuildTables, Cache};
+use crate::trace::run::Cache;
 use crate::trace::wire;
 
+#[derive(Default)]
 struct BuildArgs {
+    config: config::Config,
     url: Option<String>,
     timings: bool,
     no_build: bool,
@@ -45,6 +50,9 @@ struct BuildArgs {
     sources: HashMap<String, PathBuf>,
     /// What names this run's roots in the roots store ([`keep_outputs`]).
     root_key: Vec<Vec<u8>>,
+    /// `--option`, `-j` and `--cores`, for the warnings about the settings
+    /// the builder does not get.
+    overrides: Vec<(String, String)>,
 }
 
 /// `iets build`: evaluate to derivations and ship their closure from memory, or (legacy)
@@ -101,20 +109,15 @@ pub fn cmd_build(argv: &[String]) -> i32 {
     }
 }
 
-fn parse(argv: &[String]) -> (BuildArgs, EvalArgs) {
-    let mut b = BuildArgs {
-        url: None,
-        timings: false,
-        no_build: false,
-        dry_run: false,
-        json: false,
-        keep_going: false,
-        fetch_to: None,
-        out_link: None,
-        outputs: Vec::new(),
-        sources: HashMap::new(),
-        root_key: Vec::new(),
+pub(super) fn source_override(sources: &mut HashMap<String, PathBuf>, spec: &str) {
+    let Some((store, local)) = spec.split_once('=') else {
+        arg_error(format!("--source wants STOREPATH=LOCAL, got '{spec}'"))
     };
+    sources.insert(store.to_owned(), argv::os(local).into());
+}
+
+fn parse(argv: &[String]) -> (BuildArgs, EvalArgs) {
+    let mut b = BuildArgs::default();
     let mut rest: Vec<String> = Vec::new();
     each_arg(argv, |s, next| match s {
         "--builder" => b.url = Some(next()),
@@ -123,35 +126,33 @@ fn parse(argv: &[String]) -> (BuildArgs, EvalArgs) {
         "--dry-run" => b.dry_run = true,
         "--json" => b.json = true,
         "-k" | "--keep-going" => b.keep_going = true,
-        "--fetch-to" => b.fetch_to = Some(next().into()),
+        "--fetch-to" => b.fetch_to = Some(argv::os(&next()).into()),
         "-o" | "--out-link" => b.out_link = Some(next()),
         "--out" => b.outputs.push(next()),
-        "--source" => {
-            let spec = next();
-            let Some((store, local)) = spec.split_once('=') else {
-                arg_error(format!("--source wants STOREPATH=LOCAL, got '{spec}'"))
-            };
-            b.sources.insert(store.to_string(), local.into());
-        }
+        "--source" => source_override(&mut b.sources, &next()),
         s => rest.push(s.to_string()),
     });
-    let a = parse_eval_args(&rest);
+    let (a, overrides) = parse_eval_args_with_overrides(&rest);
     b.root_key = root_key(&installables(&a));
+    b.config = config::Config::load(&overrides).unwrap_or_else(|e| session::exit(e.report()));
+    b.overrides = overrides;
     (b, a)
 }
 
 /// One `EvalArgs` per installable, sorted and without repeats, so every order
 /// of the same set is one job and one cache entry.
 fn installables(a: &EvalArgs) -> Vec<EvalArgs> {
-    let mut all: Vec<EvalArgs> = Vec::new();
-    for input in a.more.iter().cloned().chain(a.input.clone()) {
-        let mut one = a.clone();
-        one.more = Vec::new();
-        one.input = Some(input);
-        all.push(one);
+    let mut common = a.clone();
+    if common.more.is_empty() {
+        return vec![common];
     }
-    if all.is_empty() {
-        all.push(a.clone());
+    let more = mem::take(&mut common.more);
+    let mut all = Vec::with_capacity(more.len() + 1);
+    for input in more.into_iter().chain(common.input.take()) {
+        all.push(EvalArgs {
+            input: Some(input),
+            ..common.clone()
+        });
     }
     all.sort_by_cached_key(label);
     all.dedup_by_key(|a| label(a));
@@ -230,32 +231,23 @@ fn build_once(argv: &[String]) -> i32 {
         run
     };
     if let Some(code) = run.hit(|c| {
-        let BuildTables {
-            roots,
-            drvs,
-            sources,
-            fetched,
-        } = c.read_build()?;
+        let tables = c.read_build()?;
         c.replay_warnings();
         if b.timings {
             eprintln!(
                 "eval: skipped, {} derivations and {} sources from the cache, {:.3}s",
-                drvs.len(),
-                sources.len(),
+                tables.drvs.len(),
+                tables.sources.len(),
                 t0.elapsed().as_secs_f64()
             );
         }
-        let (root_paths, outputs) = build_targets(&b.outputs, &roots);
-        let prov = Provenance::from_map(SourceMap::from_sources(&sources));
-        let inputs = Inputs {
-            drvs: &drvs,
-            sources: &sources,
-            fetched: &fetched,
-        };
-        Some(build_roots(&b, &root_paths, &outputs, inputs, &prov))
+        let prov = Provenance::from_map(SourceMap::from_sources(&tables.sources));
+        Some(build_roots(&b, &tables.roots, tables.inputs(), &prov))
     }) {
         return code;
     }
+    let mut run = run;
+    run.cfg = run.cfg.builds(true).builder(b.url.clone());
     // parallel: eval and build run as the main fiber
     cli::run_parallel(run, move |ev, cache| build_eval(ev, &b, all, t0, cache))
 }
@@ -307,7 +299,10 @@ fn build_eval(
     t0: Instant,
     cache: Option<Cache>,
 ) -> i32 {
-    let roots = match resolve_all(ev, all) {
+    let roots = resolve_all(ev, all);
+    // before the roots get a renderer of their own
+    ev.realise.close();
+    let roots = match roots {
         Ok(r) => r,
         Err(e) => return report(ev, &e),
     };
@@ -323,7 +318,6 @@ fn build_eval(
     if let Some(c) = &cache {
         c.write(ev, &wire::encode_roots(&roots), true);
     }
-    let (root_paths, outputs) = build_targets(&b.outputs, &roots);
     let prov = Provenance::snapshot(ev);
     let drvs = ev.drv.drvs.lock();
     let sources = ev.known.origins();
@@ -333,7 +327,7 @@ fn build_eval(
         sources: &sources,
         fetched: &fetched,
     };
-    build_roots(b, &root_paths, &outputs, inputs, &prov)
+    build_roots(b, &roots, inputs, &prov)
 }
 
 /// Legacy mode: `DRV` is a `.drv` store path, or a copy of the file named
@@ -366,8 +360,7 @@ fn build_drv_file(b: &BuildArgs, root_arg: &str) -> i32 {
     let prov = Provenance::from_map(SourceMap::from_sources(&sources));
     build_roots(
         b,
-        &[root],
-        &b.outputs,
+        &[(root, None)],
         Inputs {
             drvs: &drvs,
             sources: &sources,
@@ -379,21 +372,33 @@ fn build_drv_file(b: &BuildArgs, root_arg: &str) -> i32 {
 
 fn build_roots(
     b: &BuildArgs,
-    roots: &[StorePath],
-    outputs: &[String],
+    roots: &[(StorePath, Option<String>)],
     inputs: Inputs<'_>,
     prov: &Provenance,
 ) -> i32 {
     if roots.is_empty() {
         return no_output("nothing to build: the expression has no derivation in it");
     }
-    let cfg = apibuild::config();
-    let transport = match apibuild::transport(b.url.as_deref(), &cfg) {
+    let transport = match apibuild::transport(b.url.as_deref(), &b.config) {
         Ok(t) => t,
         Err(e) => return e.report(),
     };
+    match transport {
+        worker::Transport::Grpc(_) => config::note_grpc(&b.overrides),
+        worker::Transport::Ssh { .. } => config::note_ssh(&b.overrides),
+        _ => config::note_unsent_overrides(&b.overrides),
+    }
+    let mut opts = match worker::Options::fields(&b.config) {
+        Ok(o) => o,
+        Err(e) => return e.report(),
+    };
+    let requests = apibuild::root_outputs(roots, &b.outputs);
+    // one root is one question, and its first failure answers it; several
+    // roots are several questions, and each one gets its verdict
+    opts.keep_going |= b.keep_going || requests.len() > 1;
     let t0 = Instant::now();
-    let plan = match apibuild::plan_with(roots, inputs) {
+    let root_paths: Vec<StorePath> = requests.iter().map(|(p, _)| p.clone()).collect();
+    let plan = match apibuild::plan_with(&root_paths, inputs) {
         Ok(p) => p,
         Err(e) => return e.report(),
     };
@@ -404,35 +409,29 @@ fn build_roots(
             plan.store_drvs
         );
     }
-    let opts = worker::Options {
-        // one root is one question, and its first failure answers it; several
-        // roots are several questions, and each one gets its verdict
-        keep_going: b.keep_going || roots.len() > 1,
-        ..Default::default()
-    };
     let mut d = match Dispatch::open(&transport, &opts, plan, prov.clone(), Style::detect()) {
         Ok(d) => d.overrides(b.sources.clone()),
         Err(e) => return e.report(),
     };
 
     if b.no_build {
-        if let Err(e) = d.upload_only(roots) {
+        if let Err(e) = d.upload_only(&root_paths) {
             return e.report();
         }
         timings(b, &d, plan_time);
         return 0;
     }
 
-    let targets: Vec<Target> = roots
+    let targets = requests
         .iter()
-        .map(|r| {
+        .map(|(r, outputs)| {
             // The bare attribute: the dispatcher adds the position, once.
             let name = (inputs.drvs.get(r))
                 .and_then(|i| i.attr.clone())
                 .unwrap_or_else(|| drv_name(&r.to_string()).to_string());
-            Target::new(&name, r.clone(), outputs.to_vec())
+            Target::new(&name, r.clone(), outputs.clone())
         })
-        .collect();
+        .collect::<Vec<_>>();
     if b.dry_run {
         return match d.missing(&targets) {
             Ok(m) => print_missing(&m, d.plan(), b.json),
@@ -475,7 +474,7 @@ fn build_roots(
         text::built(&report);
     }
     render::emit(&report, b.json);
-    match silence(&outcomes, outputs) {
+    match silence(&outcomes, &requests) {
         Some(why) => log::combine_exit(d.d.exit, no_output(&why)),
         None => d.d.exit,
     }
@@ -483,7 +482,7 @@ fn build_roots(
 
 /// `nix build`'s names (`createOutLinks`): `PREFIX`, `PREFIX-1`, ... per
 /// root, and `-OUTPUT` after it for an output other than `out`.
-fn out_links(prefix: &str, outcomes: &[Outcome]) -> Vec<(String, Option<String>)> {
+fn out_links(prefix: &str, outcomes: &[Outcome]) -> Vec<(String, Option<PathBuf>)> {
     let cwd = api::cwd();
     let mut links = Vec::new();
     for (i, o) in outcomes.iter().enumerate() {
@@ -496,7 +495,7 @@ fn out_links(prefix: &str, outcomes: &[Outcome]) -> Vec<(String, Option<String>)
                 link.push_str(&format!("-{name}"));
             }
             let link = api::abs_pathbuf(&link, &cwd);
-            links.push((path.clone(), Some(link.display().to_string())));
+            links.push((path.clone(), Some(link)));
         }
     }
     links
@@ -514,7 +513,7 @@ fn no_output(why: &str) -> i32 {
 /// The stdout contract, checked: why a target put no store path on stdout, or
 /// `None` when every target did. A build that failed reported itself already
 /// and its exit code carries it, so it is not named again here.
-fn silence(outcomes: &[Outcome], wanted: &[String]) -> Option<String> {
+fn silence(outcomes: &[Outcome], requests: &[(StorePath, Vec<String>)]) -> Option<String> {
     if outcomes.is_empty() {
         return Some("the builder returned no build result".to_string());
     }
@@ -526,6 +525,10 @@ fn silence(outcomes: &[Outcome], wanted: &[String]) -> Option<String> {
         if !o.success {
             continue;
         }
+        let wanted = requests
+            .iter()
+            .find(|(r, _)| r == &o.drv)
+            .map_or(&[][..], |(_, names)| names.as_slice());
         return Some(match wanted.is_empty() {
             true => format!(
                 "'{}' built, but the builder has no output path for '{}'",
@@ -588,6 +591,7 @@ mod tests {
             success,
             skipped,
             reason: skipped.then(|| "the builder returned no build result".to_string()),
+            message: None,
             log_tail: Vec::new(),
             outputs: outputs
                 .iter()
@@ -610,7 +614,9 @@ mod tests {
         #[case] want: Option<&str>,
     ) {
         let flags: Vec<String> = out_flags.iter().map(|s| s.to_string()).collect();
-        let why = silence(&[outcome(ok, false, outputs)], &flags);
+        let o = outcome(ok, false, outputs);
+        let requests = [(o.drv.clone(), flags)];
+        let why = silence(&[o], &requests);
         match (why, want) {
             (None, None) => {}
             (Some(why), Some(want)) => assert!(why.contains(want), "{why}"),
@@ -636,11 +642,11 @@ mod tests {
             outcome(true, false, &["out"]),
             outcome(true, false, &["dev", "out"]),
         ];
-        let names: Vec<String> = out_links("/r/result", &roots)
+        let names: Vec<PathBuf> = out_links("/r/result", &roots)
             .into_iter()
             .map(|(_, l)| l.unwrap())
             .collect();
-        let native = |p: &str| sys::path_from_internal(p.as_bytes()).display().to_string();
+        let native = |p: &str| sys::path_from_internal(p.as_bytes());
         assert_eq!(
             names,
             [

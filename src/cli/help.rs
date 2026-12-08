@@ -65,6 +65,9 @@ Evaluate an expression, a file or a locked flake and print the value.
   --json                print the value as JSON
   --raw                 print a string as it is, without quotes or newline
   --dump-drvs DIR       write the ATerm of each derivation to DIR
+  --builder URL         where an import from derivation builds: daemon,
+                        unix:///path, ssh-ng://[user@]host or
+                        grpc://host:port (default: the builder setting)
   --lint NAME=LEVEL     set a lint to off, warn or error
   --lint-root DIR       report lint sites under DIR too
   --lint-scope root|all  report sites in the lint roots only, or everywhere
@@ -88,7 +91,9 @@ derivations is built whole, each member to its own verdict: 'iets build
                         fetched, do not build; --json: as JSON on stdout
   --json                print {\"outcomes\"} on stdout, not the paths
   -k, --keep-going      one root: build what a failure does not block
-  --out NAME            build the output NAME only (repeatable)
+  -j, --max-jobs N      allow up to N simultaneous local builds
+  --cores N             tell builders how many cores to use (0: all)
+  --out NAME            request NAME from each root (repeatable)
   --fetch-to DIR        copy the outputs from the builder to DIR
   -o, --out-link PATH   bring the outputs into the local store and link
                         them at PATH, PATH-1, ... (GC roots)
@@ -473,10 +478,17 @@ pub fn value<'a>(argv: &'a [String], i: usize, flag: &str) -> &'a String {
 
 /// Calls `f` with each argument; `next` takes the one after it as its value.
 pub fn each_arg(argv: &[String], mut f: impl FnMut(&str, &mut dyn FnMut() -> String)) {
+    each_arg_at(argv, |_, s, next| f(s, next));
+}
+
+pub(super) fn each_arg_at(
+    argv: &[String],
+    mut f: impl FnMut(usize, &str, &mut dyn FnMut() -> String),
+) {
     let mut i = 0;
     while i < argv.len() {
         let s = argv[i].as_str();
-        f(s, &mut || {
+        f(i, s, &mut || {
             i += 1;
             value(argv, i, s).clone()
         });

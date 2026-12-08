@@ -123,6 +123,7 @@ pub fn primop_frame(pos: Pos, sym: Sym) -> u64 {
 
 /// One fiber's shadow stack. Pushed and popped by the call path, read by
 /// nothing else.
+#[derive(Default)]
 pub struct Stack {
     frames: Vec<u64>,
     /// Avoids a load through the session when the run does not profile.
@@ -135,17 +136,8 @@ pub struct Stack {
 impl Clone for Stack {
     fn clone(&self) -> Stack {
         Stack {
+            frames: Vec::with_capacity(if self.on { 1024 } else { 0 }),
             on: self.on,
-            ..Stack::default()
-        }
-    }
-}
-
-impl Default for Stack {
-    fn default() -> Stack {
-        Stack {
-            frames: Vec::with_capacity(1024),
-            on: false,
         }
     }
 }
@@ -156,8 +148,8 @@ impl Stack {
     pub fn sampling() -> Stack {
         cpu_us_since_sample();
         Stack {
+            frames: Vec::with_capacity(1024),
             on: true,
-            ..Stack::default()
         }
     }
 
@@ -312,7 +304,7 @@ impl Profile {
                     }
                 }
                 Ir::List(xs) => todo.extend(*xs),
-                Ir::Apply { func, args, .. } => {
+                Ir::Apply { func, args, .. } | Ir::ApplyConditionalSet { func, args, .. } => {
                     todo.push(func);
                     todo.extend(*args);
                 }
@@ -520,6 +512,7 @@ pub fn open(session: &Arc<Session>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     /// A call the way the evaluator enters one: sample, then push.
     fn call(s: &mut Stack, p: &Profile, frame: u64, bytes: u64) {
@@ -701,8 +694,12 @@ mod tests {
     #[test]
     fn a_wait_is_not_cpu_time() {
         cpu_us_since_sample();
-        thread::sleep(Duration::from_millis(50));
-        assert!(cpu_us_since_sample() < 10_000);
+        let start = Instant::now();
+        thread::sleep(Duration::from_millis(100));
+        let wall = start.elapsed();
+        let cpu = Duration::from_micros(cpu_us_since_sample());
+        // Allow for coarse CPU accounting on Windows while excluding the wait.
+        assert!(cpu < wall / 2, "sleep used {cpu:?} of CPU in {wall:?}");
         let start = thread_cpu_time();
         while thread_cpu_time() - start < Duration::from_millis(20) {}
         assert!(cpu_us_since_sample() >= 20_000);

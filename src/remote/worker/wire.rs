@@ -1,15 +1,16 @@
 //! Framing of the Nix worker protocol (libutil/serialise.hh): every integer is a u64 in
 //! little-endian; a string is its length, its bytes, and zero padding to a multiple of 8.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, Read, Write};
 
-use crate::fetch::http::decompress_reader;
+use crate::fetch::http::Compression;
 use crate::remote::plan::{DrvHashes, Object};
 use crate::store::hash::{Hash, HashAlgo, base64_decode, base64_encode, hash_bytes};
 use crate::store::nar::{dump_string, flat_hash};
 use crate::store::narinfo::Fetched;
-use crate::store::path::{StorePath, check_name};
+use crate::store::path::{StorePath, check_name, store_dir};
 use crate::store::source::{SourceKind, Src};
 
 pub fn write_u64(w: &mut dyn Write, n: u64) -> io::Result<()> {
@@ -31,6 +32,22 @@ pub fn write_strs<S: AsRef<[u8]>>(w: &mut dyn Write, items: &[S]) -> io::Result<
     write_u64(w, items.len() as u64)?;
     for s in items {
         write_str(w, s.as_ref())?;
+    }
+    Ok(())
+}
+
+/// A worker-protocol StorePathSet is a count followed by full path strings.
+pub(crate) fn write_paths(w: &mut dyn Write, paths: &BTreeSet<StorePath>) -> io::Result<()> {
+    if paths.is_empty() {
+        return write_u64(w, 0);
+    }
+    let mut full = format!("{}/", store_dir());
+    let prefix_len = full.len();
+    write_u64(w, paths.len() as u64)?;
+    for path in paths {
+        full.truncate(prefix_len);
+        full.push_str(path.base_name());
+        write_str(w, full.as_bytes())?;
     }
     Ok(())
 }
@@ -70,7 +87,9 @@ pub fn read_bytes(r: &mut dyn Read, max: u64) -> io::Result<Vec<u8>> {
 pub const MAX_STRING: u64 = 64 << 20;
 
 pub fn read_str(r: &mut dyn Read) -> io::Result<String> {
-    Ok(String::from_utf8_lossy(&read_bytes(r, MAX_STRING)?).into_owned())
+    let bytes = read_bytes(r, MAX_STRING)?;
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 pub fn read_strs(r: &mut dyn Read) -> io::Result<Vec<String>> {
@@ -222,7 +241,7 @@ pub fn drv_output(s: &str) -> io::Result<()> {
 
 /// `common-protocol.cc:Serialise<Realisation>`: the JSON of realisation.cc,
 /// `outPath` a store path's base name, `signatures` if there, and `id`.
-pub fn realisation(raw: &[u8]) -> io::Result<()> {
+pub fn realisation(raw: &[u8]) -> io::Result<StorePath> {
     let bad_json = |why: &str| bad(&format!("while parsing a realisation object: {why}"));
     let v: serde_json::Value = serde_json::from_slice(raw).map_err(|e| bad_json(&e.to_string()))?;
     let o = v.as_object().ok_or_else(|| bad_json("not an object"))?;
@@ -232,7 +251,7 @@ pub fn realisation(raw: &[u8]) -> io::Result<()> {
             .as_str()
             .ok_or_else(|| bad_json(&format!("'{key}' is not a string")))
     };
-    StorePath::from_base_name(string("outPath")?).map_err(|e| bad(&e.to_string()))?;
+    let path = StorePath::from_base_name(string("outPath")?).map_err(|e| bad(&e.to_string()))?;
     if let Some(sigs) = o.get("signatures") {
         for s in sigs
             .as_array()
@@ -244,7 +263,8 @@ pub fn realisation(raw: &[u8]) -> io::Result<()> {
             )?;
         }
     }
-    drv_output(string("id")?)
+    drv_output(string("id")?)?;
+    Ok(path)
 }
 
 /// Mirrors serialise.hh:FramedSink: the payload of `AddMultipleToStore` goes out as
@@ -253,6 +273,7 @@ pub fn realisation(raw: &[u8]) -> io::Result<()> {
 pub struct FramedSink<'a> {
     to: &'a mut dyn Write,
     buf: Vec<u8>,
+    broken: bool,
 }
 
 impl<'a> FramedSink<'a> {
@@ -262,16 +283,30 @@ impl<'a> FramedSink<'a> {
         FramedSink {
             to,
             buf: Vec::with_capacity(Self::FRAME),
+            broken: false,
         }
     }
 
+    fn frame(w: &mut dyn Write, data: &[u8]) -> io::Result<()> {
+        write_u64(w, data.len() as u64)?;
+        w.write_all(data)
+    }
+
     fn send(&mut self) -> io::Result<()> {
+        if self.broken {
+            return Err(io::Error::other(
+                "incomplete frame on the daemon connection",
+            ));
+        }
         if !self.buf.is_empty() {
-            write_u64(self.to, self.buf.len() as u64)?;
-            self.to.write_all(&self.buf)?;
+            Self::frame(self.to, &self.buf).inspect_err(|_| self.broken = true)?;
             self.buf.clear();
         }
         Ok(())
+    }
+
+    pub(super) fn discard_buffer(&mut self) {
+        self.buf.clear();
     }
 
     /// Sends the last frame and the terminator.
@@ -284,12 +319,11 @@ impl<'a> FramedSink<'a> {
 
 impl Write for FramedSink<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if self.buf.len() + data.len() > Self::FRAME {
+        if data.len() >= Self::FRAME || self.buf.len() + data.len() > Self::FRAME {
             self.send()?;
         }
         if data.len() >= Self::FRAME {
-            write_u64(self.to, data.len() as u64)?;
-            self.to.write_all(data)?;
+            Self::frame(self.to, data).inspect_err(|_| self.broken = true)?;
         } else {
             self.buf.extend_from_slice(data);
         }
@@ -298,7 +332,7 @@ impl Write for FramedSink<'_> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.send()?;
-        self.to.flush()
+        self.to.flush().inspect_err(|_| self.broken = true)
     }
 }
 
@@ -333,11 +367,15 @@ pub fn write_object(w: &mut dyn Write, o: &Object) -> io::Result<()> {
             nar_size,
             ..
         } => {
-            let (ca, references): (String, Vec<String>) = match kind {
-                SourceKind::Source => (format!("fixed:r:sha256:{}", nar_hash.to_nix32()), vec![]),
+            let no_references = BTreeSet::new();
+            let (ca, references) = match kind {
+                SourceKind::Source => (
+                    format!("fixed:r:sha256:{}", nar_hash.to_nix32()),
+                    &no_references,
+                ),
                 SourceKind::Flat { hash } => (
                     format!("fixed:{}:{}", hash.algo.name(), hash.to_nix32()),
-                    vec![],
+                    &no_references,
                 ),
                 SourceKind::Text { references } => {
                     let flat = match (&at.src, at.local()) {
@@ -345,10 +383,7 @@ pub fn write_object(w: &mut dyn Write, o: &Object) -> io::Result<()> {
                         (_, Some(path)) => flat_hash(&path, HashAlgo::Sha256)?,
                         _ => return Err(io::Error::other("a text path cannot come from a NAR")),
                     };
-                    (
-                        format!("text:sha256:{}", flat.to_nix32()),
-                        references.iter().map(|r| r.to_string()).collect(),
-                    )
+                    (format!("text:sha256:{}", flat.to_nix32()), references)
                 }
             };
             write_info(
@@ -357,7 +392,7 @@ pub fn write_object(w: &mut dyn Write, o: &Object) -> io::Result<()> {
                     path: &path.to_string(),
                     deriver: "",
                     nar_hash_base16: &nar_hash.to_base16(),
-                    references: &references,
+                    references,
                     nar_size: *nar_size,
                     sigs: &[],
                     ca: &ca,
@@ -382,14 +417,13 @@ pub fn write_object(w: &mut dyn Write, o: &Object) -> io::Result<()> {
             hashes,
         } => {
             let h = hashes.get_or_init(|| DrvHashes::of(aterm));
-            let references: Vec<String> = references.iter().map(|r| r.to_string()).collect();
             write_info(
                 w,
                 Info {
                     path: &path.to_string(),
                     deriver: "",
                     nar_hash_base16: &h.nar_hash.to_base16(),
-                    references: &references,
+                    references,
                     nar_size: h.nar_size,
                     sigs: &[],
                     ca: &format!("text:sha256:{}", h.text.to_nix32()),
@@ -398,8 +432,8 @@ pub fn write_object(w: &mut dyn Write, o: &Object) -> io::Result<()> {
             dump_string(aterm, w)
         }
         Object::Closure { fetched, nar } => {
-            let file = File::open(&**nar)?;
-            let mut nar = decompress_reader(Box::new(file), u64::MAX).map_err(io::Error::other)?;
+            let method = Compression::nar_method(&fetched.info.compression)?;
+            let mut nar = method.reader(Box::new(File::open(&**nar)?))?;
             write_fetched(w, fetched, &mut nar, &mut || Ok(()))
         }
     }
@@ -415,7 +449,6 @@ pub fn write_fetched(
     before_end: &mut dyn FnMut() -> io::Result<()>,
 ) -> io::Result<()> {
     let i = &fetched.info;
-    let references: Vec<String> = i.all_references().iter().map(|r| r.to_string()).collect();
     let deriver = i
         .deriver
         .as_ref()
@@ -427,7 +460,7 @@ pub fn write_fetched(
             path: &i.path.to_string(),
             deriver: &deriver,
             nar_hash_base16: &i.nar_hash.to_base16(),
-            references: &references,
+            references: &i.all_references(),
             nar_size: i.nar_size,
             sigs: &i.sigs,
             ca: i.ca.as_deref().unwrap_or(""),
@@ -454,7 +487,7 @@ struct Info<'a> {
     path: &'a str,
     deriver: &'a str,
     nar_hash_base16: &'a str,
-    references: &'a [String],
+    references: &'a BTreeSet<StorePath>,
     nar_size: u64,
     sigs: &'a [String],
     ca: &'a str,
@@ -464,7 +497,7 @@ fn write_info(w: &mut dyn Write, i: Info<'_>) -> io::Result<()> {
     write_str(w, i.path.as_bytes())?;
     write_str(w, i.deriver.as_bytes())?;
     write_str(w, i.nar_hash_base16.as_bytes())?;
-    write_strs(w, i.references)?;
+    write_paths(w, i.references)?;
     write_u64(w, 0)?;
     write_u64(w, i.nar_size)?;
     write_u64(w, 0)?;
@@ -489,6 +522,16 @@ mod tests {
     }
 
     #[test]
+    fn strings_replace_invalid_utf8() {
+        let mut out = Vec::new();
+        write_str(&mut out, b"caf\xc3\xa9 \xff\xfe \xe2\x82").unwrap();
+        assert_eq!(
+            read_str(&mut out.as_slice()).unwrap(),
+            "café \u{fffd}\u{fffd} \u{fffd}"
+        );
+    }
+
+    #[test]
     fn framed_sink_frames_and_terminates() {
         let mut out = Vec::new();
         {
@@ -504,7 +547,7 @@ mod tests {
         assert_eq!(out, expect);
     }
 
-    // what Nix 2.34.8's client refuses in a reply, found by fuzz/ (wire)
+    // what Nix 2.36.0's client refuses in a reply, found by fuzz/ (wire)
     #[test]
     fn replies_are_read_as_nix_reads_them() {
         let enc = |s: &str| {

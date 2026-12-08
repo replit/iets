@@ -18,13 +18,13 @@ use std::{fs, io, mem, thread};
 use super::scm::{self, Commit, Entry, Scm, Snapshot, git};
 use super::{AttrVal, Attrs, Tree, store_commit};
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos};
-use crate::fetch;
 use crate::store::hash::{Hash, HashAlgo};
 use crate::store::nar;
 use crate::store::path::StorePath;
 use crate::store::source::{SourceOrigin, SrcPath};
 use crate::trace::{self, Kind, Trace, TreeFp};
 use crate::treestore;
+use crate::{fetch, session};
 
 /// A directory copied whole, as a `path:` input.
 pub fn path_source(ev: &mut Evaluator, dir: &Path, pos: Pos) -> EvalResult<Tree> {
@@ -67,13 +67,7 @@ pub fn path_tree(
     if expect.is_some_and(|e| *e != hash) {
         return Ok(Err(hash));
     }
-    if names_its_content(dir, &hash) {
-        ev.trace()
-            .stat(dir.as_os_str().as_bytes(), false, trace::Kind::Directory);
-    } else {
-        ev.trace()
-            .tree_dated(dir, trace::hash_to_digest(&hash), mtime, fp);
-    }
+    record_path_tree(ev.trace(), dir, &hash, mtime, fp);
     let sp = treestore::store_path("source", &hash)
         .map_err(|e| Error::boxed(ErrorKind::Eval, e.to_string(), pos))?;
     ev.known.add(
@@ -83,12 +77,22 @@ pub fn path_tree(
     Ok(Ok((hash, mtime)))
 }
 
-/// A store path that is the fixed-output path of the tree just hashed: a
-/// locked input that is already in `/nix/store`. Its name is its NAR hash, so
-/// the tracing cache checks that it is still there and walks none of it, as
-/// it does for an input store entry (docs/explanation/caching.md). Any other
-/// directory, in the store or not, keeps its `Tree` observation.
-fn names_its_content(dir: &Path, hash: &Hash) -> bool {
+fn record_path_tree(trace: &Trace, dir: &Path, hash: &Hash, mtime: i64, fp: Option<TreeFp>) {
+    if fp.as_ref().is_none_or(|fp| !fp.is_complete()) {
+        // A later stat walk cannot validate the mtime this walk returned.
+        trace.mark_uncacheable();
+    } else if is_store_path_of(dir, hash) {
+        trace.stat(dir.as_os_str().as_bytes(), false, trace::Kind::Directory);
+    } else {
+        trace.tree_dated(dir, trace::hash_to_digest(hash), mtime, fp);
+    }
+}
+
+/// Whether `dir` is the store path that `hash` and the path's own name
+/// compute: a locked input that is already in `/nix/store`. The tracing cache
+/// then checks that it is still there and walks none of it, as it does for an
+/// input store entry (docs/explanation/caching.md).
+fn is_store_path_of(dir: &Path, hash: &Hash) -> bool {
     let Some(p) = dir.to_str().and_then(|s| StorePath::parse(s).ok()) else {
         return false;
     };
@@ -99,13 +103,19 @@ fn names_its_content(dir: &Path, hash: &Hash) -> bool {
 /// entry in the tree, so the newest `lstat` mtime comes from its filter callback instead of a
 /// second recursive `read_dir`.
 fn dump_and_max_mtime(dir: &Path, fp: &mut Option<TreeFp>) -> io::Result<(Hash, u64, i64)> {
+    if let Some(fp) = fp {
+        let mut filter = |p: &Path, t| {
+            fp.entry(p, t, true);
+            true
+        };
+        let (hash, nar_size) = nar::nar_hash_filtered(dir, HashAlgo::Sha256, &mut filter)?;
+        return Ok((hash, nar_size, fp.newest()));
+    }
+
     let mut mtime = mtime_secs(&fs::symlink_metadata(dir)?);
-    let mut filter = |p: &Path, t: nar::FileType| {
+    let mut filter = |p: &Path, _| {
         if let Ok(st) = fs::symlink_metadata(p) {
             mtime = mtime.max(mtime_secs(&st));
-        }
-        if let Some(fp) = fp.as_mut() {
-            fp.entry(p, t, true);
         }
         true
     };
@@ -169,11 +179,15 @@ pub fn commit_tree(
     let commit = scm
         .tree_at(ev.trace(), root, rev, export)
         .and_then(|c| match c {
-            Some(mut c) if lfs => fetch::lfs::smudge(root, rev, &mut c.entries).map(|_| Some(c)),
+            Some(mut c) if lfs => {
+                fetch::lfs::smudge(ev.trace(), root, rev, &mut c.entries).map(|_| Some(c))
+            }
             c => Ok(c),
         })
         .and_then(|c| match (c, submodules) {
-            (Some(c), Some(r#ref)) => mount_submodules(root, c, r#ref, local_ok, lfs).map(Some),
+            (Some(c), Some(r#ref)) => {
+                mount_submodules(ev.trace(), root, c, r#ref, local_ok, lfs).map(Some)
+            }
             (c, _) => Ok(c),
         })
         .map_err(|e| Error::boxed(ErrorKind::Io, e, pos))?;
@@ -207,6 +221,7 @@ pub fn commit_tree(
 /// parallel and with its own submodules. `branch = .` in `.gitmodules`
 /// stands for `r#ref`.
 fn mount_submodules(
+    trace: &Trace,
     root: &Path,
     mut commit: Commit,
     r#ref: &str,
@@ -223,7 +238,7 @@ fn mount_submodules(
             .iter()
             .map(|sub| {
                 let origin = &origin;
-                s.spawn(move || {
+                s.spawn(session::bind(move || {
                     let url = git::resolve_submodule_url(origin, &sub.url);
                     let branch = match sub.branch.as_str() {
                         "" => None,
@@ -244,11 +259,11 @@ fn mount_submodules(
                         format!("iets: cannot read revision {} of '{url}'", got.rev)
                     })?;
                     if lfs {
-                        fetch::lfs::smudge(&got.repo, &got.rev, &mut commit.entries)?;
+                        fetch::lfs::smudge(trace, &got.repo, &got.rev, &mut commit.entries)?;
                     }
                     let local_ok = local_ok && fetch::git::is_local(&url);
-                    mount_submodules(&got.repo, commit, &got.r#ref, local_ok, lfs)
-                })
+                    mount_submodules(trace, &got.repo, commit, &got.r#ref, local_ok, lfs)
+                }))
             })
             .collect();
         jobs.into_iter()
@@ -276,6 +291,7 @@ pub fn commit_source(
     root: &Path,
     rev: &str,
     subdir: &str,
+    shallow: bool,
     pos: Pos,
 ) -> EvalResult<Tree> {
     let Some(mut tree) = commit_tree(ev, scm, root, rev, "source", false, None, true, false, pos)?
@@ -292,6 +308,10 @@ pub fn commit_source(
         ));
     };
     tree.subdir = subdir.to_string();
+    // git.cc:getAccessorFromCommit counts the revisions only without `shallow`
+    if shallow {
+        tree.counter = None;
+    }
     Ok(tree)
 }
 
@@ -438,15 +458,15 @@ mod tests {
     /// hash under the same name, another name, a path below it and a
     /// directory outside the store all keep their `Tree` observation.
     #[test]
-    fn only_a_content_addressed_store_path_names_its_content() {
+    fn is_store_path_of_takes_only_the_path_its_hash_computes() {
         let hash = hash::hash_bytes(HashAlgo::Sha256, b"a tree");
         let other = hash::hash_bytes(HashAlgo::Sha256, b"another tree");
         let p = treestore::store_path("source", &hash).unwrap().to_string();
-        assert!(names_its_content(Path::new(&p), &hash));
-        assert!(!names_its_content(Path::new(&p), &other));
-        assert!(!names_its_content(Path::new(&format!("{p}x")), &hash));
-        assert!(!names_its_content(Path::new(&format!("{p}/sub")), &hash));
-        assert!(!names_its_content(Path::new("/home/u/source"), &hash));
+        assert!(is_store_path_of(Path::new(&p), &hash));
+        assert!(!is_store_path_of(Path::new(&p), &other));
+        assert!(!is_store_path_of(Path::new(&format!("{p}x")), &hash));
+        assert!(!is_store_path_of(Path::new(&format!("{p}/sub")), &hash));
+        assert!(!is_store_path_of(Path::new("/home/u/source"), &hash));
     }
 
     #[test]
@@ -457,6 +477,37 @@ mod tests {
         let mut v: Vec<&str> = acc.iter().map(|p| p.to_str().unwrap()).collect();
         v.sort();
         assert_eq!(v, ["/r/a", "/r/a/b", "/r/a/b/c.nix", "/r/d.nix"]);
+    }
+
+    #[test]
+    fn an_incomplete_mtime_cannot_be_validated_by_a_later_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut fp = TreeFp::new(root).unwrap();
+        let child = root.join("appeared");
+        fp.entry(&child, nar::FileType::Regular, true);
+        let mtime = fp.newest();
+        fs::write(&child, b"x").unwrap();
+        sys::fs::set_times(&child, mtime + 1000, true).unwrap();
+        let hash = nar::nar_hash(root).unwrap();
+        for fp in [Some(fp), None] {
+            let trace = Trace::enabled();
+            record_path_tree(&trace, root, &hash, mtime, fp);
+            assert!(!trace.is_cacheable());
+        }
+    }
+
+    #[test]
+    fn traced_mtime_agrees_with_the_fingerprint_when_the_root_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        sys::fs::set_times(root, 100, true).unwrap();
+        let old = trace::tree_fingerprint(root, None).unwrap();
+        let mut fp = Some(TreeFp::new(root).unwrap());
+        sys::fs::set_times(root, 200, true).unwrap();
+        let (_, _, mtime) = dump_and_max_mtime(root, &mut fp).unwrap();
+        assert_eq!(fp.unwrap().finish(), Some(old));
+        assert_eq!(mtime, 100);
     }
 
     #[rstest]

@@ -12,18 +12,22 @@ pub mod instantiate;
 pub mod line;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
 use std::iter;
+use std::str;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Mutex, OnceLock};
 
-use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos};
-use crate::parallel::force::{CellState, T_JOB, bail_requested, fanout_range, take_cell};
+use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, MAX_CALL_DEPTH, Pos};
+use crate::parallel::force::{
+    CellState, T_JOB, bail_requested, fanout_range, stack_exhausted, stack_low, take_cell,
+};
 use crate::print::{json_escape, lexicographic_order, print_json};
 use crate::runtime::{self, Attr, AttrsObj, Ctx, Value, Word};
 use crate::session::Session;
 use crate::store::drv::{Derivation, DerivationOutput, load_derivation_from_store};
 use crate::store::path::{StorePath, store_dir};
-use crate::syntax::symbol::Sym;
+use crate::syntax::symbol::{FxHashMap, Sym};
 use crate::{log, provenance};
 
 pub use line::{ErrorLine, Job, Line};
@@ -78,6 +82,8 @@ struct Config {
 #[derive(Default)]
 pub struct Run {
     config: OnceLock<Config>,
+    // Each derivationStrict call creates its own drvPath string, even for equal recipes.
+    sites: OnceLock<Mutex<FxHashMap<Word, Pos>>>,
     /// Path hash and depth of every set the walk fanned out, by address, so
     /// a helper handed a range of its cells can apply the chunk rule.
     sets: Mutex<Option<HashMap<u64, (u64, u32)>>>,
@@ -85,33 +91,39 @@ pub struct Run {
     pub spawned: AtomicUsize,
 }
 
-fn remember_set(a: &'static AttrsObj, hash: u64, depth: u32) {
-    Session::current()
-        .jobs
-        .sets
-        .lock()
-        .unwrap()
-        .get_or_insert_with(HashMap::new)
-        .insert(a as *const AttrsObj as u64, (hash, depth));
-}
+impl Run {
+    /// Enable per-constructor positions before forcing any inputs to a job walk.
+    /// `configure` also enables capture for values evaluated during traversal.
+    pub fn enable_provenance(&self) {
+        self.sites.get_or_init(Mutex::default);
+    }
 
-fn recall_set(a: &'static AttrsObj) -> Option<(u64, u32)> {
-    Session::current()
-        .jobs
-        .sets
-        .lock()
-        .unwrap()
-        .as_ref()
-        .and_then(|m| m.get(&(a as *const AttrsObj as u64)).copied())
-}
+    pub(crate) fn record_drv_site(&self, path: Word, pos: Option<Pos>) {
+        if let (Some(sites), Some(pos)) = (self.sites.get(), pos) {
+            sites.lock().unwrap().insert(path, pos);
+        }
+    }
 
-/// A copy, not a reference: the callers hold it across a `&mut Evaluator`.
-fn config() -> Config {
-    *Session::current()
-        .jobs
-        .config
-        .get()
-        .expect("eval-jobs config")
+    fn remember_set(&self, a: &'static AttrsObj, hash: u64, depth: u32) {
+        self.sets
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(a as *const AttrsObj as u64, (hash, depth));
+    }
+
+    fn recall_set(&self, a: &'static AttrsObj) -> Option<(u64, u32)> {
+        self.sets
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| m.get(&(a as *const AttrsObj as u64)).copied())
+    }
+
+    /// A copy, not a reference: the callers hold it across a `&mut Evaluator`.
+    fn config(&self) -> Config {
+        *self.config.get().expect("eval-jobs config")
+    }
 }
 
 /// Cells per helper task. A leaf costs a whole build graph, so batches
@@ -131,6 +143,9 @@ pub struct Stats {
 /// set applied to every function met on the way; `apply` the `--apply`
 /// function.
 pub fn configure(ev: &mut Evaluator, opts: Opts, auto_args: Word, apply: Option<Word>) {
+    if opts.provenance {
+        ev.session().jobs.enable_provenance();
+    }
     let syms = Syms {
         meta: ev.sym(b"meta"),
         outputs: ev.sym(b"outputs"),
@@ -140,7 +155,7 @@ pub fn configure(ev: &mut Evaluator, opts: Opts, auto_args: Word, apply: Option<
         constituents: ev.sym(b"constituents"),
         glob_constituents: ev.sym(b"_hydraGlobConstituents"),
     };
-    let _ = Session::current().jobs.config.set(Config {
+    let _ = ev.session().jobs.config.set(Config {
         opts,
         syms,
         auto_args,
@@ -149,10 +164,22 @@ pub fn configure(ev: &mut Evaluator, opts: Opts, auto_args: Word, apply: Option<
 }
 
 /// Walk `root` and hand every job or error line to `sink`, in
-/// lexicographic depth-first order.
-pub fn run(ev: &mut Evaluator, root: Word, sink: &mut dyn FnMut(Line)) {
-    let mut path = Vec::new();
-    walk(ev, root, &mut path, FNV_BASIS, sink);
+/// lexicographic depth-first order. Invalid UTF-8 in a job path aborts the walk.
+pub fn run(ev: &mut Evaluator, root: Word, sink: &mut dyn FnMut(Line)) -> EvalResult<()> {
+    walk(ev, root, &mut Vec::new(), FNV_BASIS, sink)
+}
+
+fn validate_names(ev: &Evaluator, attrs: &[Attr]) -> EvalResult<()> {
+    for attr in attrs {
+        if str::from_utf8(ev.interner.name(attr.sym)).is_err() {
+            return Err(Error::boxed(
+                ErrorKind::Eval,
+                "JSON serialization error: invalid UTF-8 byte in attribute name",
+                Pos::NONE,
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub enum Node {
@@ -167,50 +194,46 @@ fn walk(
     path: &mut Vec<String>,
     hash: u64,
     sink: &mut dyn FnMut(Line),
-) {
+) -> EvalResult<()> {
     let depth = path.len() as u32;
-    if depth == config().opts.chunk_depth && !admit(hash, depth, false) {
-        return;
+    let opts = ev.session().jobs.config().opts;
+    if depth == opts.chunk_depth && !opts.admit(hash, depth, false) {
+        return Ok(());
     }
     match node(ev, w, path, hash) {
         Ok(Node::Job(job)) => sink(Line::Job(job)),
         Ok(Node::Recurse(attrs)) => {
-            remember_set(attrs, hash, depth);
+            validate_names(ev, attrs.attrs())?;
+            ev.session().jobs.remember_set(attrs, hash, depth);
             let ordered: Vec<&Attr> = lexicographic_order(ev, attrs).collect();
             let cells = attrs.attrs();
-            let index: Vec<usize> = ordered
-                .iter()
-                .map(|a| (*a as *const Attr as usize - cells.as_ptr() as usize) / size_of::<Attr>())
-                .collect();
-            for (n, attr) in ordered.iter().enumerate() {
-                if n % WINDOW == 0 {
-                    // the cell range is in sym order, not walk order, but it
-                    // covers the whole window before the walk reaches it
-                    let lo = index[n..(n + WINDOW).min(ordered.len())]
-                        .iter()
-                        .copied()
-                        .min()
-                        .unwrap_or(0);
-                    let hi = index[n..(n + WINDOW).min(ordered.len())]
-                        .iter()
-                        .copied()
-                        .max()
-                        .map_or(0, |i| i + 1);
+            for window in ordered.chunks(WINDOW) {
+                if ev.par.on {
+                    // Lexical neighbors can be far apart in symbol order.
+                    let (lo, hi) = window.iter().fold((usize::MAX, 0), |(lo, hi), &attr| {
+                        let i = (attr as *const Attr as usize - cells.as_ptr() as usize)
+                            / size_of::<Attr>();
+                        (lo.min(i), hi.max(i + 1))
+                    });
                     fanout_range(ev, T_JOB, Word::from_ref(attrs), lo, hi, JOB_BATCH);
                 }
-                let name = ev.interner.name_str(attr.sym).to_string();
-                let h = fnv_step(hash, name.as_bytes());
-                path.push(name);
-                walk(ev, attr.cell.get(), path, h, sink);
-                path.pop();
+                for attr in window {
+                    let name = ev.interner.name_str(attr.sym).to_string();
+                    let h = fnv_step(hash, name.as_bytes());
+                    path.push(name);
+                    let result = walk(ev, attr.cell.get(), path, h, sink);
+                    path.pop();
+                    result?;
+                }
             }
         }
         Ok(Node::Skip) => {}
         // An attr that fails above the chunk depth is a unit of its own,
         // like a derivation there, so one chunk reports it.
-        Err(_) if !admit(hash, depth, true) => {}
+        Err(_) if !opts.admit(hash, depth, true) => {}
         Err(e) => sink(Line::Error(error_line(ev, path, &e))),
     }
+    Ok(())
 }
 
 /// The error line for `path`, also printed to stderr as nix-eval-jobs does.
@@ -226,22 +249,37 @@ pub fn error_line(ev: &Evaluator, path: &[String], e: &Error) -> ErrorLine {
     }
 }
 
-/// worker.cc:attrPathJoin: elements containing a dot are quoted.
+/// response.cc:joinAttrPath: an element that is not a plain identifier is
+/// quoted, with `"`, `\` and `$` escaped. Keywords count as plain, as there.
 pub fn attr_join(path: &[String]) -> String {
     let mut s = String::new();
     for (i, p) in path.iter().enumerate() {
         if i > 0 {
             s.push('.');
         }
-        if p.contains('.') {
-            s.push('"');
+        if is_plain_identifier(p) {
             s.push_str(p);
-            s.push('"');
-        } else {
-            s.push_str(p);
+            continue;
         }
+        s.push('"');
+        for c in p.chars() {
+            if matches!(c, '"' | '\\' | '$') {
+                s.push('\\');
+            }
+            s.push(c);
+        }
+        s.push('"');
     }
     s
+}
+
+/// response.cc:isPlainIdentifier, in the C locale: a letter or `_`, then
+/// letters, digits, `_`, `'` and `-`.
+fn is_plain_identifier(s: &str) -> bool {
+    let mut b = s.bytes();
+    b.next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+        && b.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'\'' | b'-'))
 }
 
 /// `api::report`'s report without the provenance rewrite.
@@ -265,11 +303,20 @@ pub fn fnv_step(h: u64, name: &[u8]) -> u64 {
 /// the paths of length `chunk_depth` and the derivations above it; every
 /// deeper node belongs to its unit.
 pub fn admit(hash: u64, depth: u32, leaf: bool) -> bool {
-    let o = config().opts;
-    if o.chunks <= 1 || depth > o.chunk_depth || (depth < o.chunk_depth && !leaf) {
-        return true;
+    Session::current()
+        .jobs
+        .config()
+        .opts
+        .admit(hash, depth, leaf)
+}
+
+impl Opts {
+    fn admit(self, hash: u64, depth: u32, leaf: bool) -> bool {
+        if self.chunks <= 1 || depth > self.chunk_depth || (depth < self.chunk_depth && !leaf) {
+            return true;
+        }
+        hash % self.chunks as u64 == self.chunk as u64
     }
-    hash % o.chunks as u64 == o.chunk as u64
 }
 
 /// attr-path.cc: an all-digit component is a list index. Under an attrset it
@@ -282,14 +329,13 @@ fn is_index(name: &str) -> bool {
 /// worker.cc:processJobRequest for one attribute path: what to print or
 /// where to recurse.
 pub fn node(ev: &mut Evaluator, w: Word, path: &[String], hash: u64) -> EvalResult<Node> {
-    let cfg = config();
+    let cfg = ev.session().jobs.config();
     let v = ev.auto_call(w, cfg.auto_args)?;
-    let v = ev.force(v)?;
     let Some(attrs) = v.as_attrs() else {
         return Ok(Node::Skip);
     };
     if ev.is_derivation(v)? {
-        if !admit(hash, path.len() as u32, true) {
+        if !cfg.opts.admit(hash, path.len() as u32, true) {
             return Ok(Node::Skip);
         }
         return job(ev, attrs, path).map(Node::Job);
@@ -315,12 +361,11 @@ pub fn node(ev: &mut Evaluator, w: Word, path: &[String], hash: u64) -> EvalResu
 /// attr-path.cc:findAlongAttrPath with nix-eval-jobs's auto-call at every
 /// step: the value at `path` under `root`.
 pub fn find_along_attr_path(ev: &mut Evaluator, root: Word, path: &[String]) -> EvalResult<Word> {
-    let cfg = config();
+    let cfg = ev.session().jobs.config();
     let mut v = root;
     for (i, name) in path.iter().enumerate() {
         v = ev.auto_call(v, cfg.auto_args)?;
-        v = ev.force(v)?;
-        let selection = attr_join(&path[..=i]);
+        let selection = fmt::from_fn(|f| f.write_str(&attr_join(&path[..=i])));
         if is_index(name) && v.as_attrs().is_none() {
             let Some(l) = v.as_list() else {
                 return Err(Error::boxed(
@@ -366,18 +411,25 @@ pub fn find_along_attr_path(ev: &mut Evaluator, root: Word, path: &[String]) -> 
     Ok(v)
 }
 
-fn coerce_store_path(ev: &mut Evaluator, w: Word, pos: Pos, what: &str) -> EvalResult<StorePath> {
-    let mut ctx = Vec::new();
-    let s = ev.coerce_to_string(w, &mut ctx, pos, what, false, false, true)?;
-    let s = String::from_utf8_lossy(&s).into_owned();
-    if !s.starts_with(store_dir()) {
-        return Err(Error::boxed(
-            ErrorKind::Eval,
-            format!("path '{s}' is not in the Nix store"),
-            pos,
-        ));
-    }
-    StorePath::parse(&s).map_err(|e| Error::boxed(ErrorKind::Eval, e.0, pos))
+fn coerce_store_path(
+    ev: &mut Evaluator,
+    w: Word,
+    pos: Pos,
+    what: &str,
+) -> EvalResult<(StorePath, Word)> {
+    let (leaf, bytes) = ev.coerce_string_with(
+        w,
+        &mut Vec::new(),
+        pos,
+        what,
+        false,
+        false,
+        true,
+        |leaf, bytes| (leaf, bytes),
+    )?;
+    let path = StorePath::parse(&String::from_utf8_lossy(&bytes))
+        .map_err(|e| Error::boxed(ErrorKind::Eval, e.0, pos))?;
+    Ok((path, leaf))
 }
 
 /// get-drvs.cc:queryOutputs. Without `with_paths` the names are read and
@@ -389,7 +441,7 @@ fn outputs(
     with_paths: bool,
 ) -> EvalResult<BTreeMap<String, Option<StorePath>>> {
     let mut out = BTreeMap::new();
-    match a.get(config().syms.outputs) {
+    match a.get(ev.session().jobs.config().syms.outputs) {
         Some(o) => {
             let l = ev.force_list(
                 o.cell.get(),
@@ -417,7 +469,7 @@ fn outputs(
                 let Some(p) = va.get(ev.s.out_path) else {
                     continue;
                 };
-                let sp = coerce_store_path(
+                let (sp, _) = coerce_store_path(
                     ev,
                     p.cell.get(),
                     p.pos,
@@ -437,7 +489,7 @@ fn outputs(
                     Pos::NONE,
                 ));
             };
-            let sp = coerce_store_path(
+            let (sp, _) = coerce_store_path(
                 ev,
                 p.cell.get(),
                 p.pos,
@@ -451,12 +503,26 @@ fn outputs(
 
 /// get-drvs.cc:PackageInfo::checkMeta: values JSON can carry, no
 /// derivations, no functions, no null, no paths.
-fn check_meta(ev: &mut Evaluator, w: Word) -> EvalResult<bool> {
+fn check_meta(ev: &mut Evaluator, w: Word, pos: Pos) -> EvalResult<bool> {
+    if stack_low(ev) {
+        return Err(stack_exhausted(ev, pos));
+    }
+    // PackageInfo::checkMeta checks the current depth before entering.
+    if ev.call_depth > MAX_CALL_DEPTH {
+        return Err(Error::stack_overflow(pos));
+    }
+    ev.call_depth += 1;
+    let result = check_meta_inner(ev, w, pos);
+    ev.call_depth -= 1;
+    result
+}
+
+fn check_meta_inner(ev: &mut Evaluator, w: Word, pos: Pos) -> EvalResult<bool> {
     let v = ev.force(w)?;
     Ok(match v.view() {
         Value::List(l) => {
             for c in l.cells() {
-                if !check_meta(ev, c.get())? {
+                if !check_meta(ev, c.get(), pos)? {
                     return Ok(false);
                 }
             }
@@ -467,7 +533,7 @@ fn check_meta(ev: &mut Evaluator, w: Word) -> EvalResult<bool> {
                 return Ok(false);
             }
             for attr in a.iter() {
-                if !check_meta(ev, attr.cell.get())? {
+                if !check_meta(ev, attr.cell.get(), attr.pos)? {
                     return Ok(false);
                 }
             }
@@ -480,7 +546,7 @@ fn check_meta(ev: &mut Evaluator, w: Word) -> EvalResult<bool> {
 
 /// drv.cc:queryMeta: `null` without usable entries, else an object.
 fn meta_json(ev: &mut Evaluator, a: &'static AttrsObj, out: &mut Vec<u8>) -> EvalResult<()> {
-    let Some(m) = a.get(config().syms.meta) else {
+    let Some(m) = a.get(ev.session().jobs.config().syms.meta) else {
         out.extend_from_slice(b"null");
         return Ok(());
     };
@@ -491,7 +557,7 @@ fn meta_json(ev: &mut Evaluator, a: &'static AttrsObj, out: &mut Vec<u8>) -> Eva
     )?;
     let mut first = true;
     for attr in lexicographic_order(ev, meta) {
-        if !check_meta(ev, attr.cell.get())? {
+        if !check_meta(ev, attr.cell.get(), attr.pos)? {
             continue;
         }
         if first {
@@ -513,35 +579,9 @@ fn meta_json(ev: &mut Evaluator, a: &'static AttrsObj, out: &mut Vec<u8>) -> Eva
     Ok(())
 }
 
-/// The `.drv` nix-eval-jobs reads back from the store: from this
-/// evaluation's table, else from `/nix/store`.
-fn read_drv(ev: &Evaluator, p: &StorePath) -> EvalResult<Derivation> {
-    let err = |m: String| Error::boxed(ErrorKind::Eval, m, Pos::NONE);
-    let name = Derivation::name_from_path(p).map_err(|e| err(e.0))?;
-    match ev.drv.drvs.get(p).and_then(|i| i.aterm) {
-        Some(aterm) => Derivation::parse(&aterm, name).map_err(|e| err(e.0)),
-        None => load_derivation_from_store(p).map_err(|e| err(e.0)),
-    }
-}
-
 /// derivation-options.cc:getRequiredSystemFeatures.
 fn required_system_features(drv: &Derivation) -> BTreeSet<String> {
-    let mut set: BTreeSet<String> = match &drv.structured_attrs {
-        Some(json) => serde_json::from_str::<serde_json::Value>(json)
-            .ok()
-            .and_then(|v| v.get("requiredSystemFeatures").cloned())
-            .and_then(|v| v.as_array().cloned())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|s| s.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        None => drv
-            .env_str("requiredSystemFeatures")
-            .map(|s| s.split_whitespace().map(str::to_owned).collect())
-            .unwrap_or_default(),
-    };
+    let mut set = drv.declared_system_features();
     let known = drv.outputs.values().all(|o| {
         matches!(
             o,
@@ -560,7 +600,7 @@ fn extract_constituents(
     ev: &mut Evaluator,
     a: &'static AttrsObj,
 ) -> EvalResult<(Vec<StorePath>, Vec<String>, bool)> {
-    let syms = &config().syms;
+    let syms = &ev.session().jobs.config().syms;
     let Some(agg) = a.get(syms.hydra_aggregate) else {
         return Ok((Vec::new(), Vec::new(), false));
     };
@@ -639,7 +679,11 @@ fn apply_json(ev: &mut Evaluator, f: Word, a: &'static AttrsObj) -> EvalResult<V
 /// constituents, `--apply`, name, drvPath, outputs, the `.drv`, meta.
 fn job(ev: &mut Evaluator, a: &'static AttrsObj, path: &[String]) -> EvalResult<Job> {
     #[cfg(feature = "stats2")]
-    let scope = ev.arena.stats.census.scope_enter(ev.arena.bytes_allocated);
+    let scope = ev
+        .arena
+        .stats
+        .census
+        .scope_enter(ev.arena.bytes_allocated, ev.par.on);
     let r = job_inner(ev, a, path);
     #[cfg(feature = "stats2")]
     if scope {
@@ -656,7 +700,7 @@ fn job(ev: &mut Evaluator, a: &'static AttrsObj, path: &[String]) -> EvalResult<
 }
 
 fn job_inner(ev: &mut Evaluator, a: &'static AttrsObj, path: &[String]) -> EvalResult<Job> {
-    let cfg = config();
+    let cfg = ev.session().jobs.config();
     let (constituents, named, glob) = if cfg.opts.constituents {
         extract_constituents(ev, a)?
     } else {
@@ -682,9 +726,9 @@ fn job_inner(ev: &mut Evaluator, a: &'static AttrsObj, path: &[String]) -> EvalR
             ));
         }
     };
-    let drv_path = match a.get(ev.s.drv_path) {
+    let (drv_path, path_word) = match a.get(ev.s.drv_path) {
         Some(d) => {
-            let p = coerce_store_path(
+            let (p, leaf) = coerce_store_path(
                 ev,
                 d.cell.get(),
                 d.pos,
@@ -697,7 +741,7 @@ fn job_inner(ev: &mut Evaluator, a: &'static AttrsObj, path: &[String]) -> EvalR
                     d.pos,
                 ));
             }
-            p
+            (p, leaf)
         }
         None => {
             return Err(Error::boxed(
@@ -737,7 +781,10 @@ fn job_inner(ev: &mut Evaluator, a: &'static AttrsObj, path: &[String]) -> EvalR
             None => b"unknown".to_vec(),
         }
     } else {
-        let drv = read_drv(ev, &drv_path)?;
+        let drv = ev
+            .drv
+            .read_derivation(&drv_path, load_derivation_from_store)
+            .map_err(|e| Error::boxed(ErrorKind::Eval, e.0, Pos::NONE))?;
         if cfg.opts.show_input_drvs {
             let mut v = vec![b'{'];
             for (i, (p, names)) in drv.input_drvs.iter().enumerate() {
@@ -763,7 +810,12 @@ fn job_inner(ev: &mut Evaluator, a: &'static AttrsObj, path: &[String]) -> EvalR
         extra.insert("meta".into(), m);
     }
     if cfg.opts.provenance
-        && let Some(pos) = ev.drv.drvs.get(&drv_path).and_then(|i| i.pos)
+        && let Some(pos) = ev
+            .session()
+            .jobs
+            .sites
+            .get()
+            .and_then(|sites| sites.lock().unwrap().get(&path_word).copied())
         && let Some(s) = provenance::describe_pos(ev, pos)
     {
         extra.insert("pos".into(), line::json_str(&s));
@@ -791,9 +843,17 @@ fn job_inner(ev: &mut Evaluator, a: &'static AttrsObj, path: &[String]) -> EvalR
 /// in `start..end` of `attrs`. Never parks on a cell another fiber holds;
 /// an evaluation error in one child does not stop the others.
 pub fn prefetch_range(ev: &mut Evaluator, attrs: &'static AttrsObj, start: usize, end: usize) {
+    let range = &attrs.attrs()[start..end];
+    if bail_requested(ev) || ev.par.cancelled || validate_names(ev, range).is_err() {
+        return;
+    }
     // A set the walk never registered is treated as below the chunk depth.
-    let (hash, depth) = recall_set(attrs).unwrap_or((FNV_BASIS, u32::MAX - 1));
-    for attr in &attrs.attrs()[start..end] {
+    let (hash, depth) = ev
+        .session()
+        .jobs
+        .recall_set(attrs)
+        .unwrap_or((FNV_BASIS, u32::MAX - 1));
+    for attr in range {
         if prefetch_child(ev, attr, hash, depth).is_err() {
             return;
         }
@@ -811,10 +871,10 @@ fn prefetch_child(
     if bail_requested(ev) || ev.par.cancelled {
         return Err(());
     }
-    let cfg = config();
+    let cfg = ev.session().jobs.config();
     let h = fnv_step(hash, ev.interner.name(attr.sym));
     let d = depth + 1;
-    if d == cfg.opts.chunk_depth && !admit(h, d, false) {
+    if d == cfg.opts.chunk_depth && !cfg.opts.admit(h, d, false) {
         return Ok(());
     }
     // only the demand path may unbox a cell and take the effects a helper
@@ -839,13 +899,17 @@ fn prefetch_value(ev: &mut Evaluator, v: Word, hash: u64, depth: u32) -> EvalRes
     if depth > 64 {
         return Ok(());
     }
-    let cfg = config();
-    let v = ev.auto_call(v, cfg.auto_args)?;
+    let cfg = ev.session().jobs.config();
     let Some(a) = v.as_attrs() else {
         return Ok(());
     };
+    // Auto-calls have no result cell. Running a function here repeats its
+    // effects outside the thunk that the demand walk will force.
+    if a.get(ev.s.functor).is_some() {
+        return Ok(());
+    }
     if ev.is_derivation(v)? {
-        if admit(hash, depth, true) {
+        if cfg.opts.admit(hash, depth, true) {
             prefetch_job(ev, a)?;
         }
         return Ok(());
@@ -858,7 +922,8 @@ fn prefetch_value(ev: &mut Evaluator, v: Word, hash: u64, depth: u32) -> EvalRes
         return Ok(());
     }
     let a = ev.arena.flat(a);
-    remember_set(a, hash, depth);
+    validate_names(ev, a.attrs())?;
+    ev.session().jobs.remember_set(a, hash, depth);
     fanout_range(ev, T_JOB, Word::from_ref(a), 0, a.len(), JOB_BATCH);
     for attr in a.attrs() {
         if prefetch_child(ev, attr, hash, depth).is_err() {
@@ -869,21 +934,23 @@ fn prefetch_value(ev: &mut Evaluator, v: Word, hash: u64, depth: u32) -> EvalRes
 }
 
 fn prefetch_job(ev: &mut Evaluator, a: &'static AttrsObj) -> EvalResult<()> {
-    let cfg = config();
-    if let Some(n) = a.get(ev.s.name) {
-        ev.force(n.cell.get())?;
+    let cfg = ev.session().jobs.config();
+    // Coercing a path can run a user-defined __toString. Only the shared
+    // field values can carry speculative work to the demand walk.
+    for sym in [ev.s.name, ev.s.drv_path] {
+        if let Some(attr) = a.get(sym) {
+            ev.force_cell(&attr.cell)?;
+        }
     }
-    if let Some(d) = a.get(ev.s.drv_path) {
-        let mut ctx = Vec::new();
-        ev.coerce_to_string(d.cell.get(), &mut ctx, d.pos, "", false, false, true)?;
+    if let Some(outputs) = a.get(cfg.syms.outputs).or_else(|| a.get(ev.s.out_path)) {
+        ev.force_cell(&outputs.cell)?;
     }
-    outputs(ev, a, true)?;
     if cfg.opts.meta
         && let Some(m) = a.get(cfg.syms.meta)
     {
         let meta = ev.force_attrs(m.cell.get(), m.pos, "")?;
         for attr in meta.iter() {
-            if check_meta(ev, attr.cell.get())? {
+            if check_meta(ev, attr.cell.get(), attr.pos)? {
                 ev.force_deep(attr.cell.get())?;
             }
         }
@@ -894,6 +961,145 @@ fn prefetch_job(ev: &mut Evaluator, a: &'static AttrsObj) -> EvalResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::eval::EvalConfig;
+    use crate::lint::{Config, Level, Scope};
+    use crate::sys::path_to_internal;
+    use std::fs;
+
+    #[test]
+    fn a_host_can_capture_positions_before_configuring_the_walk() {
+        let _entered = Session::new().enter();
+        let mut ev = EvalConfig::new().pure(false).build();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("jobs.nix");
+        fs::write(&file, "let d = derivation { name = \"job\"; system = \"x\"; builder = \":\"; }; in builtins.seq d.drvPath { job = d; }").unwrap();
+        let path = path_to_internal(&file);
+        ev.session().jobs.enable_provenance();
+        let root = ev.eval_file(&path, Pos::NONE).unwrap();
+        let args = ev.empty_attrs();
+        configure(
+            &mut ev,
+            Opts {
+                provenance: true,
+                no_instantiate: true,
+                ..Opts::default()
+            },
+            args,
+            None,
+        );
+        let mut positions = Vec::new();
+        run(&mut ev, root, &mut |line| match line {
+            Line::Job(job) => {
+                positions.push(serde_json::from_slice::<String>(&job.extra["pos"]).unwrap())
+            }
+            Line::Error(error) => panic!("{}", error.error),
+        })
+        .unwrap();
+        assert_eq!(
+            positions,
+            [format!("{}:1:22", String::from_utf8(path).unwrap())]
+        );
+    }
+
+    #[test]
+    fn walk_uses_the_evaluators_chunk() {
+        let ambient = Session::new();
+        let _entered = ambient.enter();
+        let mut first = EvalConfig::new().session(ambient.clone()).build();
+        let mut second = EvalConfig::new().session(Session::new()).build();
+        for (ev, chunk) in [(&mut first, 0), (&mut second, 1)] {
+            let args = ev.empty_attrs();
+            configure(
+                ev,
+                Opts {
+                    chunks: 2,
+                    chunk,
+                    chunk_depth: 0,
+                    ..Opts::default()
+                },
+                args,
+                None,
+            );
+        }
+        let root = second
+            .eval_string(r#"{ fail = throw "boom"; }"#, b"/")
+            .unwrap();
+        let mut paths = Vec::new();
+        run(&mut second, root, &mut |line| {
+            assert!(!admit(FNV_BASIS, 0, false));
+            if let Line::Error(error) = line {
+                paths.push(error.attr);
+            }
+        })
+        .unwrap();
+        assert_eq!(paths, ["fail"]);
+    }
+
+    #[test]
+    fn job_prefetch_leaves_function_calls_and_path_coercions_to_demand() {
+        let _session = Session::new().enter();
+        let mut lints = Config {
+            scope: Scope::All,
+            ..Config::default()
+        };
+        lints.set("or-non-attrs", Level::Warn).unwrap();
+        let mut ev = EvalConfig::new().lints(lints).build();
+        let args = ev.empty_attrs();
+        configure(
+            &mut ev,
+            Opts {
+                no_instantiate: true,
+                ..Opts::default()
+            },
+            args,
+            None,
+        );
+        let job = r#"{ type = "derivation"; name = "job";
+            drvPath = { __toString = _: (1).x or "/nix/store/00000000000000000000000000000000-job.drv"; };
+            outPath = { __toString = _: (2).y or "/nix/store/00000000000000000000000000000000-out"; };
+        }"#;
+        let named = r#"{ type = "derivation"; name = "job";
+            drvPath = "/nix/store/00000000000000000000000000000000-job.drv";
+            outputs = [ "out" ]; outPath = throw "unused";
+            out.outPath = { __toString = _: (3).z or "/nix/store/00000000000000000000000000000000-out"; };
+        }"#;
+        for (src, warnings) in [
+            ("{}: (1).x or null", 1),
+            ("{ __functor = _: {}: (2).y or null; }", 1),
+            (job, 2),
+            (named, 1),
+        ] {
+            let v = ev.eval_string(src, b"/").unwrap();
+            let before = ev.lints.records().len();
+            prefetch_value(&mut ev, v, FNV_BASIS, 1).unwrap();
+            assert_eq!(ev.lints.records().len(), before, "{src}");
+            let demanded = node(&mut ev, v, &[], FNV_BASIS).unwrap();
+            assert_eq!(matches!(demanded, Node::Job(_)), src == job || src == named);
+            assert_eq!(ev.lints.records().len(), before + warnings, "{src}");
+        }
+    }
+
+    #[test]
+    fn metadata_at_the_depth_limit_can_reject_a_leaf_without_descending() {
+        let mut ev = Evaluator::new();
+        let nested = ev.mk_list(&[Word::NULL]);
+        ev.call_depth = MAX_CALL_DEPTH;
+        assert!(!check_meta(&mut ev, Word::NULL, Pos::NONE).unwrap());
+        let err = check_meta(&mut ev, nested, Pos::NONE).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::StackOverflow);
+        assert_eq!(ev.call_depth, MAX_CALL_DEPTH);
+    }
+
+    #[test]
+    fn unknown_outputs_require_ca_in_addition_to_declared_features() {
+        let mut drv = Derivation::default();
+        drv.env_set("requiredSystemFeatures", b"kvm".to_vec());
+        drv.outputs.insert("out".into(), DerivationOutput::Deferred);
+        assert_eq!(
+            required_system_features(&drv),
+            BTreeSet::from(["ca-derivations".into(), "kvm".into()])
+        );
+    }
 
     #[test]
     fn a_numeric_name_selects_an_attribute_under_a_set() {
@@ -912,5 +1118,24 @@ mod tests {
         assert_eq!(at(&["9", "a"]), Some(1));
         assert_eq!(at(&["9"]), None);
         assert_eq!(at(&["l", "0"]), Some(7));
+    }
+
+    /// Names from whole nixpkgs that nix-eval-jobs 2.35.4 quotes, and the
+    /// escapes and corner cases of its joinAttrPath.
+    #[test]
+    fn an_element_that_is_not_a_plain_identifier_is_quoted() {
+        let join = |p: &[&str]| attr_join(&p.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let cases: &[(&[&str], &str)] = &[
+            (&["hello", "x86_64-linux"], "hello.x86_64-linux"),
+            (&["a", "b.c"], r#"a."b.c""#),
+            (&["_private", "it's"], "_private.it's"),
+            (&["if", "let"], "if.let"),
+            (&[""], r#""""#),
+            (&[r#"q"u\o$te"#], r#""q\"u\\o\$te""#),
+            (&["ünicode"], r#""ünicode""#),
+        ];
+        for (path, want) in cases {
+            assert_eq!(join(path), *want, "{path:?}");
+        }
     }
 }

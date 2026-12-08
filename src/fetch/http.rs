@@ -1,50 +1,32 @@
 //! The one HTTP client iets has: a streaming GET, for the fetch builtins
-//! (`builtins::fetch`). hyper over tokio-rustls, the stack tonic already
-//! brings; no libcurl. Redirects are followed like
-//! filetransfer.cc (`CURLOPT_FOLLOWLOCATION`, `CURLOPT_MAXREDIRS` 10) and
-//! `file://` reads the local file, as libcurl does for the `tarball` inputs
-//! `nix flake lock` writes with that scheme. Credentials follow a redirect only
-//! as libcurl lets them: see `redirect`.
-//!
-//! The body is never held whole: hyper runs on a thread of its own and hands
-//! its frames to a bounded queue, the caller's thread reads that queue through
-//! the decompressor, and both ends stop when the other does.
+//! (`builtins::fetch`). The network half is `client`, which a platform without
+//! sockets replaces with a stub. Here the bytes get decompressed and limited,
+//! the same for both. A `file://` URL is no download. [`get_or_read`] reads
+//! it, for a URL the user named.
 
 use std::cell::Cell;
-use std::error::Error as StdError;
-use std::fmt::{self, Display, Formatter};
 use std::fs::File;
-use std::future::Future;
 #[cfg(test)]
 use std::io::Cursor;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
-use std::pin::Pin;
+use std::mem;
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use std::{mem, result, thread};
 
 use crate::config;
+#[cfg(test)]
+use crate::env::Env;
 use crate::error::{Error, Result};
-use crate::fetch::roots;
-use crate::log::{self, ACT_FILE_TRANSFER, Activity, LVL_TALKATIVE, RES_PROGRESS};
+use crate::log::{ACT_FILE_TRANSFER, Activity, LVL_TALKATIVE, RES_PROGRESS};
 use crate::remote::worker;
 use crate::session::Session;
-use crate::store::hash;
 use crate::sys;
-use http_body_util::BodyExt;
 
-/// filetransfer.cc:CURLOPT_MAXREDIRS.
-const MAX_REDIRECTS: usize = 10;
+#[cfg_attr(target_os = "wasi", path = "http/client_none.rs")]
+mod client;
+mod netrc;
 
-/// filetransfer.hh:`download-attempts`. The setting itself is the daemon's
-/// (`docs/reference/settings.md`), so this is its default, fixed.
-const TRIES: u32 = 5;
-
-/// Body frames in flight between hyper and the reader. hyper's frames are tens
-/// of kilobytes, so this is the download's whole memory cost.
-const QUEUE: usize = 16;
+pub use client::Kept;
 
 /// The zip-bomb guard: past `RATIO_AFTER` bytes out, a stream that gives more
 /// than `MAX_RATIO` bytes out per byte in is refused. The narHash is checked
@@ -64,6 +46,10 @@ pub struct Limits {
 }
 
 impl Limits {
+    fn encoded_budget(self) -> u64 {
+        layers_budget(self.max_size.saturating_add(32))
+    }
+
     /// The nix.conf timeouts with filetransfer.hh's defaults, 15 s and 300 s.
     pub fn new(cfg: &config::Config) -> Result<Limits> {
         let secs = |name: &str, default: u64| -> Result<Option<Duration>> {
@@ -76,117 +62,6 @@ impl Limits {
             max_size: Session::current().settings().fetch_max_size,
         })
     }
-}
-
-/// `fut`, or `why` once `limit` has passed.
-async fn within<T>(
-    limit: Option<Duration>,
-    why: impl FnOnce() -> Error,
-    fut: impl Future<Output = Result<T>>,
-) -> Result<T> {
-    match limit {
-        None => fut.await,
-        Some(d) => tokio::time::timeout(d, fut).await.map_err(|_| why())?,
-    }
-}
-
-/// The socket under TLS and hyper, with `stalled-download-timeout`: a read
-/// that has waited `limit` fails with [`Stalled`] only if the kernel holds no
-/// byte for it either. Like curl, which tries the socket before
-/// `Curl_speedcheck`, a read is tried before the clock, so the time the
-/// process was stopped or not scheduled is no stall.
-struct Watched {
-    tcp: tokio::net::TcpStream,
-    limit: Option<Duration>,
-    wait: Option<Pin<Box<tokio::time::Sleep>>>,
-}
-
-/// The error under hyper's when [`Watched`] gives up.
-#[derive(Debug)]
-struct Stalled;
-
-impl Display for Stalled {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str("no byte arrived within stalled-download-timeout")
-    }
-}
-
-impl StdError for Stalled {}
-
-/// Whether `e` or one of its causes is [`Stalled`].
-fn is_stall(e: &(dyn StdError + 'static)) -> bool {
-    let mut at = Some(e);
-    while let Some(e) = at {
-        let ours = e.downcast_ref::<io::Error>().and_then(|e| e.get_ref());
-        if ours.is_some_and(|e| e.is::<Stalled>()) {
-            return true;
-        }
-        at = e.source();
-    }
-    false
-}
-
-/// tokio drops the readiness of an `epoll_wait` that SIGCONT interrupts and
-/// still fires the timers that the stop overran, so the kernel decides. No
-/// `MSG_DONTWAIT`, which Windows lacks: tokio sockets are nonblocking.
-fn arrived(tcp: &tokio::net::TcpStream) -> bool {
-    let peek = rustix::net::RecvFlags::PEEK;
-    rustix::net::recv(tcp, &mut [0u8; 1][..], peek) != Err(rustix::io::Errno::WOULDBLOCK)
-}
-
-impl tokio::io::AsyncRead for Watched {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        let read = Pin::new(&mut this.tcp).poll_read(cx, buf);
-        let Some(limit) = this.limit.filter(|_| read.is_pending()) else {
-            this.wait = None;
-            return read;
-        };
-        let wait = (this.wait).get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
-        loop {
-            if tokio::time::Instant::now() >= wait.deadline() {
-                if !arrived(&this.tcp) {
-                    return Poll::Ready(Err(io::Error::new(ErrorKind::TimedOut, Stalled)));
-                }
-                wait.as_mut().reset(tokio::time::Instant::now() + limit);
-            }
-            if wait.as_mut().poll(cx).is_pending() {
-                return Poll::Pending;
-            }
-        }
-    }
-}
-
-impl tokio::io::AsyncWrite for Watched {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().tcp).poll_write(cx, buf)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().tcp).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().tcp).poll_shutdown(cx)
-    }
-}
-
-/// What a URL was split into; `target` is the request line's path and query.
-struct Url {
-    https: bool,
-    host: String,
-    port: u16,
-    target: String,
-    /// `user:password` before the host, percent-decoded.
-    userinfo: Option<String>,
 }
 
 /// A URL as a message may show it: the password of a `user:password@host`
@@ -212,79 +87,6 @@ fn bad(url: &str, why: &str) -> Error {
     Error::Usage(format!("cannot fetch '{}': {why}", shown(url)))
 }
 
-impl Url {
-    fn parse(url: &str) -> Result<Url> {
-        let (scheme, rest) = url.split_once("://").ok_or_else(|| bad(url, "no scheme"))?;
-        let https = match scheme {
-            "https" => true,
-            "http" => false,
-            other => return Err(bad(url, &format!("unsupported scheme '{other}'"))),
-        };
-        let (authority, path) = match rest.find(['/', '?', '#']) {
-            Some(i) => (&rest[..i], &rest[i..]),
-            None => (rest, ""),
-        };
-        let (userinfo, authority) = match authority.rsplit_once('@') {
-            Some((u, h)) => (Some(worker::percent_decode(u)), h),
-            None => (None, authority),
-        };
-        let (host, port) = match authority.rsplit_once(':') {
-            Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
-                (h, p.parse::<u16>().map_err(|_| bad(url, "bad port"))?)
-            }
-            _ => (authority, if https { 443 } else { 80 }),
-        };
-        if host.is_empty() {
-            return Err(bad(url, "no host"));
-        }
-        Ok(Url {
-            https,
-            host: host.to_string(),
-            port,
-            target: if path.is_empty() {
-                "/".to_string()
-            } else {
-                path.to_string()
-            },
-            userinfo,
-        })
-    }
-
-    /// libcurl sends the URL's `user:password` as Basic credentials on the
-    /// first request, without waiting for a challenge (`CURLAUTH_BASIC` is its
-    /// default `CURLOPT_HTTPAUTH`).
-    fn basic(&self) -> Option<(String, String)> {
-        let u = self.userinfo.as_ref()?;
-        let b64 = hash::base64_encode(u.as_bytes());
-        Some(("Authorization".into(), format!("Basic {b64}")))
-    }
-
-    fn authority(&self) -> String {
-        let default = if self.https { 443 } else { 80 };
-        if self.port == default {
-            self.host.clone()
-        } else {
-            format!("{}:{}", self.host, self.port)
-        }
-    }
-}
-
-/// A redirect from `from` to `to` in a transfer that began at `first`: whether
-/// the credentials go along. libcurl sends a custom `Authorization` only to the
-/// first scheme, host and port (http.c:Curl_allow_auth_to_host, the
-/// CVE-2022-27776 fix), and filetransfer.cc never sets
-/// `CURLOPT_UNRESTRICTED_AUTH`. iets's headers are all credentials, so the rule
-/// covers `Private-token` too. An https-to-http redirect is refused: libcurl
-/// allows it, but it drops TLS from a download nothing has verified yet.
-fn redirect(first: &Url, from: &Url, to: &Url) -> result::Result<bool, &'static str> {
-    if from.https && !to.https {
-        return Err("refusing a redirect from https to http");
-    }
-    Ok(first.https == to.https
-        && first.host.eq_ignore_ascii_case(&to.host)
-        && first.port == to.port)
-}
-
 /// The local path a `file:` URL names: `file:/p`, `file:///p` and
 /// `file://localhost/p` all name `/p`. libcurl reads an empty host and
 /// `localhost`; any other host is not a local file, so it is not one here.
@@ -297,74 +99,10 @@ fn file_path(url: &str) -> Option<&str> {
     (host.is_empty() || host.eq_ignore_ascii_case("localhost")).then_some(path)
 }
 
-/// Whether `location` starts with a scheme, and so is absolute. What comes
-/// before `://` must be a scheme (RFC 3986): a `://` in a query is not one.
-fn has_scheme(location: &str) -> bool {
-    let Some((s, _)) = location.split_once("://") else {
-        return false;
-    };
-    s.starts_with(|c: char| c.is_ascii_alphabetic())
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
-}
-
-/// `.` and `..` segments removed, as a URL path has them removed
-/// (RFC 3986:5.2.4). A `..` at the top removes nothing.
-fn normalise(path: &str) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                out.pop();
-            }
-            s => out.push(s),
-        }
-    }
-    let slash = path.ends_with(['/', '.']) && !out.is_empty();
-    format!("/{}{}", out.join("/"), if slash { "/" } else { "" })
-}
-
-/// `Location` against the URL it came from: absolute, host-relative or
-/// path-relative (libcurl resolves all three).
-fn resolve(base: &str, location: &str) -> String {
-    if has_scheme(location) {
-        return location.to_string();
-    }
-    let (scheme, rest) = base.split_once("://").unwrap_or(("https", base));
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    let joined = if location.starts_with('/') {
-        location.to_string()
-    } else {
-        let path = &rest[authority.len()..];
-        let path = path.split(['?', '#']).next().unwrap_or(path);
-        format!(
-            "{}/{location}",
-            path.rsplit_once('/').map_or("", |(d, _)| d)
-        )
-    };
-    let (path, tail) = joined.split_at(joined.find(['?', '#']).unwrap_or(joined.len()));
-    format!("{scheme}://{authority}{}{tail}", normalise(path))
-}
-
-/// Process-wide on purpose: it is immutable, costly to build, and holds no
-/// run state, so two sessions may share it.
-fn tls() -> Result<Arc<rustls::ClientConfig>> {
-    static TLS: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    if let Some(cfg) = TLS.get() {
-        return Ok(cfg.clone());
-    }
-    let roots = rustls::RootCertStore::from_iter(roots::roots()?.iter().cloned());
-    let mut cfg = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(TLS.get_or_init(|| Arc::new(cfg)).clone())
-}
-
 /// `GET url` with `headers`, following redirects, with the body decompressed
-/// into `sink` as it arrives; the number of bytes written. A `file://` URL is
-/// read from the file system instead. Nothing buffers the whole body.
+/// into `sink` as it arrives; the number of bytes written. Nothing buffers
+/// the whole body. Only `http` and `https`, so a URL a server named never
+/// reads a file on this machine.
 /// `headers` are credentials: they go only where `redirect` lets them.
 /// `IETS_OFFLINE=1` makes any download an error that names the URL.
 pub fn get_decompressed(
@@ -393,14 +131,63 @@ pub fn put(
     decompress: bool,
     sink: &mut dyn Write,
 ) -> Result<u64> {
+    read(
+        url,
+        Box::new(io::Cursor::new(bytes)),
+        limits,
+        decompress,
+        &[],
+        sink,
+    )
+}
+
+fn read(
+    url: &str,
+    raw: Box<dyn Read>,
+    limits: Limits,
+    decompress: bool,
+    codings: &[String],
+    sink: &mut dyn Write,
+) -> Result<u64> {
     let read_in = Rc::new(Cell::new(0));
-    let raw: Box<dyn Read> = Box::new(Counted(Box::new(io::Cursor::new(bytes)), read_in.clone()));
+    let mut raw: Box<dyn Read> = Box::new(Counted(raw, read_in.clone()));
+    if !codings.is_empty() {
+        // HTTP lists content codings in the order applied. Undo them before
+        // interpreting the payload, which can itself be a compressed archive.
+        // Even an empty coded body has framing at each layer.
+        let left = Rc::new(Cell::new(limits.encoded_budget()));
+        for coding in codings.iter().rev() {
+            raw = Box::new(Charged {
+                inner: raw,
+                left: left.clone(),
+            });
+            raw = match coding.as_str() {
+                "gzip" | "x-gzip" => Box::new(flate2::read::MultiGzDecoder::new(raw)),
+                "deflate" => Box::new(flate2::read::ZlibDecoder::new(raw)),
+                "br" => Box::new(brotli_decompressor::Decompressor::new(raw, 4096)),
+                "zstd" => Box::new(
+                    zstd::stream::read::Decoder::new(raw)
+                        .map_err(|e| Error::io("cannot start the zstd decoder", e))?,
+                ),
+                other => return Err(bad(url, &format!("unsupported Content-Encoding '{other}'"))),
+            };
+        }
+    }
     let read = if decompress {
         decompress_reader(raw, layers_budget(limits.max_size))?
     } else {
         raw
     };
     drain(url, read, &read_in, limits, sink)
+}
+
+pub(super) fn offline(url: &str) -> Result<()> {
+    if Session::current().settings().offline {
+        return Err(Error::Usage(format!(
+            "cannot fetch '{url}': IETS_OFFLINE is set"
+        )));
+    }
+    Ok(())
 }
 
 /// [`get_decompressed`], with the decompression optional: `iets prefetch`
@@ -412,108 +199,38 @@ pub fn get(
     decompress: bool,
     sink: &mut dyn Write,
 ) -> Result<u64> {
-    request(url, headers, None, limits, decompress, sink)
+    request(url, headers, None, limits, decompress, sink).map(|(n, _)| n)
 }
 
-/// GETs to one origin over one connection that stays open between them, for
-/// many small bodies such as a binary cache's narinfos, where a new
-/// connection per request costs more than the request. Anything but a 200 on
-/// the kept connection is left to [`get`], which follows redirects, retries
-/// and reads `file:` URLs.
-pub struct Kept {
-    rt: tokio::runtime::Runtime,
-    conn: Option<(String, Sender, Driver)>,
+/// [`get`] of a URL the user named, which may be a `file:` URL that libcurl
+/// reads, such as a `tarball` input `nix flake lock` wrote. A pure evaluation
+/// reads it through its accessor instead (`source::remote`).
+pub fn get_or_read(
+    url: &str,
+    headers: &[(String, String)],
+    limits: Limits,
+    decompress: bool,
+    sink: &mut dyn Write,
+) -> Result<u64> {
+    get_or_read_linked(url, headers, limits, decompress, sink).map(|(n, _)| n)
 }
 
-impl Kept {
-    pub fn new() -> Result<Kept> {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| Error::io("cannot start a tokio runtime", e))?;
-        Ok(Kept { rt, conn: None })
-    }
-
-    /// The body of `url`.
-    pub fn get(&mut self, url: &str, limits: Limits) -> Result<Vec<u8>> {
-        if local_path(url).is_none() && !Session::current().settings().offline {
-            let rt = &self.rt;
-            match rt.block_on(Self::kept(&mut self.conn, url, limits)) {
-                Ok(Some(body)) => return Ok(body),
-                Ok(None) | Err(_) => self.conn = None,
-            }
-        }
-        let mut body = Vec::new();
-        get(url, &[], limits, false, &mut body)?;
-        Ok(body)
-    }
-
-    /// `None` for a status other than 200.
-    async fn kept(
-        conn: &mut Option<(String, Sender, Driver)>,
-        url: &str,
-        limits: Limits,
-    ) -> Result<Option<Vec<u8>>> {
-        let u = Url::parse(url)?;
-        let origin = format!(
-            "{}://{}",
-            if u.https { "https" } else { "http" },
-            u.authority()
-        );
-        if conn
-            .as_ref()
-            .is_none_or(|(o, s, _)| *o != origin || s.is_closed())
-        {
-            if let Some((_, _, d)) = conn.take() {
-                d.abort();
-            }
-            let (s, d) = connect(&u, url, limits).await?;
-            *conn = Some((origin, s, d));
-        }
-        let (_, sender, _) = conn.as_mut().expect("connected above");
-        sender
-            .ready()
-            .await
-            .map_err(|e| bad(url, &format!("request failed: {e}")))?;
-        let mut req = hyper::Request::builder()
-            .uri(&u.target)
-            .header("host", u.authority())
-            .header("user-agent", concat!("iets/", env!("CARGO_PKG_VERSION")));
-        if let Some((name, value)) = u.basic() {
-            req = req.header(name.as_str(), value.as_str());
-        }
-        let req = req
-            .body(http_body_util::Full::new(hyper::body::Bytes::new()))
-            .map_err(|e| bad(url, &format!("bad request: {e}")))?;
-        let mut res = sender
-            .send_request(req)
-            .await
-            .map_err(|e| bad(url, &format!("request failed: {e}")))?;
-        if res.status().as_u16() != 200 {
-            return Ok(None);
-        }
-        let mut body = Vec::new();
-        while let Some(frame) = res.frame().await {
-            let frame =
-                frame.map_err(|e| bad(url, &format!("reading the response failed: {e}")))?;
-            if let Ok(data) = frame.into_data() {
-                body.extend_from_slice(&data);
-                if body.len() as u64 > limits.max_size {
-                    let why = format!("over the fetch-max-size of {} bytes", limits.max_size);
-                    return Err(bad(url, &why));
-                }
-            }
-        }
-        Ok(Some(body))
-    }
-}
-
-impl Drop for Kept {
-    fn drop(&mut self) {
-        if let Some((_, _, d)) = self.conn.take() {
-            d.abort();
-        }
-    }
+/// [`get_or_read`], and the URL of the `Link: <URL>; rel="immutable"`
+/// header of the answer, when the server sent one. A `file:` URL has none.
+pub fn get_or_read_linked(
+    url: &str,
+    headers: &[(String, String)],
+    limits: Limits,
+    decompress: bool,
+    sink: &mut dyn Write,
+) -> Result<(u64, Option<String>)> {
+    let Some(path) = local_path(url) else {
+        return request(url, headers, None, limits, decompress, sink);
+    };
+    offline(url)?;
+    let file = File::open(sys::path_from_internal(path.as_bytes()))
+        .map_err(|e| Error::io(format!("cannot read '{path}'"), e))?;
+    read(url, Box::new(file), limits, decompress, &[], sink).map(|n| (n, None))
 }
 
 /// [`get`] with a POST of `body`, for an API such as Git LFS's batch API.
@@ -524,7 +241,7 @@ pub fn post(
     limits: Limits,
     sink: &mut dyn Write,
 ) -> Result<u64> {
-    request(url, headers, Some(body), limits, false, sink)
+    request(url, headers, Some(body), limits, false, sink).map(|(n, _)| n)
 }
 
 fn request(
@@ -534,73 +251,13 @@ fn request(
     limits: Limits,
     decompress: bool,
     sink: &mut dyn Write,
-) -> Result<u64> {
-    let undo = |r: Box<dyn Read>| {
-        if decompress {
-            decompress_reader(r, layers_budget(limits.max_size))
-        } else {
-            Ok(r)
-        }
-    };
-    if Session::current().settings().offline {
-        return Err(Error::Usage(format!(
-            "cannot fetch '{url}': IETS_OFFLINE is set"
-        )));
-    }
-    let read_in = Rc::new(Cell::new(0));
-    if let Some(path) = local_path(url).filter(|_| body.is_none()) {
-        let file = File::open(sys::path_from_internal(path.as_bytes()))
-            .map_err(|e| Error::io(format!("cannot read '{path}'"), e))?;
-        let raw = Counted(Box::new(file), read_in.clone());
-        return drain(url, undo(Box::new(raw))?, &read_in, limits, sink);
-    }
-    let (tx, rx) = tokio::sync::mpsc::channel(QUEUE);
-    let target = url.to_string();
-    let sent = headers.to_vec();
-    let download = thread::spawn(move || -> Result<()> {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| Error::io("cannot start a tokio runtime", e))?;
-        rt.block_on(stream(&target, &sent, body, limits, tx))
-    });
-    let queued = Queued {
-        rx,
-        at: Vec::new(),
-        pos: 0,
-    };
-    let read = undo(Box::new(Counted(Box::new(queued), read_in.clone())))
-        .and_then(|r| drain(url, r, &read_in, limits, sink));
-    download
-        .join()
-        .map_err(|_| Error::Store("the download thread panicked".into()))??;
-    read
-}
-
-/// The reading half of the queue: hyper's frames, one after the other.
-struct Queued {
-    rx: tokio::sync::mpsc::Receiver<result::Result<Vec<u8>, String>>,
-    at: Vec<u8>,
-    pos: usize,
-}
-
-impl Read for Queued {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        while self.pos == self.at.len() {
-            match self.rx.blocking_recv() {
-                None => return Ok(0),
-                Some(Err(e)) => return Err(io::Error::other(e)),
-                Some(Ok(chunk)) => {
-                    self.at = chunk;
-                    self.pos = 0;
-                }
-            }
-        }
-        let n = buf.len().min(self.at.len() - self.pos);
-        buf[..n].copy_from_slice(&self.at[self.pos..self.pos + n]);
-        self.pos += n;
-        Ok(n)
-    }
+) -> Result<(u64, Option<String>)> {
+    offline(url)?;
+    let mut headers = headers.to_vec();
+    headers.extend(netrc::authorization(url, &headers));
+    client::fetch(url, &headers, body, limits, |queued, codings| {
+        read(url, queued, limits, decompress, codings, sink)
+    })
 }
 
 /// A reader that adds what it reads to a counter: the compressed side, for the
@@ -663,186 +320,7 @@ fn drain(
     }
 }
 
-/// Follows redirects and pushes the frames of the 200 into `tx`.
-async fn stream(
-    url: &str,
-    headers: &[(String, String)],
-    mut body: Option<Vec<u8>>,
-    limits: Limits,
-    tx: tokio::sync::mpsc::Sender<result::Result<Vec<u8>, String>>,
-) -> Result<()> {
-    let first = Url::parse(url)?;
-    let mut sent = headers.to_vec();
-    sent.extend(first.basic());
-    let headers = &sent[..];
-    let mut current = url.to_string();
-    let mut credentials = true;
-    let (mut redirects, mut attempt) = (0usize, 0u32);
-    loop {
-        let creds = if credentials { headers } else { &[] };
-        let (status, location, mut res, driver) =
-            once(&current, creds, body.as_deref(), limits).await?;
-        match status {
-            200 => {
-                let mut sent = Ok(());
-                loop {
-                    let next = res.frame().await.transpose().map_err(|e| {
-                        if is_stall(&e) {
-                            bad(&current, "the download stalled (stalled-download-timeout)")
-                        } else {
-                            bad(&current, &format!("reading the response failed: {e}"))
-                        }
-                    });
-                    let frame = match next {
-                        Ok(Some(f)) => f,
-                        Ok(None) => break,
-                        Err(e) => {
-                            let _ = tx.send(Err(e.to_string())).await;
-                            sent = Err(e);
-                            break;
-                        }
-                    };
-                    if let Ok(data) = frame.into_data()
-                        && tx.send(Ok(data.to_vec())).await.is_err()
-                    {
-                        break;
-                    }
-                }
-                driver.abort();
-                return sent;
-            }
-            301 | 302 | 303 | 307 | 308 => {
-                driver.abort();
-                redirects += 1;
-                if redirects > MAX_REDIRECTS {
-                    return Err(bad(url, &format!("more than {MAX_REDIRECTS} redirects")));
-                }
-                let Some(to) = location else {
-                    return Err(bad(&current, &format!("HTTP {status} with no Location")));
-                };
-                let next = resolve(&current, &to);
-                // RFC 9110: only 307 and 308 repeat the method
-                if !matches!(status, 307 | 308) {
-                    body = None;
-                }
-                credentials = redirect(&first, &Url::parse(&current)?, &Url::parse(&next)?)
-                    .map_err(|why| bad(&next, why))?;
-                current = next;
-            }
-            other => {
-                driver.abort();
-                attempt += 1;
-                let Some(base) = transient(other).filter(|_| attempt < TRIES) else {
-                    return Err(bad(&current, &format!("HTTP status {other}")));
-                };
-                let ms = base << (attempt - 1);
-                log::line(&format!(
-                    "warning: unable to download '{}': HTTP error {other}; \
-                     retrying in {ms} ms (attempt {attempt}/{TRIES})",
-                    shown(&current)
-                ));
-                tokio::time::sleep(Duration::from_millis(ms)).await;
-            }
-        }
-    }
-}
-
-/// filetransfer.cc:finish: the statuses Nix treats as transient, and the delay
-/// each one starts from (`RETRY_TIME_MS_DEFAULT`, and a minute for 429). 404,
-/// 410 and the authorisation failures are final, as are 501, 505 and 511.
-fn transient(status: u16) -> Option<u64> {
-    match status {
-        429 => Some(60_000),
-        408 => Some(250),
-        501 | 505 | 511 => None,
-        _ if (500..600).contains(&status) => Some(250),
-        _ => None,
-    }
-}
-
-type Started = (u16, Option<String>, hyper::body::Incoming, Driver);
-
-/// One request: the status, the `Location` header, the body not yet read, and
-/// the connection task that must live as long as the body. The wait for the
-/// status line counts as a stall.
-async fn once(
-    url: &str,
-    headers: &[(String, String)],
-    body: Option<&[u8]>,
-    limits: Limits,
-) -> Result<Started> {
-    let u = Url::parse(url)?;
-    let (mut sender, driver) = connect(&u, url, limits).await?;
-
-    let mut req = hyper::Request::builder()
-        .method(if body.is_some() { "POST" } else { "GET" })
-        .uri(&u.target)
-        .header("host", u.authority())
-        .header("user-agent", concat!("iets/", env!("CARGO_PKG_VERSION")));
-    for (name, value) in headers {
-        req = req.header(name.as_str(), value.as_str());
-    }
-    let req = req
-        .body(http_body_util::Full::new(hyper::body::Bytes::from(
-            body.unwrap_or_default().to_vec(),
-        )))
-        .map_err(|e| bad(url, &format!("bad request: {e}")))?;
-    let res = sender.send_request(req).await.map_err(|e| {
-        if is_stall(&e) {
-            bad(url, "no response (stalled-download-timeout)")
-        } else {
-            bad(url, &format!("request failed: {e}"))
-        }
-    })?;
-    let status = res.status().as_u16();
-    let location = res
-        .headers()
-        .get("location")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    Ok((status, location, res.into_body(), driver))
-}
-
-type Sender = hyper::client::conn::http1::SendRequest<http_body_util::Full<hyper::body::Bytes>>;
-type Driver = tokio::task::JoinHandle<result::Result<(), hyper::Error>>;
-
-/// A connection to `u`'s origin and the task that drives it. `connect-timeout`
-/// covers TCP and TLS, as `CURLOPT_CONNECTTIMEOUT` does.
-async fn connect(u: &Url, url: &str, limits: Limits) -> Result<(Sender, Driver)> {
-    let timed_out = || bad(url, "the connection timed out (connect-timeout)");
-    let io = within(limits.connect, timed_out, async {
-        let stream = tokio::net::TcpStream::connect((u.host.as_str(), u.port))
-            .await
-            .map_err(|e| Error::io(format!("cannot connect to '{}'", u.authority()), e))?;
-        let stream = Watched {
-            tcp: stream,
-            limit: limits.stall,
-            wait: None,
-        };
-        if !u.https {
-            return Ok(Box::new(stream) as Box<dyn Stream>);
-        }
-        let name = rustls::pki_types::ServerName::try_from(u.host.clone())
-            .map_err(|_| bad(url, "the host is not a valid TLS name"))?;
-        let tls = tokio_rustls::TlsConnector::from(tls()?);
-        let tls = tls
-            .connect(name, stream)
-            .await
-            .map_err(|e| Error::io(format!("TLS handshake with '{}'", u.host), e))?;
-        Ok(Box::new(tls) as Box<dyn Stream>)
-    })
-    .await?;
-    let (sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(io))
-        .await
-        .map_err(|e| bad(url, &format!("HTTP handshake failed: {e}")))?;
-    Ok((sender, tokio::spawn(conn)))
-}
-
-trait Stream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
-impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> Stream for T {}
-
-/// The magic bytes libarchive's `archive_read_support_filter_all` recognises,
-/// for the filters iets implements (tarfile.cc:TarArchive).
+/// The compression methods available to archive and binary cache readers.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Compression {
     None,
@@ -850,6 +328,9 @@ pub enum Compression {
     Xz,
     Zstd,
     Bzip2,
+    Brotli,
+    Lz4,
+    Lzip,
 }
 
 impl Compression {
@@ -866,6 +347,54 @@ impl Compression {
             Compression::Bzip2
         } else {
             Compression::None
+        }
+    }
+
+    /// The single compression method declared in a narinfo.
+    pub(crate) fn nar_method(method: &str) -> io::Result<Self> {
+        match method {
+            "none" => Ok(Self::None),
+            "br" => Ok(Self::Brotli),
+            "bzip2" => Ok(Self::Bzip2),
+            "gzip" => Ok(Self::Gzip),
+            "lz4" => Ok(Self::Lz4),
+            "lzip" => Ok(Self::Lzip),
+            "xz" => Ok(Self::Xz),
+            "zstd" => Ok(Self::Zstd),
+            method => Err(io::Error::other(format!(
+                "unsupported NAR compression '{method}'"
+            ))),
+        }
+    }
+
+    pub(crate) fn reader<'a>(self, input: Box<dyn Read + 'a>) -> io::Result<Box<dyn Read + 'a>> {
+        Ok(match self {
+            Self::None => input,
+            Self::Brotli => Box::new(brotli_decompressor::Decompressor::new(input, 8192)),
+            Self::Bzip2 => Box::new(bzip2::read::MultiBzDecoder::new(input)),
+            Self::Gzip => Box::new(MultiGz {
+                at: flate2::bufread::GzDecoder::new(BufReader::new(input)),
+            }),
+            Self::Lz4 => Box::new(Lz4Frames(lz4_flex::frame::FrameDecoder::new(
+                BufReader::new(input),
+            ))),
+            Self::Lzip => Box::new(lzma_rust2::LzipReader::new(input)),
+            Self::Xz => Box::new(lzma_rust2::XzReader::new(input, true)),
+            Self::Zstd => Box::new(zstd::stream::read::Decoder::new(input)?),
+        })
+    }
+}
+
+// FrameDecoder returns zero between frames as well as at end of input.
+struct Lz4Frames<R: Read>(lz4_flex::frame::FrameDecoder<R>);
+
+impl<R: BufRead> Read for Lz4Frames<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let n = self.0.read(buf)?;
+            if n != 0 || buf.is_empty() || self.0.get_mut().fill_buf()?.is_empty() {
+                return Ok(n);
+            }
         }
     }
 }
@@ -893,11 +422,11 @@ impl Read for Sniffed {
 /// the last one is not a gzip header. `MultiGzDecoder` makes that an error;
 /// libarchive's filter bids on the bytes and, finding no filter, hands the rest
 /// to the tar reader, which stops at its own end-of-archive marker.
-struct MultiGz {
-    at: flate2::bufread::GzDecoder<BufReader<Box<dyn Read>>>,
+struct MultiGz<'a> {
+    at: flate2::bufread::GzDecoder<BufReader<Box<dyn Read + 'a>>>,
 }
 
-impl Read for MultiGz {
+impl Read for MultiGz<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             match self.at.read(buf)? {
@@ -972,18 +501,12 @@ pub fn decompress_reader(read: Box<dyn Read>, budget: u64) -> Result<Box<dyn Rea
             pos: 0,
             rest: read,
         }) as Box<dyn Read>;
-        read = match kind {
-            Compression::None => return Ok(src),
-            Compression::Gzip => Box::new(MultiGz {
-                at: flate2::bufread::GzDecoder::new(BufReader::new(src)),
-            }),
-            Compression::Xz => Box::new(lzma_rust2::XzReader::new(src, true)),
-            Compression::Zstd => Box::new(
-                zstd::stream::read::Decoder::new(src)
-                    .map_err(|e| Error::io("cannot start the zstd decoder", e))?,
-            ),
-            Compression::Bzip2 => Box::new(bzip2::read::MultiBzDecoder::new(src)),
-        };
+        if kind == Compression::None {
+            return Ok(src);
+        }
+        read = kind
+            .reader(src)
+            .map_err(|e| Error::io("cannot start the zstd decoder", e))?;
     }
     Err(Error::Usage(format!(
         "the archive has over {MAX_FILTERS} layers of compression"
@@ -1006,72 +529,22 @@ mod tests {
     use tempfile::tempdir;
 
     use std::fs;
-    use std::future::poll_fn;
     use std::net::{TcpListener, TcpStream};
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver};
-    use std::task::Waker;
-    use tokio::io::AsyncRead;
+    use std::thread;
 
     #[test]
-    fn urls_split() {
-        let u = Url::parse("https://api.github.com/repos/a/b/tarball/c").unwrap();
-        assert!(u.https);
-        assert_eq!((u.host.as_str(), u.port), ("api.github.com", 443));
-        assert_eq!(u.target, "/repos/a/b/tarball/c");
-        assert_eq!(u.authority(), "api.github.com");
-
-        let u = Url::parse("http://localhost:8080").unwrap();
-        assert!(!u.https);
-        assert_eq!(
-            (u.host.as_str(), u.port, u.target.as_str()),
-            ("localhost", 8080, "/")
-        );
-        assert_eq!(u.authority(), "localhost:8080");
-
-        let u =
-            Url::parse("https://gitlab.com/api/v4/projects/a%2Fb/repository/archive.tar.gz?sha=d")
-                .unwrap();
-        assert_eq!(
-            u.target,
-            "/api/v4/projects/a%2Fb/repository/archive.tar.gz?sha=d"
-        );
-
-        assert!(Url::parse("ftp://x/y").is_err());
-        assert!(Url::parse("nonsense").is_err());
-    }
-
-    #[test]
-    fn redirects_resolve() {
-        assert_eq!(
-            resolve(
-                "https://api.github.com/repos/a/b/tarball/c",
-                "https://codeload.github.com/a/b/tar.gz/c"
-            ),
-            "https://codeload.github.com/a/b/tar.gz/c"
-        );
-        assert_eq!(
-            resolve("https://x.example/a/b?q=1", "/c/d"),
-            "https://x.example/c/d"
-        );
-        assert_eq!(
-            resolve("https://x.example/a/b", "c"),
-            "https://x.example/a/c"
-        );
-        // a `://` in a query is not a scheme, and `.` and `..` are applied
-        assert_eq!(
-            resolve("https://x.example/a/b", "/ok.tar?next=http://y.invalid/x"),
-            "https://x.example/ok.tar?next=http://y.invalid/x"
-        );
-        assert_eq!(
-            resolve("https://x.example/a/b", "../ok.tar"),
-            "https://x.example/ok.tar"
-        );
-        assert_eq!(
-            resolve("https://x.example/a/b", "./d/"),
-            "https://x.example/a/d/"
-        );
+    fn cached_lz4_nar_spans_frames() {
+        let mut bytes = Vec::new();
+        for part in [b"first".as_slice(), b"", b"last"] {
+            let mut frame = lz4_flex::frame::FrameEncoder::new(&mut bytes);
+            frame.write_all(part).unwrap();
+            frame.finish().unwrap();
+        }
+        let reader = Compression::Lz4.reader(Box::new(bytes.as_slice())).unwrap();
+        assert_eq!(io::read_to_string(reader).unwrap(), "firstlast");
     }
 
     /// libcurl reads `file:/p`, `file:///p` and `file://localhost/p` alike.
@@ -1204,6 +677,29 @@ mod tests {
     }
 
     #[test]
+    fn compressed_narinfo_on_kept_and_redirected_connections() {
+        let text = b"x";
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(text).unwrap();
+        let body = zstd::encode_all(&gzip.finish().unwrap()[..], 1).unwrap();
+        let (port, _) = serve(4, move |head, c| {
+            if head.starts_with("get /redirect ") {
+                respond(c, "302 Found", "Location: /info\r\n", b"");
+            } else {
+                respond(c, "200 OK", "Content-Encoding: gzip, zstd\r\n", &body);
+            }
+        });
+        for (path, max_size) in [("info", limits().max_size), ("redirect", 1)] {
+            let url = format!("http://127.0.0.1:{port}/{path}");
+            let limits = Limits {
+                max_size,
+                ..limits()
+            };
+            assert_eq!(Kept::new().unwrap().get(&url, limits).unwrap(), text);
+        }
+    }
+
+    #[test]
     fn credentials_stay_on_the_first_origin() {
         let (other, seen_other) = serve(1, |_, c| respond(c, "200 OK", "", b"hello"));
         let (first, seen_first) = serve(2, move |head, c| {
@@ -1230,30 +726,22 @@ mod tests {
         assert!(!seen_other.recv().unwrap().contains("authorization"));
     }
 
+    /// A `netrc-file` entry for the host never goes over plain HTTP.
     #[test]
-    fn redirects_keep_credentials_only_on_the_same_origin() {
-        let u = |s: &str| Url::parse(s).unwrap();
-        let first = u("https://api.github.com/a");
-        assert_eq!(
-            redirect(&first, &first, &u("https://API.github.com/b")),
-            Ok(true)
+    fn a_netrc_entry_is_not_sent_in_the_clear() {
+        let dir = tempdir().unwrap();
+        let netrc = dir.path().join("netrc");
+        fs::write(&netrc, "machine 127.0.0.1 login oauth2 password s3cret\n").unwrap();
+        let session = Session::with_env(
+            Env::isolated().with([("NIX_CONFIG", format!("netrc-file = {}", netrc.display()))]),
         );
-        let other = u("https://codeload.github.com/b");
-        assert_eq!(redirect(&first, &first, &other), Ok(false));
-        assert_eq!(
-            redirect(&first, &other, &u("https://api.github.com/c")),
-            Ok(true)
-        );
-        assert_eq!(
-            redirect(&first, &first, &u("https://api.github.com:8443/")),
-            Ok(false)
-        );
-        assert!(redirect(&first, &first, &u("http://api.github.com/b")).is_err());
-        let plain = u("http://x.example/a");
-        assert_eq!(
-            redirect(&plain, &plain, &u("https://x.example/a")),
-            Ok(false)
-        );
+        let _entered = session.enter();
+        let (port, seen) = serve(1, |_, c| respond(c, "200 OK", "", b"hello"));
+        let mut out = Vec::new();
+        let url = format!("http://127.0.0.1:{port}/");
+        get_decompressed(&url, &[], limits(), &mut out).unwrap();
+        assert_eq!(out, b"hello");
+        assert!(!seen.recv().unwrap().contains("authorization"));
     }
 
     /// A download against a server that sends `sent` and then holds the
@@ -1273,6 +761,118 @@ mod tests {
         let e = get_decompressed(&url, &[], l, &mut Vec::new()).unwrap_err();
         drop(hold);
         e.to_string()
+    }
+
+    #[test]
+    fn check_http_framing_and_budget_after_deflate_finishes() {
+        let limits = Limits {
+            max_size: 7,
+            ..limits()
+        };
+        let budget = limits.encoded_budget() as usize;
+        for (size, missing, error) in [
+            (budget, 0, None),
+            (budget, 1, Some("reading the response failed")),
+            (
+                budget + 1,
+                0,
+                Some("encoded HTTP body exceeds the download limit"),
+            ),
+        ] {
+            let mut deflate =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            deflate.write_all(b"decoded").unwrap();
+            let mut bytes = deflate.finish().unwrap();
+            bytes.push(0);
+            let (decoded, ready) = mpsc::channel();
+            let (port, _) = serve(1, move |_, c| {
+                write!(
+                    c,
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nContent-Length: {}\r\n\r\n",
+                    size + missing
+                )
+                .unwrap();
+                c.write_all(&bytes).unwrap();
+                ready.recv_timeout(Duration::from_secs(10)).unwrap();
+                let _ = c.write_all(&vec![0; size - bytes.len()]);
+            });
+            let url = format!("http://127.0.0.1:{port}/");
+            let mut body = Vec::new();
+            let result = client::fetch(&url, &[], None, limits, |raw, codings| {
+                let n = read(&url, raw, limits, true, codings, &mut body)?;
+                decoded.send(()).unwrap();
+                Ok(n)
+            })
+            .map(|(n, _)| n);
+            assert_eq!(body, b"decoded");
+            if let Some(expected) = error {
+                let e = result.unwrap_err();
+                assert!(e.to_string().contains(expected), "{e}");
+            } else {
+                assert_eq!(result.unwrap(), 7);
+            }
+        }
+    }
+
+    #[test]
+    fn the_immutable_link_of_an_answer() {
+        let link = |answers: &'static [(&str, &str)]| {
+            let (port, _) = serve(answers.len(), move |head, c| {
+                let at = answers.iter().position(|(path, _)| head.contains(path));
+                let (_, extra) = answers[at.unwrap()];
+                let status = ["200 OK", "302 Found"][usize::from(extra.contains("location"))];
+                respond(c, status, extra, b"x");
+            });
+            let url = format!("http://127.0.0.1:{port}/a");
+            let mut body = Vec::new();
+            get_or_read_linked(&url, &[], limits(), false, &mut body)
+                .unwrap()
+                .1
+        };
+        assert_eq!(link(&[("/a", "")]), None);
+        assert_eq!(
+            link(&[("/a", "Link: <http://x/b?rev=1>; rel=\"immutable\"\r\n")]).as_deref(),
+            Some("http://x/b?rev=1")
+        );
+        assert_eq!(
+            link(&[("/a", "x-amz-meta-link: <http://x/c>; rel=\"immutable\"\r\n")]).as_deref(),
+            Some("http://x/c")
+        );
+        assert_eq!(
+            link(&[("/a", "Link: <http://x/b>; rel=\"next\"\r\n")]),
+            None
+        );
+        // filetransfer.cc keeps the link of a redirect
+        assert_eq!(
+            link(&[
+                (
+                    "/a",
+                    "location: /b\r\nLink: <http://x/d>; rel=\"immutable\"\r\n"
+                ),
+                ("/b", ""),
+            ])
+            .as_deref(),
+            Some("http://x/d")
+        );
+    }
+
+    #[test]
+    fn a_decoder_error_cancels_an_idle_body() {
+        let (release, held) = mpsc::channel::<()>();
+        let (port, _) = serve(1, move |_, c| {
+            c.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Encoding: unknown\r\nContent-Length: 42\r\n\r\n",
+            )
+            .unwrap();
+            let _ = held.recv_timeout(Duration::from_secs(10));
+        });
+        let url = format!("http://127.0.0.1:{port}/");
+        let error = get_decompressed(&url, &[], limits(), &mut Vec::new()).unwrap_err();
+        assert!(
+            error.to_string().contains("unsupported Content-Encoding"),
+            "{error}"
+        );
+        release.send(()).unwrap();
     }
 
     #[test]
@@ -1297,6 +897,17 @@ mod tests {
     }
 
     #[test]
+    fn a_file_url_is_read_only_when_the_user_named_it() {
+        let d = tempdir().unwrap();
+        let url = file_url(d.path(), "f", b"local");
+        let e = get(&url, &[], limits(), false, &mut Vec::new()).unwrap_err();
+        assert!(e.to_string().contains("unsupported scheme 'file'"), "{e}");
+        let mut out = Vec::new();
+        get_or_read(&url, &[], limits(), false, &mut out).unwrap();
+        assert_eq!(out, b"local");
+    }
+
+    #[test]
     fn downloads_stop_at_the_size_limit() {
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
         gz.write_all(&vec![0; 4 << 20]).unwrap();
@@ -1306,10 +917,10 @@ mod tests {
             max_size: 1 << 20,
             ..limits()
         };
-        let e = get_decompressed(&url, &[], small, &mut Vec::new()).unwrap_err();
+        let e = get_or_read(&url, &[], small, true, &mut Vec::new()).unwrap_err();
         assert!(e.to_string().contains("fetch-max-size"), "{e}");
         assert_eq!(
-            get_decompressed(&url, &[], limits(), &mut std::io::sink()).unwrap(),
+            get_or_read(&url, &[], limits(), true, &mut io::sink()).unwrap(),
             4 << 20
         );
     }
@@ -1374,53 +985,7 @@ mod tests {
         let bomb = zstd::encode_all(&vec![0u8; 64 << 20][..], 19).unwrap();
         let d = tempdir().unwrap();
         let url = file_url(d.path(), "bomb.zst", &bomb);
-        let e = get_decompressed(&url, &[], limits(), &mut io::sink()).unwrap_err();
+        let e = get_or_read(&url, &[], limits(), true, &mut io::sink()).unwrap_err();
         assert!(e.to_string().contains("times its size"), "{e}");
-    }
-
-    /// The runtime thread blocks past the limit, as SIGSTOP or a busy host
-    /// would hold it, with no reactor turn in between: bytes waiting in the
-    /// kernel are no stall, and an empty socket is one.
-    #[test]
-    fn time_the_reader_did_not_run_is_no_stall() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            let client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
-            let (mut server, _) = l.accept().unwrap();
-            client.set_nonblocking(true).unwrap();
-            let limit = Duration::from_millis(1);
-            let mut w = Watched {
-                tcp: tokio::net::TcpStream::from_std(client).unwrap(),
-                limit: Some(limit),
-                wait: None,
-            };
-            let read = |w: &mut Watched, cx: &mut Context<'_>| {
-                let mut buf = [0u8; 8];
-                let mut rb = tokio::io::ReadBuf::new(&mut buf);
-                Pin::new(w)
-                    .poll_read(cx, &mut rb)
-                    .map_ok(|()| rb.filled().to_vec())
-            };
-            let poll = |w: &mut Watched| read(w, &mut Context::from_waker(Waker::noop()));
-
-            server.write_all(b"data").unwrap();
-            assert!(poll(&mut w).is_pending());
-            thread::sleep(limit * 2);
-            assert!(poll(&mut w).is_pending());
-            let got = poll_fn(|cx| read(&mut w, cx)).await.unwrap();
-            assert_eq!(got, b"data");
-
-            let e = loop {
-                thread::sleep(limit * 2);
-                if let Poll::Ready(r) = poll(&mut w) {
-                    break r.unwrap_err();
-                }
-            };
-            assert!(is_stall(&e), "{e}");
-        });
     }
 }

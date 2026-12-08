@@ -1,5 +1,5 @@
-//! Flake references (flakeref.cc, the github, gitlab, git, path, tarball,
-//! file and indirect schemes' inputFromURL and toURL) for the builtins, the
+//! Flake references (flakeref.cc, the github, gitlab, sourcehut, git, path,
+//! tarball, file and indirect schemes' inputFromURL and toURL) for the builtins, the
 //! command line and fetchTree's messages. Valid input gives Nix's output;
 //! checks that only refuse invalid input are left out (docs/reference/divergences.md).
 
@@ -69,7 +69,7 @@ fn unreserved(c: u8) -> bool {
 }
 
 /// url.cc:percentEncode.
-fn encode(s: &str, keep: &str) -> String {
+pub(crate) fn encode(s: &str, keep: &str) -> String {
     let keep = |c: u8| unreserved(c) || keep.as_bytes().contains(&c);
     let enc = s.bytes().map(|c| match keep(c) {
         true => (c as char).to_string(),
@@ -225,16 +225,32 @@ fn indirect(p: &[&str], shown: &str) -> R<Attrs> {
 const CURL: &str = "url narHash name unpack rev revCount lastModified";
 const GIT_FLAGS: &str = "shallow submodules lfs exportIgnore allRefs verifyCommit";
 
-/// fetchers.cc:Input::fromURL with requireTree.
-fn input_from_url(mut url: Url) -> R<Attrs> {
+/// fetchers.cc:Input::fromURL.
+fn input_from_url(mut url: Url, require_tree: bool) -> R<Attrs> {
     let scheme = url.scheme.clone();
     let (app, transport) = split_scheme(&scheme);
     let mut a = Attrs::new();
     let curl = ["file", "http", "https"].contains(&transport);
     match (app, scheme.as_str()) {
         (None | Some("file" | "tarball"), _) if curl => {
-            // tarball.cc:CurlInputScheme::inputFromURL
-            let ty = ["tarball", "file"][usize::from(app == Some("file"))];
+            // tarball.cc: a non-flake curl input defaults to a file unless
+            // the URL's last path segment has an archive extension; hasSuffix
+            // is case-sensitive, so `x.TAR.GZ` is a file.
+            let plain_file = match app {
+                Some(app) => app == "file",
+                None => {
+                    !require_tree
+                        && !url.path.last().is_some_and(|name| {
+                            [
+                                ".zip", ".tar", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2",
+                                ".tar.zst",
+                            ]
+                            .iter()
+                            .any(|ext| name.ends_with(ext))
+                        })
+                }
+            };
+            let ty = if plain_file { "file" } else { "tarball" };
             a.insert("type".into(), st(ty));
             for k in ["narHash", "rev", "revCount", "lastModified"] {
                 a.extend(url.query.get(k).and_then(|v| attr(k.into(), v)));
@@ -254,7 +270,7 @@ fn input_from_url(mut url: Url) -> R<Attrs> {
                 }
             }
         }
-        (_, "github" | "gitlab") => {
+        (_, "github" | "gitlab" | "sourcehut") => {
             // github.cc:GitArchiveInputScheme::inputFromURL
             let p = segments(&url.path);
             if p.len() < 2 {
@@ -266,11 +282,10 @@ fn input_from_url(mut url: Url) -> R<Attrs> {
                 let k = ["ref", "rev"][usize::from(p.len() == 3 && is_rev(p[2]))];
                 a.insert(k.into(), AttrVal::Str(p[2..].join("/")));
             }
-            for (k, v) in url
-                .query
-                .iter()
-                .filter(|(k, _)| listed("rev ref host narHash", k))
-            {
+            for (k, v) in &url.query {
+                if !listed("rev ref host narHash", k) {
+                    return fail(format!("URL '{url}' contains unknown parameter '{k}'"));
+                }
                 if a.contains_key(k) {
                     let what = if k == "rev" {
                         "commit hashes"
@@ -312,7 +327,7 @@ fn to_url(a: &Attrs) -> R<Url> {
     let r#ref = str_attr(a, "ref");
     let mut u = match ty {
         "indirect" => url("flake", vec![get("id")?]),
-        "github" | "gitlab" => {
+        "github" | "gitlab" | "sourcehut" => {
             // github.cc:inputFromAttrs; written as a path, the two would
             // read back as one ref
             if let (Some(r), Some(v)) = (r#ref, str_attr(a, "rev")) {
@@ -356,7 +371,7 @@ fn to_url(a: &Attrs) -> R<Url> {
     if ty != "indirect" {
         put(&mut u.query, "narHash", nar_hash(a));
     }
-    if ty.starts_with("git") {
+    if ["github", "gitlab", "sourcehut"].contains(&ty) {
         put(&mut u.query, "host", str_attr(a, "host"));
     }
     Ok(u)
@@ -407,6 +422,10 @@ pub struct Parsed {
 
 /// flakeref.cc:parseFlakeRefWithFragment without a base directory.
 pub fn parse(s: &str) -> R<Parsed> {
+    parse_with_tree(s, true)
+}
+
+pub(super) fn parse_with_tree(s: &str, require_tree: bool) -> R<Parsed> {
     let (loc, frag) = s.split_once('#').unwrap_or((s, ""));
     let id = !loc.starts_with("flake:") && is_indirect(loc);
     let bare = !id && !s.split_once(':').is_some_and(|(sc, _)| is_scheme(sc));
@@ -422,7 +441,7 @@ pub fn parse(s: &str) -> R<Parsed> {
         let mut url = parse_url(s)?;
         let dir = url.query.remove("dir").unwrap_or_default();
         let fragment = mem::take(&mut url.fragment);
-        (input_from_url(url)?, dir, fragment)
+        (input_from_url(url, require_tree)?, dir, fragment)
     };
     Ok(Parsed {
         input,
@@ -556,6 +575,15 @@ mod tests {
             parse_absolute("file+https://x.org/a").unwrap().get("type"),
             Some("file")
         );
+        for (url, ty) in [
+            ("https://x.org/a.keys", "file"),
+            ("https://x.org/a.tar.gz", "tarball"),
+            ("https://x.org/a.tar.gz?x=1", "tarball"),
+            ("https://x.org/a.TAR.GZ", "file"),
+        ] {
+            let p = parse_with_tree(url, false).unwrap();
+            assert_eq!(p.get("type"), Some(ty), "{url}");
+        }
         let p = parse_absolute(&format!("nixpkgs/release/{REV}")).unwrap();
         assert_eq!(
             (p.get("id"), p.get("ref")),
@@ -607,6 +635,7 @@ mod tests {
         "github:a/b/abcdef0123456789012345678901234567890123"
     )]
     #[case("gitlab:a/b?host=x.org&ref=v1", "gitlab:a/b/v1?host=x.org")]
+    #[case("sourcehut:~a/b?ref=v1", "sourcehut:~a/b/v1")]
     #[case("nixpkgs/x", "flake:nixpkgs/x")]
     #[case("/a b/c?rev=x", "path:/a%20b/c?rev=x")]
     #[case(
@@ -685,7 +714,6 @@ mod tests {
 
     #[rstest]
     #[case("foo:bar")]
-    #[case("sourcehut:~a/b")]
     #[case("hg+https://x.org/a")]
     #[case("https://[::1]/a")]
     #[case("https://x%41.org/a")]

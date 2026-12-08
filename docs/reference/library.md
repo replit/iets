@@ -38,7 +38,7 @@ because a word made up from bits would let a safe call read any address.
 | Derivation roots of a value | `api::installable::drv_roots`; `get_drvs`/`get_drvs_at` for the `recurseForDerivations` walk; `to_install` for `meta.outputsToInstall`; `to_derivation` for the drv path alone |
 | Derivations as Nix's JSON | `api::drvshow::show(ev, roots, recursive)`, the `nix derivation show` document; `recursive` walks the input-drv closure |
 | Derivations of another run | `api::build::drvs_in_dir(dir)` over an `EvalArgs::dump_drvs` directory; `api::build::drv_info(path, aterm)` for one |
-| Outputs to build | `api::build_targets(wanted, roots)` |
+| Outputs to build per derivation | `api::build::root_outputs(roots, wanted)` |
 | Upload plan | `api::build::plan(ev, roots)`, or `plan_with(roots, Inputs { drvs, sources, fetched })` over tables you hold; empty tables read every drv from `/nix/store` |
 | Where the builds go | `api::build::transport(flag, &api::build::config())` |
 | Build | `api::build::Dispatch::open(&transport, &options, plan, prov, style)`, then `submit`, `upload_only`, `missing` or `realise`; `overrides(map)` for `--source STOREPATH=LOCAL` |
@@ -54,6 +54,13 @@ A `Session` holds the state of a run: the settings, where messages go,
 the tree store, the nix.conf it read, the eval-jobs walk, and the hash
 mismatches a build reported. Two sessions in one process share none of it,
 so you can run two evaluators side by side.
+
+`Run::cached` opens the command cache once the session has a `nix.conf`
+snapshot. The CLI establishes one during argument processing. A library
+host can call `Config::load_native(&[])` with its session entered, or set
+`session.nix_conf` to a parsed `Config`. Until then, runs evaluate with
+the command cache off and the first operation that needs the settings
+reads them.
 
 The library never writes to stdout or stderr by itself, and never exits. A
 session's log starts with nowhere to go, `iets` calls
@@ -115,11 +122,10 @@ prints the message replaces Rust's `SIGSEGV` handler.
 
 `api::value` is the safe way to look at what an evaluation produced
 (`examples/value.rs`). `value::Eval<'e>` wraps a `&'e mut Evaluator`.
-`value::Value<'e>` is one value of that evaluator: a `Copy` machine word
-whose methods never reach into the arena by themselves. A `Value<'e>`
-exists only while the evaluator is borrowed, so it can't outlive the arena it
-points into, and it is invariant in `'e`, so it never widens to another
-borrow. You never see a `runtime::Word`, an arena pointer or a tag.
+`value::Value<'e>` is a `Copy` machine word carrying the lifetime of that
+borrow. Use `Eval::evaluator()` to borrow the underlying evaluator for
+operations such as `api::report`. To use the original evaluator mutably,
+finish using its typed handles and the `Eval` wrapper first.
 
 Methods on `Value` read an already-forced value and need nothing else.
 Methods on `Eval` may evaluate, intern a name or allocate.
@@ -127,8 +133,8 @@ Methods on `Eval` may evaluate, intern a name or allocate.
 | What | Where |
 |:---|:---|
 | Borrow an evaluator | `value::Eval::new(&mut Evaluator)` |
-| The evaluator back, for the rest of the library | `Eval::evaluator()` |
-| Evaluate an expression | `Eval::eval_expr(src, base_dir)` |
+| Shared access to the underlying evaluator | `Eval::evaluator()` |
+| Evaluate an expression from UTF-8 text or raw bytes | `Eval::eval_expr(src, base_dir)` |
 | Evaluate an `EvalArgs` | `Eval::evaluate(args)` |
 | Force to weak head normal form | `Eval::force(v)` |
 | Force through lists and sets | `Eval::force_deep(v)` |

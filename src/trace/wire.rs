@@ -2,6 +2,7 @@
 //! lengths, raw bytes. One format version byte leads every file.
 
 use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::str;
 use std::sync::Arc;
@@ -13,6 +14,7 @@ use crate::store::narinfo::{Fetched, NarInfo};
 use crate::store::path::StorePath;
 use crate::store::source::{Accepted, SourceKind, SourceOrigin, Src, SrcPath};
 use crate::syntax::symbol::FxHashMap;
+use crate::sys::OsStringExt;
 
 const VERSION: u8 = 7;
 
@@ -64,11 +66,15 @@ impl Enc {
         self.0.extend_from_slice(d);
     }
 
-    fn list(&mut self, items: &[Vec<u8>]) {
+    fn list(&mut self, items: impl ExactSizeIterator<Item = impl AsRef<[u8]>>) {
         self.u64(items.len() as u64);
         for i in items {
-            self.bytes(i);
+            self.bytes(i.as_ref());
         }
+    }
+
+    fn store_paths(&mut self, paths: &BTreeSet<StorePath>) {
+        self.list(paths.iter().map(|p| p.base_name().as_bytes()));
     }
 }
 
@@ -103,7 +109,7 @@ impl<'a> Dec<'a> {
         let mut shift = 0;
         loop {
             let b = self.u8()?;
-            if shift >= 64 {
+            if shift == 63 && b > 1 {
                 return Err(());
             }
             n |= u64::from(b & 0x7f) << shift;
@@ -114,18 +120,20 @@ impl<'a> Dec<'a> {
         }
     }
 
+    fn count(&mut self) -> R<usize> {
+        let n = usize::try_from(self.u64()?).map_err(|_| ())?;
+        (n <= self.b.len() - self.i).then_some(n).ok_or(())
+    }
+
     fn i64(&mut self) -> R<i64> {
         Ok(self.u64()? as i64)
     }
 
     fn bytes(&mut self) -> R<&'a [u8]> {
-        let n = self.u64()? as usize;
-        let s = self
-            .b
-            .get(self.i..self.i.checked_add(n).ok_or(())?)
-            .ok_or(())?;
+        let n = self.count()?;
+        let start = self.i;
         self.i += n;
-        Ok(s)
+        Ok(&self.b[start..self.i])
     }
 
     fn vec(&mut self) -> R<Vec<u8>> {
@@ -149,7 +157,7 @@ impl<'a> Dec<'a> {
     }
 
     fn list(&mut self) -> R<Vec<Vec<u8>>> {
-        let n = self.u64()? as usize;
+        let n = self.count()?;
         let mut v = Vec::with_capacity(n.min(1 << 16));
         for _ in 0..n {
             v.push(self.vec()?);
@@ -158,10 +166,13 @@ impl<'a> Dec<'a> {
     }
 }
 
+const REGULAR_FILE: u8 = 13;
+
 fn put_obs(e: &mut Enc, o: &Obs) {
     match o {
         Obs::File {
             path,
+            follow,
             size,
             mtime_ns,
             ctime_ns,
@@ -169,7 +180,7 @@ fn put_obs(e: &mut Enc, o: &Obs) {
             ino,
             hash,
         } => {
-            e.u8(0);
+            e.u8(if *follow { 0 } else { REGULAR_FILE });
             e.bytes(path);
             e.u64(*size);
             e.i64(*mtime_ns);
@@ -211,7 +222,7 @@ fn put_obs(e: &mut Enc, o: &Obs) {
                         }
                         None => e.u8(0),
                     }
-                    e.list(&f.accepted);
+                    e.list(f.accepted.iter());
                 }
             }
             match newest {
@@ -224,6 +235,11 @@ fn put_obs(e: &mut Enc, o: &Obs) {
         }
         Obs::Canon { path, target } => {
             e.u8(4);
+            e.bytes(path);
+            e.opt_bytes(target.as_deref());
+        }
+        Obs::ReadLink { path, target } => {
+            e.u8(8);
             e.bytes(path);
             e.opt_bytes(target.as_deref());
         }
@@ -249,13 +265,20 @@ fn put_obs(e: &mut Enc, o: &Obs) {
             e.bytes(entry);
             e.u8(*version);
         }
+        Obs::RevMapping { key, size, hash } => {
+            e.u8(9);
+            e.digest(key);
+            e.u64(*size);
+            e.digest(hash);
+        }
     }
 }
 
 fn get_obs(d: &mut Dec<'_>) -> R<Obs> {
     Ok(match d.u8()? {
-        0 => Obs::File {
+        tag @ (0 | REGULAR_FILE) => Obs::File {
             path: d.vec()?,
+            follow: tag == 0,
             size: d.u64()?,
             mtime_ns: d.i64()?,
             ctime_ns: d.i64()?,
@@ -305,6 +328,10 @@ fn get_obs(d: &mut Dec<'_>) -> R<Obs> {
             path: d.vec()?,
             target: d.opt_vec()?,
         },
+        8 => Obs::ReadLink {
+            path: d.vec()?,
+            target: d.opt_vec()?,
+        },
         5 => Obs::Env {
             name: d.vec()?,
             value: match d.u8()? {
@@ -322,11 +349,16 @@ fn get_obs(d: &mut Dec<'_>) -> R<Obs> {
             entry: d.vec()?,
             version: d.u8()?,
         },
+        9 => Obs::RevMapping {
+            key: d.digest()?,
+            size: d.u64()?,
+            hash: d.digest()?,
+        },
         _ => return Err(()),
     })
 }
 
-/// One observation alone, for exact-duplicate detection.
+/// Encode a single observation.
 pub fn encode_obs(o: &Obs) -> Vec<u8> {
     let mut e = Enc(Vec::new());
     put_obs(&mut e, o);
@@ -344,7 +376,7 @@ pub fn encode_readset(obs: &[Obs]) -> Vec<u8> {
 
 pub fn decode_readset(b: &[u8]) -> Option<Vec<Obs>> {
     let mut d = Dec::new(b).ok()?;
-    let n = d.u64().ok()? as usize;
+    let n = d.count().ok()?;
     let mut v = Vec::with_capacity(n.min(1 << 20));
     for _ in 0..n {
         v.push(get_obs(&mut d).ok()?);
@@ -362,14 +394,8 @@ pub fn encode_drvs(drvs: &FxHashMap<StorePath, DrvInfo>) -> Vec<u8> {
     e.u64(items.len() as u64);
     for (p, info) in items {
         e.bytes(p.base_name().as_bytes());
-        let outs: Vec<Vec<u8>> = info.outputs.iter().map(|o| o.as_bytes().to_vec()).collect();
-        e.list(&outs);
-        let refs: Vec<Vec<u8>> = info
-            .references
-            .iter()
-            .map(|r| r.base_name().as_bytes().to_vec())
-            .collect();
-        e.list(&refs);
+        e.list(info.outputs.iter().map(String::as_bytes));
+        e.store_paths(&info.references);
         e.bytes(
             info.aterm
                 .as_ref()
@@ -387,7 +413,7 @@ fn store_path(b: &[u8]) -> R<StorePath> {
 
 pub fn decode_drvs(b: &[u8]) -> Option<FxHashMap<StorePath, DrvInfo>> {
     let mut d = Dec::new(b).ok()?;
-    let n = d.u64().ok()? as usize;
+    let n = d.count().ok()?;
     let mut m = FxHashMap::with_capacity_and_hasher(n.min(1 << 20), Default::default());
     for _ in 0..n {
         let p = store_path(d.bytes().ok()?).ok()?;
@@ -416,6 +442,7 @@ pub fn decode_drvs(b: &[u8]) -> Option<FxHashMap<StorePath, DrvInfo>> {
                 aterm: Some(Arc::new(aterm)),
                 pos: None,
                 attr,
+                source: None,
             },
         );
     }
@@ -437,7 +464,7 @@ pub fn encode_fetched(fetched: &HashMap<StorePath, Arc<Fetched>>) -> Vec<u8> {
 
 pub fn decode_fetched(b: &[u8]) -> Option<HashMap<StorePath, Arc<Fetched>>> {
     let mut d = Dec::new(b).ok()?;
-    let n = d.u64().ok()? as usize;
+    let n = d.count().ok()?;
     let mut m = HashMap::with_capacity(n.min(1 << 20));
     for _ in 0..n {
         let store = String::from_utf8(d.vec().ok()?).ok()?;
@@ -476,11 +503,7 @@ pub fn encode_sources(sources: &HashMap<StorePath, SourceOrigin>) -> Vec<u8> {
             SourceKind::Source => e.u8(0),
             SourceKind::Text { references } => {
                 e.u8(1);
-                let refs: Vec<Vec<u8>> = references
-                    .iter()
-                    .map(|r| r.base_name().as_bytes().to_vec())
-                    .collect();
-                e.list(&refs);
+                e.store_paths(references);
             }
             SourceKind::Flat { hash } => {
                 e.u8(2);
@@ -509,12 +532,9 @@ fn accepted_set(e: &mut Enc, accepted: &Accepted) {
         None => e.u8(0),
         Some(a) => {
             e.u8(1);
-            let mut v: Vec<Vec<u8>> = a
-                .iter()
-                .map(|p| p.as_os_str().as_encoded_bytes().to_vec())
-                .collect();
-            v.sort();
-            e.list(&v);
+            let mut paths: Vec<_> = a.iter().map(|p| p.as_os_str().as_encoded_bytes()).collect();
+            paths.sort_unstable();
+            e.list(paths.into_iter());
         }
     }
 }
@@ -523,7 +543,11 @@ fn read_accepted(d: &mut Dec<'_>) -> Option<Accepted> {
     match d.u8().ok()? {
         0 => Some(None),
         1 => Some(Some(Arc::new(
-            d.list().ok()?.iter().map(|p| path_buf(p)).collect(),
+            d.list()
+                .ok()?
+                .into_iter()
+                .map(|p| PathBuf::from(OsString::from_vec(p)))
+                .collect(),
         ))),
         _ => None,
     }
@@ -531,7 +555,7 @@ fn read_accepted(d: &mut Dec<'_>) -> Option<Accepted> {
 
 pub fn decode_sources(b: &[u8]) -> Option<HashMap<StorePath, SourceOrigin>> {
     let mut d = Dec::new(b).ok()?;
-    let n = d.u64().ok()? as usize;
+    let n = d.count().ok()?;
     let mut m = HashMap::with_capacity(n.min(1 << 20));
     for _ in 0..n {
         let p = store_path(d.bytes().ok()?).ok()?;
@@ -595,7 +619,7 @@ pub fn encode_roots(roots: &[(StorePath, Option<String>)]) -> Vec<u8> {
 
 pub fn decode_roots(b: &[u8]) -> Option<Vec<(StorePath, Option<String>)>> {
     let mut d = Dec::new(b).ok()?;
-    let n = d.u64().ok()? as usize;
+    let n = d.count().ok()?;
     let mut v = Vec::with_capacity(n.min(1 << 16));
     for _ in 0..n {
         let p = store_path(d.bytes().ok()?).ok()?;
@@ -611,15 +635,29 @@ pub fn decode_roots(b: &[u8]) -> Option<Vec<(StorePath, Option<String>)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hegel::TestCase;
+    use hegel::generators as gs;
     use std::path::Path;
 
     use crate::store::nar;
+
+    #[test]
+    fn trace_count_must_fit_the_remaining_payload() {
+        assert!(decode_readset(&[7, 0x80, 0]).unwrap().is_empty());
+        let mut overflow = vec![VERSION];
+        overflow.extend([0x80; 9]);
+        overflow.push(2); // 2^64 records would wrap to an empty readset
+        assert!(decode_readset(&overflow).is_none());
+        let mut d = Dec::new(&[7, 0x80, 0x80, 0x40]).unwrap();
+        assert!(d.count().is_err());
+    }
 
     #[test]
     fn readset_roundtrip() {
         let obs = vec![
             Obs::File {
                 path: b"/a".to_vec(),
+                follow: true,
                 size: 3,
                 mtime_ns: -5,
                 ctime_ns: -4,
@@ -673,6 +711,7 @@ mod tests {
                 aterm: Some(Arc::new(b"Derive(...)".to_vec())),
                 pos: None,
                 attr: None,
+                source: None,
             },
         );
         drvs.insert(
@@ -683,6 +722,7 @@ mod tests {
                 aterm: None,
                 pos: None,
                 attr: None,
+                source: None,
             },
         );
         let back = decode_drvs(&encode_drvs(&drvs)).unwrap();
@@ -750,5 +790,164 @@ mod tests {
 
         let roots = vec![(p.clone(), Some("out".to_string())), (p, None)];
         assert_eq!(decode_roots(&encode_roots(&roots)).unwrap(), roots);
+    }
+
+    fn bytes(tc: &TestCase) -> Vec<u8> {
+        tc.draw(gs::binary().max_size(4))
+    }
+
+    fn digest(tc: &TestCase) -> Digest32 {
+        tc.draw(gs::arrays(gs::integers::<u8>()))
+    }
+
+    fn opt<T>(tc: &TestCase, f: impl FnOnce(&TestCase) -> T) -> Option<T> {
+        tc.draw(gs::booleans()).then(|| f(tc))
+    }
+
+    fn int(tc: &TestCase) -> i64 {
+        tc.draw(gs::integers::<i64>())
+    }
+
+    fn obs(tc: &TestCase) -> Obs {
+        match tc.draw(gs::integers::<u8>().max_value(8)) {
+            0 => Obs::File {
+                follow: tc.draw(gs::booleans()),
+                path: bytes(tc),
+                size: int(tc) as u64,
+                mtime_ns: int(tc),
+                ctime_ns: int(tc),
+                dev: int(tc) as u64,
+                ino: int(tc) as u64,
+                hash: digest(tc),
+            },
+            1 => Obs::Dir {
+                path: bytes(tc),
+                hash: digest(tc),
+            },
+            2 => Obs::Stat {
+                path: bytes(tc),
+                follow: tc.draw(gs::booleans()),
+                kind: Kind::from_u8(tc.draw(gs::integers::<u8>().max_value(4))).unwrap(),
+            },
+            3 => Obs::Tree {
+                root: bytes(tc),
+                nar_hash: digest(tc),
+                stat_hash: digest(tc),
+                filtered: opt(tc, |tc| Filtered {
+                    seen_hash: opt(tc, digest),
+                    accepted: tc.draw(gs::vecs(gs::binary().max_size(4)).max_size(2)),
+                }),
+                newest: opt(tc, int),
+            },
+            4 => Obs::Canon {
+                path: bytes(tc),
+                target: opt(tc, bytes),
+            },
+            5 => Obs::Env {
+                name: bytes(tc),
+                value: opt(tc, digest),
+            },
+            6 => Obs::Cmd {
+                dir: bytes(tc),
+                query: tc.draw(gs::sampled_from(&Query::ALL[..])),
+                hash: digest(tc),
+            },
+            7 => Obs::Input {
+                entry: bytes(tc),
+                version: tc.draw(gs::integers()),
+            },
+            _ => Obs::RevMapping {
+                key: digest(tc),
+                size: tc.draw(gs::integers::<u64>()),
+                hash: digest(tc),
+            },
+        }
+    }
+
+    fn readset(tc: &TestCase) -> Vec<Obs> {
+        let n = tc.draw(gs::integers::<usize>().max_value(3));
+        (0..n).map(|_| obs(tc)).collect()
+    }
+
+    /// `good` with a few bytes changed, cut short, or with bytes added.
+    fn damage(tc: &TestCase, good: &[u8]) -> Vec<u8> {
+        let mut b = good.to_vec();
+        for _ in 0..tc.draw(gs::integers::<u8>().min_value(1).max_value(3)) {
+            let at = tc.draw(gs::integers::<usize>().max_value(b.len()));
+            let byte = tc.draw(gs::integers::<u8>());
+            match tc.draw(gs::integers::<u8>().max_value(2)) {
+                0 => b.truncate(at),
+                1 => b.insert(at, byte),
+                _ if at < b.len() => b[at] = byte,
+                _ => {}
+            }
+        }
+        b
+    }
+
+    /// Every encoded observation decodes to its original value.
+    #[hegel::test(test_cases = 1000)]
+    fn any_observation_round_trips(tc: TestCase) {
+        let obs = readset(&tc);
+        assert_eq!(decode_readset(&encode_readset(&obs)).as_ref(), Some(&obs));
+        for o in &obs {
+            let b = encode_obs(o);
+            let mut d = Dec { b: &b, i: 0 };
+            assert!(get_obs(&mut d).as_ref() == Ok(o) && d.done());
+        }
+    }
+
+    /// A cache file is read back from a disk that may have damaged it, so no
+    /// bytes may panic a decoder.
+    #[hegel::test(test_cases = 1000)]
+    fn a_damaged_readset_does_not_panic(tc: TestCase) {
+        let good = encode_readset(&readset(&tc));
+        let _ = decode_readset(&damage(&tc, &good));
+    }
+
+    /// The same for the other files of a cache entry.
+    #[hegel::test(test_cases = 1000)]
+    fn a_damaged_cache_file_does_not_panic(tc: TestCase) {
+        let p = StorePath::from_base_name("a3ck4d9zzk4l1r76rz5zv2wgycmpsy1y-x.drv").unwrap();
+        let s = StorePath::from_base_name("a3ck4d9zzk4l1r76rz5zv2wgycmpsy1y-src").unwrap();
+        let hash = nar::nar_hash_of_string(b"x");
+        let drvs = [(
+            p.clone(),
+            DrvInfo {
+                outputs: ["out".to_string()].into(),
+                references: [s.clone()].into(),
+                aterm: Some(Arc::new(b"Derive(...)".to_vec())),
+                pos: None,
+                attr: Some("x".to_string()),
+                source: None,
+            },
+        )]
+        .into_iter()
+        .collect();
+        let accepted = Some(Arc::new([PathBuf::from("/tmp/x/a")].into()));
+        let sources = [
+            (
+                s.clone(),
+                SourceOrigin::tree(SrcPath::fs("/tmp/x", accepted), hash, 152),
+            ),
+            (
+                p.clone(),
+                SourceOrigin::text(b"hi".to_vec(), [s.clone()].into()),
+            ),
+            (
+                StorePath::from_base_name("a3ck4d9zzk4l1r76rz5zv2wgycmpsy1y-f").unwrap(),
+                SourceOrigin::flat(SrcPath::spool(s.base_name(), b"lib"), hash, hash, 9),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let roots = encode_roots(&[(p.clone(), Some("out".to_string())), (p, None)]);
+        let (drvs, sources) = (encode_drvs(&drvs), encode_sources(&sources));
+        assert!(decode_drvs(&drvs).is_some() && decode_sources(&sources).is_some());
+
+        let _ = decode_drvs(&damage(&tc, &drvs));
+        let _ = decode_sources(&damage(&tc, &sources));
+        let _ = decode_roots(&damage(&tc, &roots));
+        let _ = decode_fetched(&damage(&tc, &roots));
     }
 }

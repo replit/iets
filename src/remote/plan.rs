@@ -241,44 +241,33 @@ pub fn missing_top_down<N: Copy + Eq + Hashable>(
 
 impl Plan {
     /// The plan's paths in the closure of `roots` that the store lacks
-    /// (`missing_top_down`). A valid drv answers for all it references.
+    /// (`missing_top_down`). A valid path answers for its references.
     pub fn query_missing<'a>(
         &'a self,
         roots: &[StorePath],
         answered: Option<&HashSet<String>>,
         query: &mut dyn FnMut(&[StorePath]) -> Result<HashSet<String>>,
     ) -> Result<HashSet<&'a StorePath>> {
-        let planned: HashSet<&StorePath> = self
-            .sources
-            .iter()
-            .chain(self.drvs.iter().map(Object::store_path))
-            .collect();
-        let refs: HashMap<&StorePath, Vec<&StorePath>> = self
-            .drvs
-            .iter()
-            .filter_map(|o| match o {
-                Object::Drv {
-                    path, references, ..
-                } => Some((
-                    path,
-                    references
-                        .iter()
-                        .filter_map(|r| planned.get(r).copied())
-                        .collect(),
-                )),
-                Object::Source { .. } | Object::Closure { .. } => None,
-            })
-            .collect();
-        let roots = roots.iter().filter_map(|r| planned.get(r).copied());
+        let mut planned = HashMap::with_capacity(self.sources.len() + self.drvs.len());
+        planned.extend(self.sources.iter().map(|p| (p, None)));
+        for object in &self.drvs {
+            let refs = planned.entry(object.store_path()).or_default();
+            if let Object::Drv { references, .. } = object {
+                *refs = Some(references);
+            }
+        }
+        let planned_path = |p: &StorePath| planned.get_key_value(p).map(|(&path, _)| path);
+        let roots = roots.iter().filter_map(planned_path);
         let want = |p: &'a StorePath| (p, vec![p.clone()]);
         missing_top_down(
             roots.map(want).collect(),
             &|p| {
+                let refs = planned[p].or_else(|| self.origins.get(p)?.text_refs());
                 Ok(refs
-                    .get(p)
                     .into_iter()
                     .flatten()
-                    .map(|&r| want(r))
+                    .filter_map(planned_path)
+                    .map(want)
                     .collect())
             },
             answered,
@@ -410,26 +399,29 @@ pub fn walk(
     drv: &dyn Fn(&StorePath) -> Option<DrvInfo>,
     text_refs: &dyn Fn(&StorePath) -> Option<BTreeSet<StorePath>>,
 ) -> Result<(Vec<Node>, Vec<StorePath>, usize)> {
-    fn source(
-        p: StorePath,
-        known: &HashSet<StorePath>,
-        text_refs: &dyn Fn(&StorePath) -> Option<BTreeSet<StorePath>>,
-        seen: &mut HashSet<StorePath>,
-        out: &mut Vec<StorePath>,
-    ) {
-        if known.contains(&p) || !seen.insert(p.clone()) {
-            return;
-        }
-        for r in text_refs(&p).unwrap_or_default() {
-            if !r.is_derivation() {
-                source(r, known, text_refs, seen, out);
-            }
-        }
-        out.push(p);
-    }
     let mut seen: HashSet<StorePath> = HashSet::new();
     let mut drvs: Vec<Node> = Vec::new();
     let mut srcs: Vec<StorePath> = Vec::new();
+    let mut source_stack = Vec::new();
+    let mut source = |root, seen: &mut HashSet<StorePath>| {
+        source_stack.push((root, false));
+        while let Some((p, done)) = source_stack.pop() {
+            if done {
+                srcs.push(p);
+            } else if !known.contains(&p) && seen.insert(p.clone()) {
+                if let Some(refs) = text_refs(&p) {
+                    source_stack.push((p, true));
+                    for r in refs.into_iter().rev() {
+                        if !r.is_derivation() {
+                            source_stack.push((r, false));
+                        }
+                    }
+                } else {
+                    srcs.push(p);
+                }
+            }
+        }
+    };
     let mut from_store = 0;
     type Pending = Option<(Arc<Vec<u8>>, BTreeSet<StorePath>)>;
     let mut stack: Vec<(StorePath, Pending)> =
@@ -444,16 +436,19 @@ pub fn walk(
         }
         let (aterm, refs, stored) = load_drv(&p, drv)?;
         from_store += usize::from(stored);
-        stack.push((p, Some((aterm, refs.clone()))));
-        for r in refs {
+        let pending = stack.len();
+        stack.push((p, None));
+        for r in &refs {
             if r.is_derivation() {
-                if !known.contains(&r) && !seen.contains(&r) {
-                    stack.push((r, None));
+                if !known.contains(r) && !seen.contains(r) {
+                    stack.push((r.clone(), None));
                 }
             } else {
-                source(r, known, text_refs, &mut seen, &mut srcs);
+                source(r.clone(), &mut seen);
             }
         }
+        // Only pushes occur above, so this index still names our post-order visit.
+        stack[pending].1 = Some((aterm, refs));
     }
     Ok((drvs, srcs, from_store))
 }
@@ -534,6 +529,8 @@ fn hash_sources(sources: &[&StorePath], infos: &[SourceOrigin]) -> Result<Vec<Ob
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::build;
+    use crate::eval::Evaluator;
     use crate::store::nar::tests::{Tree, tree};
     use crate::store::nar::{nar_hash, nar_size};
     use rstest::rstest;
@@ -639,5 +636,47 @@ mod tests {
         let (h, size) = hash_source(&o.at).unwrap();
         assert_eq!(h, crate::store::nar::nar_hash_of_string(b"hello\n"));
         assert!(size > 0);
+    }
+
+    #[test]
+    fn plan_deep_to_file_chain_on_a_small_stack() {
+        let mut ev = Evaluator::new();
+        let value = ev.eval_string(
+            r#"let text = builtins.foldl' (prev: i: builtins.toFile "item" "${toString i} ${prev}")
+                 (builtins.toFile "item" "start") (builtins.genList (i: i) 2048);
+               in (derivation { name = "deep-source-walk"; system = "x86_64-linux";
+                 builder = "/bin/sh"; inherit text; }).drvPath"#,
+            b"/",
+        ).unwrap();
+        let value = ev.force(value).unwrap();
+        let root =
+            StorePath::parse(str::from_utf8(value.as_string().unwrap().bytes).unwrap()).unwrap();
+        let drvs = ev.drv.drvs.lock();
+        let sources = ev.known.origins();
+        thread::scope(|scope| {
+            thread::Builder::new()
+                .stack_size(256 << 10)
+                .spawn_scoped(scope, || {
+                    let plan = build::plan_with(
+                        &[root],
+                        Inputs {
+                            drvs: &drvs,
+                            sources: &sources,
+                            fetched: &HashMap::new(),
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(plan.sources.len(), 2049);
+                    for pair in plan.sources.windows(2) {
+                        assert_eq!(
+                            sources[&pair[1]].text_refs().unwrap().first(),
+                            Some(&pair[0])
+                        );
+                    }
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+        });
     }
 }

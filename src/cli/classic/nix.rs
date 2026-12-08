@@ -4,65 +4,59 @@
 //! for everything else.
 //! See `docs/reference/classic.md`.
 
-use std::collections::HashSet;
+use std::iter;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use super::{
-    Argv, Common, common_flag, develop, drvshow, eval_config, fallback, fmt, local,
-    lookup_file_arg, settings, shell_settings, store_given,
+    Argv, Common, building, check_file, common_flag, develop, drvshow, eval_config, fallback, fmt,
+    local, lookup_file_arg, settings, shell_settings, store_given,
 };
 use crate::api::build::{self, Dispatch, Root};
 use crate::api::{self, flake, installable};
 use crate::build::render::Style;
 use crate::cli::{
-    self, EvalArgs, Input, Outcome, Run, abs_path, auto_args, cwd, devenv, render, report, search,
+    self, EvalArgs, Input, Outcome, Run, auto_args, cwd, devenv, render, report, search,
 };
-use crate::eval::{self, Error, ErrorKind, EvalConfig, EvalResult, Evaluator, Pos};
+use crate::eval::{Error, ErrorKind, EvalConfig, EvalResult, Evaluator, Pos};
 use crate::provenance::Provenance;
 use crate::remote::plan::Plan;
 use crate::remote::worker::{Options, Transport};
-use crate::runtime::{Value, Word};
+use crate::runtime::Word;
 use crate::store::path::StorePath;
-use crate::syntax::symbol::FxHashSet;
 use crate::{config, error, ignored, print, session};
 
 const NAME: &str = "nix";
 /// filetransfer.hh: the default of `http-connections`.
 const HTTP_CONNECTIONS: usize = 25;
 
-/// The flags accepted before the subcommand, and how many values each takes.
-/// `global_flag` applies them; `find_sub` only needs the arity.
+/// The flags accepted before the subcommand beside the settings
+/// (`config::flag`), and how many values each takes. `global_flag` applies
+/// them; `find_sub` only needs the arity.
 const GLOBALS: &[(&str, usize)] = &[
     ("--impure", 0),
-    ("--pure-eval", 0),
-    ("--no-pure-eval", 0),
-    ("--accept-flake-config", 0),
-    ("--show-trace", 0),
     ("--log-format", 1),
-    ("--experimental-features", 1),
-    ("--extra-experimental-features", 1),
     ("--option", 2),
     ("-I", 1),
     ("--include", 1),
     ("--arg", 2),
     ("--argstr", 2),
-    ("--store", 1),
-    ("--flake-registry", 1),
     // The `nix-farm` wrapper passes `--eval-store auto` because the farm
     // refuses the worker-protocol tunnel; iets always evaluates locally.
     ("--eval-store", 1),
     ("-j", 1),
-    ("--max-jobs", 1),
-    ("--cores", 1),
     // nixos-rebuild passes these to `nix build`.
     ("--verbose", 0),
     ("-v", 0),
     ("--quiet", 0),
     ("-k", 0),
-    ("--keep-going", 0),
 ];
+
+fn global_arity(s: &str) -> Option<usize> {
+    let listed = GLOBALS.iter().find(|(f, _)| *f == s).map(|(_, n)| *n);
+    listed.or_else(|| config::flag(s).map(|(_, v)| usize::from(v.is_none())))
+}
 
 #[derive(Default)]
 pub(super) struct Nix {
@@ -119,7 +113,7 @@ fn find_sub(argv: &[String]) -> Result<usize, String> {
         if !s.starts_with('-') {
             return Ok(i);
         }
-        let Some((_, arity)) = GLOBALS.iter().find(|(f, _)| *f == s.as_str()) else {
+        let Some(arity) = global_arity(s) else {
             return Err(format!("'{s}' is not implemented"));
         };
         i += 1 + arity;
@@ -129,15 +123,11 @@ fn find_sub(argv: &[String]) -> Result<usize, String> {
 
 /// `Ok(true)`: consumed. `Ok(false)`: not one of ours. `Err`: fall back.
 pub fn global_flag(c: &mut Common, a: &mut Argv, s: &str) -> Result<bool, String> {
-    if !GLOBALS.iter().any(|(f, _)| *f == s) {
+    if global_arity(s).is_none() {
         return Ok(false);
     }
     match s {
         "--accept-flake-config" => ignored::flag_for_nix_config(s),
-        // iets has every feature
-        "--experimental-features" | "--extra-experimental-features" => {
-            a.value(s)?;
-        }
         "--eval-store" => match a.value(s)?.as_str() {
             "auto" | "daemon" | "" => {
                 ignored::flag(s, "iets evaluates in memory and needs no evaluation store")
@@ -155,7 +145,7 @@ fn parse_eval(argv: &[String]) -> Result<Nix, String> {
         match s {
             "--json" => n.json = true,
             "--raw" => n.raw = true,
-            // an evaluation that would build falls back, so there is no log
+            // build logs are always shown
             "-L" | "--print-build-logs" => {}
             _ => return Ok(false),
         }
@@ -218,7 +208,7 @@ impl Nix {
         if self.expr.is_some() && self.file.is_some() {
             return Err("'--file' and '--expr' are exclusive".into());
         }
-        Ok(())
+        check_file(self.file.as_deref())
     }
 
     /// installable-flake.cc: a flake installable refuses `--arg`/`--argstr`, so
@@ -251,7 +241,6 @@ impl Nix {
             a.attr = Some(first);
         }
         a.args = self.c.flags.args.clone();
-        a.includes = self.c.flags.includes.clone();
         a.pure = self.c.flags.pure;
         a.strict = strict;
         a.json = json;
@@ -288,11 +277,11 @@ fn eval_main(argv: &[String], rest: &[String]) -> i32 {
         Ok(n) => n,
         Err(reason) => fallback(NAME, argv, &reason),
     };
-    let (cfg, _, _) = match nix_settings(&mut n.c, n.file.is_some(), true) {
+    let (cfg, transport, options) = match nix_settings(&mut n.c, n.file.is_some(), true) {
         Ok(t) => t,
         Err(reason) => fallback(NAME, argv, &reason),
     };
-    let ec = eval_config(&n.c, &cfg);
+    let ec = building(eval_config(&n.c, &cfg), &transport, &options);
     let run = n.run(ec, "nix eval", false, n.json);
     print_cached(argv, run, move |ev| eval_run(ev, &n))
 }
@@ -349,8 +338,7 @@ fn eval_run(ev: &mut Evaluator, n: &Nix) -> error::Result<Vec<u8>> {
         print::print_json(ev, v, &mut out, &mut ctx, true, Pos::NONE)?;
         out.push(b'\n');
     } else {
-        let mut seen = HashSet::default();
-        print_eval(ev, v, &mut out, &mut seen, 0)?;
+        print::print_eval(ev, v, &mut out)?;
         out.push(b'\n');
     }
     Ok(out)
@@ -365,7 +353,7 @@ fn build_main(argv: &[String], rest: &[String]) -> i32 {
         Ok(t) => t,
         Err(reason) => fallback(NAME, argv, &reason),
     };
-    let ec = eval_config(&n.c, &cfg);
+    let ec = building(eval_config(&n.c, &cfg), &transport, &options);
     let run = n.run(ec, "nix build", false, false);
     // a hit skips the evaluation and nothing else: the upload, the build,
     // the out-links and the roots all happen in `realise`
@@ -443,7 +431,7 @@ fn prefetch_inputs_main(argv: &[String], rest: &[String]) -> i32 {
     thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(session::bind(|| {
-                while let Some((name, r)) = queue.lock().unwrap().next() {
+                for (name, r) in iter::from_fn(|| queue.lock().unwrap().next()) {
                     let mut ev = EvalConfig::new().system(&system).pure(pure).build();
                     if let Some(h) = r.nar_hash() {
                         ev.input_names.insert(h.to_string(), name);
@@ -494,7 +482,7 @@ pub(super) fn resolve(ev: &mut Evaluator, n: &Nix, what: &str, cwd: &[u8]) -> Ev
         let root = ev.eval_file(&p, Pos::NONE)?;
         return installable::find_along_attr_path(ev, root, attr, args);
     }
-    if what.contains('^') || what.as_bytes().starts_with(&ev.store_dir) {
+    if what.contains('^') || ev.is_store_path_text(what.as_bytes()) {
         return Err(Error::boxed(
             ErrorKind::Unsupported,
             format!("the installable '{what}' is a store path"),
@@ -584,7 +572,7 @@ fn realise(
 
     let cwd = cwd();
     let mut out = String::new();
-    let mut links: Vec<(String, Option<String>)> = Vec::new();
+    let mut links = Vec::new();
     let mut kept: Vec<(String, String)> = Vec::new();
     let mut at = 0;
     for (i, t) in targets.iter().enumerate() {
@@ -607,7 +595,7 @@ fn realise(
                     link.push('-');
                     link.push_str(output);
                 }
-                let link = String::from_utf8_lossy(&abs_path(&link, &cwd)).into_owned();
+                let link = api::abs_pathbuf(&link, &cwd);
                 links.push((path.clone(), Some(link)));
             }
             if n.print_out_paths {
@@ -632,138 +620,6 @@ fn realise(
     devenv::keep_outputs(&local(), &key, &kept);
     render::bytes(out.as_bytes());
     0
-}
-
-/// An error the printer shows in place of the value. `Unsupported` must
-/// escape so the caller can fall back to the real nix instead.
-fn printable(e: &Error) -> bool {
-    !matches!(e.kind, ErrorKind::Unsupported | ErrorKind::StackOverflow)
-}
-
-/// `nix eval`'s printer (print.cc:Printer with `force`, `derivationPaths`
-/// and `trackRepeated`): forces as it goes, prints a derivation as its drv
-/// path and a failing value as `«error: …»`.
-fn print_eval(
-    ev: &mut Evaluator,
-    w: Word,
-    out: &mut Vec<u8>,
-    seen: &mut FxHashSet<u64>,
-    depth: usize,
-) -> EvalResult<()> {
-    if depth > eval::MAX_CALL_DEPTH as usize {
-        return Err(Error::stack_overflow(Pos::NONE));
-    }
-    let w = match ev.force(w) {
-        Ok(w) => w,
-        Err(e) if printable(&e) => {
-            // docs/explanation/caching.md: errors are never cached. A read
-            // that failed leaves no observation of the absence, so an entry
-            // holding this text would replay it after the path appeared.
-            ev.trace().mark_uncacheable();
-            out.extend_from_slice("«error: ".as_bytes());
-            out.extend_from_slice(e.msg.as_bytes());
-            out.extend_from_slice("»".as_bytes());
-            return Ok(());
-        }
-        Err(e) => return Err(e),
-    };
-    match w.view() {
-        Value::Attrs(a) => {
-            // Nix keys the seen set on the `Bindings` and shares one empty
-            // `Bindings`, so the second empty attrset is «repeated».
-            let key = if a.is_empty() { 0 } else { w.bits() };
-            if !seen.insert(key) {
-                out.extend_from_slice("«repeated»".as_bytes());
-                return Ok(());
-            }
-            if let Some(drv) = derivation_path(ev, w)? {
-                out.extend_from_slice("«derivation".as_bytes());
-                if !drv.is_empty() {
-                    out.push(b' ');
-                    out.extend_from_slice(&drv);
-                }
-                out.extend_from_slice("»".as_bytes());
-                return Ok(());
-            }
-            out.extend_from_slice(b"{ ");
-            for attr in print::lexicographic_order(ev, a) {
-                print::print_attr_name(out, ev.interner.name(attr.sym));
-                out.extend_from_slice(b" = ");
-                print_eval(ev, attr.cell.get(), out, seen, depth + 1)?;
-                out.extend_from_slice(b"; ");
-            }
-            out.push(b'}');
-        }
-        Value::List(l) => {
-            if l.len > 0 && !seen.insert(w.bits()) {
-                out.extend_from_slice("«repeated»".as_bytes());
-                return Ok(());
-            }
-            out.extend_from_slice(b"[ ");
-            for c in l.cells() {
-                print_eval(ev, c.get(), out, seen, depth + 1)?;
-                out.push(b' ');
-            }
-            out.push(b']');
-        }
-        Value::PrimOp(p) => {
-            out.extend_from_slice("«primop ".as_bytes());
-            out.extend_from_slice(primop_name(p.name).as_bytes());
-            out.extend_from_slice("»".as_bytes());
-        }
-        Value::PrimOpApp(p) => {
-            out.extend_from_slice("«partially applied primop ".as_bytes());
-            out.extend_from_slice(primop_name(p.op.name).as_bytes());
-            out.extend_from_slice("»".as_bytes());
-        }
-        Value::Lambda(_) => {
-            out.extend_from_slice(print::show_value_short(ev, w).as_bytes());
-        }
-        _ => {
-            let mut one = HashSet::default();
-            print::print_ambiguous(ev, w, 1, out, &mut one, depth)?;
-        }
-    }
-    Ok(())
-}
-
-/// eval.cc:addPrimOp drops a leading `__` from a primop's name, so that is
-/// the name print.cc:printFunction shows.
-fn primop_name(name: &str) -> &str {
-    name.strip_prefix("__").unwrap_or(name)
-}
-
-/// print.cc:printDerivation: `Some(drvPath)` when the attrset is a
-/// derivation, which the printer shows instead of the attributes.
-fn derivation_path(ev: &mut Evaluator, w: Word) -> EvalResult<Option<Vec<u8>>> {
-    let Some(attrs) = w.as_attrs() else {
-        return Ok(None);
-    };
-    let Some(t) = attrs.get(ev.s.type_) else {
-        return Ok(None);
-    };
-    let t = ev.force_string(
-        t.cell.get(),
-        Pos::NONE,
-        "while evaluating the 'type' attribute",
-    )?;
-    if t.bytes != b"derivation" {
-        return Ok(None);
-    }
-    let Some(dp) = attrs.get(ev.s.drv_path) else {
-        return Ok(Some(Vec::new()));
-    };
-    let mut ctx = Vec::new();
-    let s = ev.coerce_to_string(
-        dp.cell.get(),
-        &mut ctx,
-        dp.pos,
-        "while evaluating the drvPath of a derivation",
-        false,
-        false,
-        true,
-    )?;
-    Ok(Some(s.to_vec()))
 }
 
 #[cfg(test)]

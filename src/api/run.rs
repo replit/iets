@@ -71,7 +71,8 @@ impl Run {
         }
     }
 
-    /// Opens the tracing cache of `subcommand`, keyed on `a`.
+    /// Opens the tracing cache of `subcommand`, keyed on `a`. A session that
+    /// has yet to load nix.conf evaluates normally with the command cache off.
     pub fn cached(mut self, a: &EvalArgs, subcommand: &str) -> Run {
         self.cache = setup_cache(a, subcommand, &self.cfg);
         self
@@ -93,7 +94,19 @@ impl Run {
     /// `f` returning `None` is a miss, so the run goes on.
     pub fn hit<T>(&self, f: impl FnOnce(&Cache) -> Option<T>) -> Option<T> {
         let c = self.cache.as_ref()?;
-        if !c.lookup() {
+        // A hit must respect the same configured reservation limit as a fresh run.
+        // On rejection, go through the runtime's usual error path.
+        if let Some(size) = parallel::helper_stack_size(self.workers, self.cfg.configured_session())
+        {
+            // The runtime reports a failed zero-byte mapping and carries on
+            // with the demand fiber. A replay would suppress that diagnostic.
+            if size == 0 {
+                return None;
+            }
+            parallel::fiber::check_reservation(self.workers, size).ok()?;
+        }
+        let _entered = self.cfg.configured_session().enter();
+        if !c.lookup_before_eval() {
             return None;
         }
         c.replay_nix_config();
@@ -113,15 +126,9 @@ impl Run {
         self.hit(|c| {
             let t = c.read_build()?;
             let paths: Vec<StorePath> = t.roots.iter().map(|(p, _)| p.clone()).collect();
-            let inputs = build::Inputs {
-                drvs: &t.drvs,
-                sources: &t.sources,
-                fetched: &t.fetched,
-            };
-            let plan = build::plan_with(&paths, inputs).ok()?;
-            let roots = t.roots;
+            let plan = build::plan_with(&paths, t.inputs()).ok()?;
             c.replay_warnings();
-            Some((roots, plan))
+            Some((t.roots, plan))
         })
     }
 
@@ -129,9 +136,11 @@ impl Run {
     /// on when there is a cache entry to write. The error is the fiber
     /// stacks: the reservation is over the cap, or the kernel refused it.
     pub fn go<R: Send + 'static>(
-        self,
+        mut self,
         f: impl FnOnce(&mut Evaluator, Option<Cache>) -> R + Send + 'static,
     ) -> Result<R, StackError> {
+        // Keep a miss notice that can write an input until the native workers finish.
+        let _notices = self.cache.as_mut().map(Cache::take_invalidations);
         let store = self.cache.as_ref().map(|c| &c.store);
         let ev = self.cfg.trace_in(store).build();
         let cache = self.cache;
@@ -160,8 +169,12 @@ impl Run {
 mod tests {
     use super::*;
     use crate::api::{self, EvalArgs, Input};
+    use crate::config::Config;
+    use crate::env::Env;
     use crate::settings::Settings;
-    use crate::sys;
+    use crate::sink::Sink;
+    use crate::trace::{Kind, Obs, key::Key, store::Part, wire};
+    use crate::{sys, treestore};
     use tempfile::tempdir;
 
     use std::path::Path;
@@ -288,6 +301,79 @@ mod tests {
         let four = derivations(args(&expr, d.path(), 4), one);
         assert_eq!(one, n as u64, "one derivation per list element");
         assert_eq!(four, one, "the helper fibers' derivations are counted too");
+    }
+
+    #[test]
+    fn pending_invalidations_use_the_configured_session() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let owner = Session::with_env(Env::isolated());
+        let ambient = Session::with_env(Env::isolated());
+        let (owner_log, ambient_log) = (Sink::default(), Sink::default());
+        owner.log.write_to(Box::new(owner_log.clone()));
+        ambient.log.write_to(Box::new(ambient_log.clone()));
+        let _entered = ambient.enter();
+        let cache = Cache::open(dir.path().to_str(), Key::new("eval"), false).unwrap();
+        let readset = wire::encode_readset(&[Obs::Stat {
+            path: sys::path_to_internal(&missing),
+            follow: true,
+            kind: Kind::Regular,
+        }]);
+        cache
+            .store
+            .publish(&cache.key, &[(Part::Readset, &readset)])
+            .unwrap();
+        assert!(!cache.lookup());
+        let notice = ambient_log.text();
+        assert!(notice.contains("missing"), "{notice}");
+
+        let args = args("1", dir.path(), 1);
+        let mut run = Run::over(EvalConfig::new().session(owner.clone()), &args).unwrap();
+        run.cache = Some(cache);
+        assert!(run.hit_result().is_none());
+        assert!(owner_log.text().is_empty());
+        drop(run);
+        assert_eq!(owner_log.text(), notice);
+        assert_eq!(ambient_log.text(), notice);
+    }
+
+    #[test]
+    fn cache_paths_follow_the_runs_session() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let xdg = dir.path().join("xdg");
+        let by_home = Session::with_env(Env::from_pairs([("HOME", &home)]));
+        let by_xdg = Session::with_env(Env::from_pairs([("XDG_CACHE_HOME", &xdg)]));
+        for (owner, ambient, root) in [
+            (&by_xdg, &by_home, xdg.join("iets")),
+            (&by_home, &by_xdg, home.join(".cache/iets")),
+        ] {
+            let _entered = ambient.enter();
+            let args = EvalArgs {
+                input: Some(Input::Expr("1".into())),
+                no_ir_cache: false,
+                no_tracing_cache: false,
+                workers: 1,
+                ..EvalArgs::new()
+            };
+            let open = || {
+                Run::over(EvalConfig::new().session(owner.clone()), &args)
+                    .unwrap()
+                    .cached(&args, "eval")
+            };
+            assert!(open().cache.is_none());
+            owner.nix_conf.set(Config::empty()).unwrap();
+            open()
+                .go(|ev, c| {
+                    treestore::root().unwrap();
+                    c.unwrap().write(ev, b"1", false);
+                })
+                .unwrap();
+            assert_eq!(open().hit_result().as_deref(), Some(&b"1"[..]));
+            for store in ["ir", "trace", "inputs"] {
+                assert!(root.join(store).join("version").is_file(), "{store}");
+            }
+        }
     }
 
     /// A host's `cache_dir` holds the input store at any worker count.

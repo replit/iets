@@ -11,10 +11,7 @@ use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{
-    AtFlags, CWD, FlockOperation, OFlags, Timespec, Timestamps, UTIME_NOW, flock, futimens,
-    utimensat,
-};
+use rustix::fs::{FlockOperation, OFlags, flock};
 use rustix::io::Errno;
 use rustix::process::geteuid;
 
@@ -85,6 +82,15 @@ pub fn file_id(_path: &Path, m: &Metadata) -> (u64, u64) {
     (m.dev(), m.ino())
 }
 
+pub fn followed_stamp(_path: &Path, m: &Metadata) -> io::Result<((u64, u64), i64)> {
+    Ok(((m.dev(), m.ino()), change_time(m)))
+}
+
+/// The identity and change time associated with the handle supplying the bytes.
+pub fn opened_stamp(_f: &File, m: &Metadata) -> io::Result<((u64, u64), i64)> {
+    Ok(((m.dev(), m.ino()), change_time(m)))
+}
+
 /// Whether `path` still names the open file `f`: false once it was unlinked,
 /// or replaced by another file.
 pub fn same_file(f: &File, path: &Path) -> bool {
@@ -106,6 +112,10 @@ pub fn mtime_ns(m: &Metadata) -> i64 {
 
 /// The last change of the inode, which a copy or a rename cannot hide.
 pub fn ctime_ns(_path: &Path, m: &Metadata) -> i64 {
+    change_time(m)
+}
+
+fn change_time(m: &Metadata) -> i64 {
     m.ctime()
         .wrapping_mul(1_000_000_000)
         .wrapping_add(m.ctime_nsec())
@@ -154,14 +164,22 @@ pub fn copy_mode(m: &Metadata, f: &File) -> io::Result<()> {
     f.set_permissions(m.permissions())
 }
 
+/// Opens a source file without waiting for a Unix FIFO writer.
+pub fn open_nonblocking(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32)
+        .open(path)
+}
+
 /// Refuses a final symbolic link.
 pub fn no_follow(o: &mut OpenOptions) -> &mut OpenOptions {
     o.custom_flags(OFlags::NOFOLLOW.bits() as i32)
 }
 
-/// Refuses a final symbolic link, and does not wait on a FIFO for a writer.
+/// Refuses a final link, never waits for a FIFO writer or acquires a controlling terminal.
 pub fn no_follow_no_block(o: &mut OpenOptions) -> &mut OpenOptions {
-    o.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+    o.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32)
 }
 
 /// Takes an exclusive lock on `f` if nobody holds it.
@@ -169,13 +187,12 @@ pub fn try_lock(f: &File) -> bool {
     flock(f, FlockOperation::NonBlockingLockExclusive).is_ok()
 }
 
-/// Takes an exclusive lock on `f`, waiting for it. `false` on a real error.
-pub fn lock(f: &File) -> bool {
+/// Takes an exclusive lock on `f`, waiting for it.
+pub fn lock(f: &File) -> io::Result<()> {
     loop {
         match flock(f, FlockOperation::LockExclusive) {
-            Ok(()) => return true,
             Err(Errno::INTR) => {}
-            Err(_) => return false,
+            r => return Ok(r?),
         }
     }
 }
@@ -184,45 +201,4 @@ pub fn unlock(f: &File) {
     let _ = flock(f, FlockOperation::Unlock);
 }
 
-const NOW: Timestamps = Timestamps {
-    last_access: Timespec {
-        tv_sec: 0,
-        tv_nsec: UTIME_NOW,
-    },
-    last_modification: Timespec {
-        tv_sec: 0,
-        tv_nsec: UTIME_NOW,
-    },
-};
-
-/// Sets both stamps of `path` to now. On a symbolic link, `follow` picks the
-/// link or its target.
-pub fn touch(path: &Path, follow: bool) {
-    let _ = utimensat(CWD, path, &NOW, at_flags(follow));
-}
-
-/// Sets both stamps of the open file to now.
-pub fn touch_open(f: &File) {
-    let _ = futimens(f, &NOW);
-}
-
-/// Sets both stamps of `path` to `secs` after the epoch.
-pub fn set_times(path: &Path, secs: i64, follow: bool) -> io::Result<()> {
-    let ts = Timespec {
-        tv_sec: secs,
-        tv_nsec: 0,
-    };
-    let times = Timestamps {
-        last_access: ts,
-        last_modification: ts,
-    };
-    Ok(utimensat(CWD, path, &times, at_flags(follow))?)
-}
-
-fn at_flags(follow: bool) -> AtFlags {
-    if follow {
-        AtFlags::empty()
-    } else {
-        AtFlags::SYMLINK_NOFOLLOW
-    }
-}
+include!("fs_times.rs");

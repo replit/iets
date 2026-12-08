@@ -17,7 +17,8 @@ pub enum Ir {
         depth: u32,
         idx: u32,
     },
-    /// Variable bound by `with`. `withs` lists, innermost first, the depth of
+    /// Variable lookup, with the global table as its fallback. A lazy global
+    /// has an empty scope list. `withs` lists, innermost first, the depth of
     /// each enclosing with-env relative to the current env.
     WithVar {
         sym: Sym,
@@ -65,6 +66,13 @@ pub enum Ir {
         args: &'static [IrRef],
         pos: Pos,
     },
+    /// An application with a single static membership test and an inert set.
+    /// Retain both original arguments for a different callee or a boxed receiver.
+    ApplyConditionalSet {
+        func: IrRef,
+        args: &'static [IrRef],
+        pos: Pos,
+    },
     /// `let`: new env with `binds.len() + from.len()` slots.
     Let(&'static LetIr),
     /// New env with one slot holding the (thunked) scope attrs.
@@ -105,6 +113,29 @@ pub enum AttrElemIr {
     Dynamic(IrRef),
 }
 
+impl Ir {
+    pub(crate) fn apply(func: IrRef, args: &'static [IrRef], pos: Pos) -> Self {
+        if !cfg!(target_os = "wasi")
+            && let [
+                Ir::HasAttr {
+                    subject,
+                    path: [AttrElemIr::Static(_)],
+                },
+                Ir::Attrs(fields),
+            ] = args
+            && matches!(subject, Ir::Local { .. } | Ir::Const(_))
+            && !fields.rec
+            && fields.dynamic.is_empty()
+            && fields.overrides.is_none()
+            && fields.from.is_empty()
+        {
+            Ir::ApplyConditionalSet { func, args, pos }
+        } else {
+            Ir::Apply { func, args, pos }
+        }
+    }
+}
+
 /// Where a binding's value expression is evaluated.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BindScope {
@@ -116,6 +147,7 @@ pub enum BindScope {
     From,
 }
 
+#[derive(Clone)]
 pub struct BindIr {
     pub sym: Sym,
     pub value: IrRef,
@@ -176,6 +208,7 @@ pub enum ParamIr {
     },
 }
 
+#[derive(Clone)]
 pub struct FormalIr {
     pub sym: Sym,
     pub default: Option<IrRef>,
@@ -216,4 +249,5 @@ impl LetIr {
 // Every evaluated file keeps its IR for the whole run: 101 MB on nixos-server
 // at 32 bytes per node, 122 MB when one variant made it 48, so the node size
 // is load-bearing.
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Ir>() == 32);

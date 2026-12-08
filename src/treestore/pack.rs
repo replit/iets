@@ -15,11 +15,14 @@
 
 use crate::sys::{self, fs as sysfs};
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicUsize, Ordering as Atomic};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::cachefs;
 
@@ -48,6 +51,25 @@ const TAIL: usize = 256 * 4 + 8 + 8 + 16 + 8;
 const LZ4: u8 = 1;
 const MIN_COMPRESS: usize = 64;
 
+/// Packs a process keeps open, well under the usual descriptor limits (1024,
+/// macOS 256). Further packs are opened per read and can be gone by then.
+const OPEN_PACKS: usize = 128;
+static OPEN: AtomicUsize = AtomicUsize::new(0);
+
+/// The tests of one binary share `OPEN`: a test that fills it writes here,
+/// and a test that needs a pack held open reads.
+#[cfg(test)]
+pub(super) static OPEN_IN_TESTS: RwLock<()> = RwLock::new(());
+
+/// `FAN_IN` packs of one size class (a factor of four) merge into one of the
+/// next class. A pack of `SMALL` or more stays as it is.
+const SMALL: u64 = 64 << 20;
+const FAN_IN: usize = 4;
+
+/// How often a read lists the packs again: a merge can remove a pack during
+/// a listing, or between the listing and the read of a pack not held open.
+const LISTINGS: usize = 3;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Loc {
     offset: u64,
@@ -65,7 +87,7 @@ fn corrupt(why: &str) -> io::Error {
 
 #[derive(Debug)]
 pub struct Pack {
-    file: File,
+    file: OnceLock<File>,
     path: PathBuf,
     index: Vec<u8>,
     fanout: [u32; 256],
@@ -81,50 +103,92 @@ impl Pack {
         if !md.is_file() {
             return Ok(None);
         }
-        Ok(Pack::parse(file, path, md.len()))
+        let pack = Pack::parse(&file, path, md.len())?;
+        if let Some(p) = &pack {
+            let _ = p.retain(file);
+        }
+        Ok(pack)
     }
 
-    fn parse(file: File, path: &Path, len: u64) -> Option<Pack> {
+    /// Keeps `file` open for the reads to come, when the process may hold one
+    /// more; hands it back when it may not.
+    fn retain(&self, file: File) -> Result<&File, File> {
+        if OPEN.fetch_add(1, Atomic::Relaxed) >= OPEN_PACKS {
+            OPEN.fetch_sub(1, Atomic::Relaxed);
+            return Err(file);
+        }
+        if self.file.set(file).is_err() {
+            OPEN.fetch_sub(1, Atomic::Relaxed);
+        }
+        Ok(self.file.get().expect("set above, or by a sibling"))
+    }
+
+    /// The name of a pack is the checksum of its index, so the file at its
+    /// path is the pack that was parsed, or is not there.
+    fn with_file<T>(&self, f: impl FnOnce(&File) -> io::Result<T>) -> io::Result<T> {
+        if let Some(file) = self.file.get() {
+            return f(file);
+        }
+        let file = sysfs::no_follow_no_block(File::options().read(true)).open(&self.path)?;
+        let md = file.metadata()?;
+        if !md.is_file() || md.len() != self.len {
+            return Err(corrupt("changed since it was listed"));
+        }
+        match self.retain(file) {
+            Ok(file) => f(file),
+            Err(file) => f(&file),
+        }
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        self.with_file(|file| {
+            sysfs::read_exact_at(file, buf, offset).map_err(|_| corrupt("truncated"))
+        })
+    }
+
+    fn parse(file: &File, path: &Path, len: u64) -> io::Result<Option<Pack>> {
         if len < (MAGIC.len() + TAIL) as u64 {
-            return None;
+            return Ok(None);
         }
         let mut magic = [0u8; 8];
-        sysfs::read_exact_at(&file, &mut magic, 0).ok()?;
+        sysfs::read_exact_at(file, &mut magic, 0)?;
         if &magic != MAGIC {
-            return None;
+            return Ok(None);
         }
         let mut tail = [0u8; TAIL];
-        sysfs::read_exact_at(&file, &mut tail, len - TAIL as u64).ok()?;
+        sysfs::read_exact_at(file, &mut tail, len - TAIL as u64)?;
         if &tail[TAIL - 8..] != TRAILER {
-            return None;
+            return Ok(None);
         }
         let word = |at: usize| u64::from_le_bytes(tail[at..at + 8].try_into().unwrap());
         let count = word(1024);
         let start = word(1032);
-        let index_len = count.checked_mul(ENTRY as u64)?;
-        if start < MAGIC.len() as u64 || start.checked_add(index_len)? + TAIL as u64 != len {
-            return None;
+        let Some(index_len) = count.checked_mul(ENTRY as u64) else {
+            return Ok(None);
+        };
+        if start < MAGIC.len() as u64 || start.checked_add(index_len) != Some(len - TAIL as u64) {
+            return Ok(None);
         }
         let mut index = vec![0u8; index_len as usize];
-        sysfs::read_exact_at(&file, &mut index, start).ok()?;
+        sysfs::read_exact_at(file, &mut index, start)?;
         let mut h = blake3::Hasher::new();
         h.update(&index);
         h.update(&tail[..1040]);
         if h.finalize().as_bytes()[..16] != tail[1040..1056] {
-            return None;
+            return Ok(None);
         }
         let mut fanout = [0u32; 256];
         for (i, f) in fanout.iter_mut().enumerate() {
             *f = u32::from_le_bytes(tail[i * 4..i * 4 + 4].try_into().unwrap());
         }
         let pack = Pack {
-            file,
+            file: OnceLock::new(),
             path: path.to_path_buf(),
             index,
             fanout,
             len,
         };
-        pack.well_formed(start).then_some(pack)
+        Ok(pack.well_formed(start).then_some(pack))
     }
 
     /// The index is sorted, the fanout agrees with it, and every payload lies
@@ -206,7 +270,7 @@ impl Pack {
 
     fn stored_bytes(&self, loc: Loc) -> io::Result<Vec<u8>> {
         let mut out = vec![0u8; loc.stored as usize];
-        sysfs::read_exact_at(&self.file, &mut out, loc.offset).map_err(|_| corrupt("truncated"))?;
+        self.read_at(&mut out, loc.offset)?;
         Ok(out)
     }
 
@@ -231,6 +295,14 @@ impl Pack {
 
     pub fn file_len(&self) -> u64 {
         self.len
+    }
+}
+
+impl Drop for Pack {
+    fn drop(&mut self) {
+        if self.file.get().is_some() {
+            OPEN.fetch_sub(1, Atomic::Relaxed);
+        }
     }
 }
 
@@ -356,8 +428,7 @@ impl PackWriter {
         let mut done = 0;
         while done < loc.stored {
             let n = (loc.stored - done).min(buf.len() as u64) as usize;
-            sysfs::read_exact_at(&from.file, &mut buf[..n], loc.offset + done)
-                .map_err(|_| corrupt("truncated"))?;
+            from.read_at(&mut buf[..n], loc.offset + done)?;
             self.file.write_all(&buf[..n])?;
             done += n as u64;
         }
@@ -422,6 +493,12 @@ impl PackWriter {
         self.file.write_all(&index)?;
         self.file.write_all(&tail)?;
         self.file.flush()?;
+        // The writer's open descriptor works even if umask removed owner read.
+        // A replacement must be readable before collection unlinks its source.
+        #[cfg(unix)]
+        self.file
+            .get_ref()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
         // a reader checks the index, not the objects, so the bytes go
         // down before the name
         sysfs::sync_ordered(self.file.get_ref())?;
@@ -452,27 +529,49 @@ impl PackSet {
     /// Every whole pack in `dir`. Only regular files count, so a link never
     /// leads a later removal out of the store.
     pub fn load(dir: &Path) -> PackSet {
+        Self::list(dir, |_, _| {})
+    }
+
+    fn list(dir: &Path, mut on_error: impl FnMut(&Path, io::Error)) -> PackSet {
         let mut set = PackSet::default();
-        let Ok(rd) = fs::read_dir(dir) else {
-            return set;
-        };
-        for e in rd.flatten() {
-            let path = e.path();
-            if path.extension().is_none_or(|x| x != "pack")
-                || !e.file_type().is_ok_and(|t| t.is_file())
-            {
-                continue;
-            }
-            match Pack::open(&path) {
-                Ok(Some(p)) => set.packs.push(Arc::new(p)),
-                Ok(None) => {
-                    let len = e.metadata().map_or(0, |m| m.len());
-                    set.broken.push((path, len));
+        let rd = match fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) => {
+                if e.kind() != io::ErrorKind::NotFound {
+                    on_error(dir, e);
                 }
-                Err(_) => {}
+                return set;
+            }
+        };
+        for entry in rd {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    on_error(dir, e);
+                    continue;
+                }
+            };
+            let path = entry.path();
+            if path.extension().is_some_and(|x| x == "pack")
+                && let Err(e) = set.add_entry(&path, &entry)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                on_error(&path, e);
             }
         }
         set
+    }
+
+    fn add_entry(&mut self, path: &Path, entry: &fs::DirEntry) -> io::Result<()> {
+        if entry.file_type()?.is_file() {
+            match Pack::open(path)? {
+                Some(p) => self.packs.push(Arc::new(p)),
+                None => self
+                    .broken
+                    .push((path.to_owned(), entry.metadata().map_or(0, |m| m.len()))),
+            }
+        }
+        Ok(())
     }
 
     pub fn find(&self, id: &Id) -> Option<(&Arc<Pack>, Loc)> {
@@ -487,8 +586,9 @@ impl PackSet {
 }
 
 /// The packs of a store as a process sees them: one listing, taken again when
-/// an object is not in it, because a compaction since may have moved it. A
-/// pack this process has open stays readable after a sweep unlinks it.
+/// an object is not in it, or its pack is gone, because a compaction since may
+/// have moved it. A pack this process has open stays readable after a sweep
+/// unlinks it.
 #[derive(Debug)]
 pub struct Packs {
     dir: PathBuf,
@@ -512,7 +612,11 @@ impl Packs {
     }
 
     pub fn refresh(&self) -> Arc<PackSet> {
-        let fresh = Arc::new(PackSet::load(&self.dir));
+        self.refresh_with(|_, _| {})
+    }
+
+    fn refresh_with(&self, on_error: impl FnMut(&Path, io::Error)) -> Arc<PackSet> {
+        let fresh = Arc::new(PackSet::list(&self.dir, on_error));
         *self.set.write().unwrap() = fresh.clone();
         fresh
     }
@@ -521,14 +625,66 @@ impl Packs {
         self.snapshot().find(id).is_some()
     }
 
-    /// An object's bytes. `NotFound` when no pack holds it even after a fresh
-    /// listing: the entry that named it is then not whole.
-    pub fn read(&self, id: &Id) -> io::Result<Vec<u8>> {
-        let set = self.snapshot();
-        if let Some((p, loc)) = set.find(id) {
-            return p.read(loc);
+    /// Lists the packs again and merges those of each full size class, until
+    /// no class is full: a `put` runs it after its own pack, so the store
+    /// holds a few packs per class and not one per put. The caller holds the
+    /// store's lock. It does not know what is live, and copies every object;
+    /// `collect` drops the dead ones. An error leaves the listing current.
+    pub fn merge(&self) -> io::Result<()> {
+        while self.merge_full(&self.refresh())? {}
+        Ok(())
+    }
+
+    /// Merges each full class of `set`. `false` when no class is full any
+    /// more, or a pack stayed: it is in its class for the next put.
+    fn merge_full(&self, set: &PackSet) -> io::Result<bool> {
+        let mut classes: BTreeMap<u32, Vec<&Arc<Pack>>> = BTreeMap::new();
+        for p in set.packs().iter().filter(|p| p.file_len() < SMALL) {
+            classes
+                .entry(p.file_len().max(1).ilog2() / 2)
+                .or_default()
+                .push(p);
         }
-        let set = self.refresh();
+        classes.retain(|_, c| c.len() >= FAN_IN);
+        if classes.is_empty() {
+            return Ok(false);
+        }
+        let all = classes.into_values().try_fold(true, |all, class| {
+            io::Result::Ok(all & merge_class(&self.dir, &class)?)
+        });
+        if !matches!(all, Ok(true)) {
+            // the classes before this one are merged, and their packs gone
+            self.refresh();
+        }
+        all
+    }
+
+    /// An object's bytes. `NotFound` when no pack holds it even after fresh
+    /// listings. A miss after an incomplete listing reports its I/O error.
+    pub fn read(&self, id: &Id) -> io::Result<Vec<u8>> {
+        let mut listing_error = None;
+        let result = self.read_listing(id, || {
+            listing_error = None;
+            self.refresh_with(|_, e| {
+                listing_error.get_or_insert(e);
+            })
+        });
+        match result {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(listing_error.unwrap_or(e)),
+            other => other,
+        }
+    }
+
+    fn read_listing(&self, id: &Id, mut list: impl FnMut() -> Arc<PackSet>) -> io::Result<Vec<u8>> {
+        let mut set = self.snapshot();
+        for _ in 0..LISTINGS {
+            match set.find(id).map(|(p, loc)| p.read(loc)) {
+                Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => {}
+                Some(r) => return r,
+                None => {}
+            }
+            set = list();
+        }
         match set.find(id) {
             Some((p, loc)) => p.read(loc),
             None => Err(io::Error::new(
@@ -537,6 +693,22 @@ impl Packs {
             )),
         }
     }
+}
+
+/// One pack of all that the packs of `class` hold. `false` when one of them
+/// could not be removed.
+fn merge_class(dir: &Path, class: &[&Arc<Pack>]) -> io::Result<bool> {
+    let mut w = PackWriter::new(dir)?;
+    for pack in class {
+        for (id, loc) in pack.ids() {
+            w.copy(id, pack, loc)?;
+        }
+    }
+    let new = w.finish()?;
+    Ok(class
+        .iter()
+        .filter(|p| new.as_deref() != Some(p.path()))
+        .all(|p| remove(p.path(), false)))
 }
 
 /// What a collection did, or would do on a dry run.
@@ -560,7 +732,11 @@ fn remove(path: &Path, dry_run: bool) -> bool {
 /// a reader that has a pack open keeps reading it after the unlink.
 pub fn collect(dir: &Path, live: &HashSet<Id>, dry_run: bool) -> io::Result<Collected> {
     let mut out = Collected::default();
-    let set = PackSet::load(dir);
+    let mut complete = true;
+    let set = PackSet::list(dir, |path, e| {
+        complete = false;
+        errln!("cache: skipping input pack {}: {e}", path.display());
+    });
     // a pack that does not parse is a cache file whose objects come back
     // with the inputs that need them
     for (path, len) in &set.broken {
@@ -571,14 +747,16 @@ pub fn collect(dir: &Path, live: &HashSet<Id>, dry_run: bool) -> io::Result<Coll
     }
     for pack in set.packs() {
         let (mut keep, mut dead) = (0u64, 0u64);
+        let mut has_live = false;
         for (id, loc) in pack.ids() {
             if live.contains(&id) {
+                has_live = true;
                 keep += loc.stored;
             } else {
                 dead += loc.stored;
             }
         }
-        if keep == 0 {
+        if !has_live {
             if remove(pack.path(), dry_run) {
                 out.removed += 1;
                 out.freed += pack.file_len();
@@ -598,14 +776,27 @@ pub fn collect(dir: &Path, live: &HashSet<Id>, dry_run: bool) -> io::Result<Coll
             out.freed += dead;
         }
     }
+    // Older collectors could mistake a pack's zero live payload bytes for
+    // zero live objects. The empty object's bytes follow from its ID alone.
+    let empty = id_of(b"");
+    if !dry_run
+        && complete
+        && set.broken.is_empty()
+        && live.contains(&empty)
+        && set.find(&empty).is_none()
+    {
+        drop(set);
+        let mut writer = PackWriter::new(dir)?;
+        writer.add(empty, b"")?;
+        writer.finish()?;
+    }
     Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
+    use hegel::generators as gs;
     use tempfile::tempdir;
 
     fn objects() -> Vec<Vec<u8>> {
@@ -636,7 +827,19 @@ mod tests {
         for o in objects() {
             w.add(id_of(&o), &o).unwrap();
         }
+        // Model a temporary created under umask 0400 without changing the
+        // process-wide umask of parallel tests.
+        #[cfg(unix)]
+        w.file
+            .get_ref()
+            .set_permissions(fs::Permissions::from_mode(0o200))
+            .unwrap();
         let path = w.finish().unwrap().expect("a pack");
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         let p = Pack::open(&path).unwrap().expect("well formed");
         for o in objects() {
             let loc = p.find(&id_of(&o)).expect("indexed");
@@ -681,6 +884,46 @@ mod tests {
         }
         fs::write(&path, &good[..good.len() - 1]).unwrap();
         assert!(Pack::open(&path).unwrap().is_none(), "a truncated pack");
+    }
+
+    /// The checksum covers damage, not a writer that wrote a wrong index:
+    /// whatever index it seals, a reader refuses it or can follow all of it.
+    #[hegel::test(test_cases = 1000)]
+    fn a_sealed_index_is_refused_or_holds_for_every_entry(tc: hegel::TestCase) {
+        let d = tempdir().unwrap();
+        static SEED: OnceLock<(PathBuf, Vec<u8>, usize)> = OnceLock::new();
+        let (name, bytes, index) = SEED.get_or_init(|| {
+            let mut w = PackWriter::new(d.path()).unwrap();
+            let entries = objects();
+            for o in &entries {
+                w.add(id_of(o), o).unwrap();
+            }
+            let path = w.finish().unwrap().unwrap();
+            let bytes = fs::read(&path).unwrap();
+            let index = bytes.len() - TAIL - entries.len() * ENTRY;
+            (PathBuf::from(path.file_name().unwrap()), bytes, index)
+        });
+        let path = d.path().join(name);
+        let mut bad = bytes.clone();
+        let index = *index;
+        let tail = bad.len() - TAIL;
+        for _ in 0..tc.draw(gs::integers::<u8>().min_value(1).max_value(3)) {
+            // an index entry, the fanout, the count or the index offset
+            let at = tc.draw(gs::integers().min_value(index).max_value(tail + 1039));
+            bad[at] = tc.draw(gs::integers());
+        }
+        let mut h = blake3::Hasher::new();
+        h.update(&bad[index..tail]);
+        h.update(&bad[tail..tail + 1040]);
+        bad[tail + 1040..tail + 1056].copy_from_slice(&h.finalize().as_bytes()[..16]);
+        fs::write(&path, &bad).unwrap();
+        let Ok(Some(p)) = Pack::open(&path) else {
+            return;
+        };
+        for (id, loc) in p.ids() {
+            assert_eq!(p.find(&id), Some(loc));
+            let _ = p.read(loc);
+        }
     }
 
     #[test]
@@ -736,8 +979,10 @@ mod tests {
         assert_eq!(packs.read(&id_of(b"late")).unwrap(), b"late");
     }
 
-    #[test]
-    fn collect_removes_dead_packs_and_compacts_mostly_dead_ones() {
+    #[rstest::rstest]
+    #[case(b"keep, small")]
+    #[case(b"")]
+    fn collect_removes_dead_packs_and_compacts_mostly_dead_ones(#[case] keep: &[u8]) {
         let d = tempdir().unwrap();
         let big = |c: u8| {
             vec![c; 10_000]
@@ -745,15 +990,15 @@ mod tests {
                 .chain([c ^ 0x55; 3])
                 .collect::<Vec<u8>>()
         };
-        let (keep, drop, gone) = (b"keep, small".to_vec(), big(1), big(2));
+        let (drop, gone) = (big(1), big(2));
         let mut w = PackWriter::new(d.path()).unwrap();
-        w.add(id_of(&keep), &keep).unwrap();
+        w.add(id_of(keep), keep).unwrap();
         w.add(id_of(&drop), &drop).unwrap();
         let mixed = w.finish().unwrap().unwrap();
         let mut w = PackWriter::new(d.path()).unwrap();
         w.add(id_of(&gone), &gone).unwrap();
         let dead = w.finish().unwrap().unwrap();
-        let live: HashSet<Id> = [id_of(&keep)].into();
+        let live: HashSet<Id> = [id_of(keep)].into();
 
         let dry = collect(d.path(), &live, true).unwrap();
         assert_eq!((dry.removed, dry.rewritten), (1, 1));
@@ -763,16 +1008,200 @@ mod tests {
         collect(d.path(), &live, false).unwrap();
         assert!(!dead.exists() && !mixed.exists());
         assert_eq!(
-            reader.read(&id_of(&keep)).unwrap(),
+            reader.read(&id_of(keep)).unwrap(),
             keep,
             "from the unlinked pack"
         );
         assert_eq!(reader.refresh().packs().len(), 1);
         assert_eq!(
-            reader.read(&id_of(&keep)).unwrap(),
+            reader.read(&id_of(keep)).unwrap(),
             keep,
             "from the new pack"
         );
         assert!(reader.read(&id_of(&drop)).is_err());
+        assert_eq!(
+            collect(d.path(), &live, false).unwrap(),
+            Collected::default()
+        );
+    }
+
+    #[test]
+    fn collection_recovers_only_a_missing_empty_object() {
+        let dir = tempdir().unwrap();
+        let empty = id_of(b"");
+        let other = id_of(b"other");
+        let live = HashSet::from([empty, other]);
+        collect(dir.path(), &live, true).unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        // An invalid pack is removed under the existing corruption policy.
+        // Only a complete subsequent listing can establish a missing object.
+        fs::write(dir.path().join("broken.pack"), b"bad index").unwrap();
+        collect(dir.path(), &live, false).unwrap();
+        assert!(PackSet::load(dir.path()).packs().is_empty());
+        collect(dir.path(), &live, false).unwrap();
+        let packs = Packs::open(dir.path());
+        assert_eq!(packs.read(&empty).unwrap(), b"");
+        assert_eq!(
+            packs.read(&other).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    fn one_pack(dir: &Path, bytes: &[u8]) -> PathBuf {
+        let mut w = PackWriter::new(dir).unwrap();
+        w.add(id_of(bytes), bytes).unwrap();
+        w.finish().unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_process_keeps_a_bounded_number_of_packs_open() {
+        let _filled = OPEN_IN_TESTS.write().unwrap();
+        let d = tempdir().unwrap();
+        let n = OPEN_PACKS + 8;
+        for i in 0..n {
+            one_pack(d.path(), format!("object {i}").as_bytes());
+        }
+        let packs = Packs::open(d.path());
+        let set = packs.snapshot();
+        assert_eq!(set.packs().len(), n);
+        for i in 0..n {
+            let bytes = format!("object {i}").into_bytes();
+            assert_eq!(packs.read(&id_of(&bytes)).unwrap(), bytes);
+        }
+        let open = set.packs().iter().filter(|p| p.file.get().is_some());
+        assert!(open.count() <= OPEN_PACKS);
+    }
+
+    #[test]
+    fn a_miss_reports_why_the_directory_could_not_be_listed() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("file");
+        File::create(&file).unwrap();
+        let expected = fs::read_dir(&file).unwrap_err();
+        let err = Packs::open(&file).read(&id_of(b"object")).unwrap_err();
+        assert_eq!(err.raw_os_error(), expected.raw_os_error());
+    }
+
+    /// `p` as a process past its bound lists it: not held open.
+    fn closed(p: &Pack, path: &Path, len: u64) -> Arc<Pack> {
+        Arc::new(Pack {
+            file: OnceLock::new(),
+            path: path.to_path_buf(),
+            index: p.index.clone(),
+            fanout: p.fanout,
+            len,
+        })
+    }
+
+    fn set_of(packs: impl Iterator<Item = Arc<Pack>>) -> Arc<PackSet> {
+        Arc::new(PackSet {
+            packs: packs.collect(),
+            broken: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn a_read_follows_a_second_merge() {
+        let d = tempdir().unwrap();
+        let real = Pack::open(&one_pack(d.path(), b"object")).unwrap().unwrap();
+        // two listings, each naming a pack that a merge removed before the read
+        let gone = |name: &str| set_of([closed(&real, &d.path().join(name), real.len)].into_iter());
+        let reader = Packs {
+            dir: d.path().to_path_buf(),
+            set: RwLock::new(gone("first.pack")),
+        };
+        let mut stale = Some(gone("second.pack"));
+        let read = reader.read_listing(&id_of(b"object"), || {
+            stale.take().unwrap_or_else(|| reader.refresh())
+        });
+        assert_eq!(read.unwrap(), b"object");
+    }
+
+    #[test]
+    fn a_read_follows_a_merge_its_listing_ran_into() {
+        let d = tempdir().unwrap();
+        one_pack(d.path(), b"object");
+        // a listing that saw the old packs go and not yet the new one
+        let empty = || set_of([].into_iter());
+        let reader = Packs {
+            dir: d.path().to_path_buf(),
+            set: RwLock::new(empty()),
+        };
+        let mut stale = Some(empty());
+        let read = reader.read_listing(&id_of(b"object"), || {
+            stale.take().unwrap_or_else(|| reader.refresh())
+        });
+        assert_eq!(read.unwrap(), b"object");
+    }
+
+    #[test]
+    fn a_merge_that_fails_part_way_lists_the_packs_again() {
+        let d = tempdir().unwrap();
+        let old: Vec<PathBuf> = (0..FAN_IN)
+            .map(|i| one_pack(d.path(), format!("object {i}").as_bytes()))
+            .collect();
+        let packs = Packs::open(d.path());
+        // a full class above, whose packs went before the copy
+        let listed = packs.snapshot();
+        let real = &listed.packs()[0];
+        let gone = (0..FAN_IN).map(|i| {
+            closed(
+                real,
+                &d.path().join(format!("gone {i}.pack")),
+                real.len << 4,
+            )
+        });
+        let set = set_of(listed.packs().iter().cloned().chain(gone));
+
+        assert!(packs.merge_full(&set).is_err());
+        assert!(old.iter().all(|p| !p.exists()));
+        let now = packs.snapshot();
+        assert_eq!(now.packs().len(), 1);
+        assert!(now.packs().iter().all(|p| p.path().exists()));
+    }
+
+    #[test]
+    fn a_reader_without_the_packs_open_follows_a_merge() {
+        let d = tempdir().unwrap();
+        let objects: Vec<Vec<u8>> = (0..FAN_IN)
+            .map(|i| format!("object {i}").into_bytes())
+            .collect();
+        let old: Vec<PathBuf> = objects.iter().map(|o| one_pack(d.path(), o)).collect();
+
+        // a reader past its bound: no pack is held open
+        let listed = PackSet::load(d.path());
+        let closed = listed.packs().iter().map(|p| closed(p, &p.path, p.len));
+        let reader = Packs {
+            dir: d.path().to_path_buf(),
+            set: RwLock::new(set_of(closed)),
+        };
+
+        Packs::open(d.path()).merge().unwrap();
+        assert!(old.iter().all(|p| !p.exists()));
+        assert_eq!(PackSet::load(d.path()).packs().len(), 1);
+        for o in &objects {
+            assert_eq!(&reader.read(&id_of(o)).unwrap(), o);
+        }
+    }
+
+    #[test]
+    fn a_merge_after_each_pack_keeps_the_packs_few() {
+        let d = tempdir().unwrap();
+        let reader = Packs::open(d.path());
+        let objects: Vec<Vec<u8>> = (0..200)
+            .map(|i| format!("object {i} ").repeat(1 + i % 7).into_bytes())
+            .collect();
+        for (i, o) in objects.iter().enumerate() {
+            one_pack(d.path(), o);
+            reader.merge().unwrap();
+            if i == FAN_IN - 2 {
+                assert_eq!(PackSet::load(d.path()).packs().len(), FAN_IN - 1);
+            }
+        }
+        let left = PackSet::load(d.path()).packs().len();
+        assert!(left < 4 * FAN_IN, "{left} packs for 200 puts");
+        for o in &objects {
+            assert_eq!(&reader.read(&id_of(o)).unwrap(), o);
+        }
     }
 }

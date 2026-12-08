@@ -12,10 +12,18 @@ mod hermetic;
 use hermetic::{Iets, bin};
 use rstest::rstest;
 
+use iets::store::hash::{HashAlgo, hash_bytes};
 use std::env;
+use std::ffi::OsStr;
 use std::fs::{self, File};
+#[cfg(target_os = "linux")]
+use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "linux")]
+use std::os::{fd::AsRawFd, unix::process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::str;
 
 use e2e::{Store, ok, stderr};
 use serde_json::Value;
@@ -181,6 +189,33 @@ fn expect_fail(c: &Ctx, name: &str, args: &[String]) -> Result<(), String> {
 
 fn args(a: &[&str]) -> Vec<String> {
     a.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn registers_rewritten_aggregate() {
+    let Some(c) = setup() else { return };
+    let args = args(&[
+        "--constituents",
+        "--select",
+        "j: { success = { inherit (j.success) anotherone indirect_aggregate recurseForDerivations; }; }",
+        "aggregates.nix",
+    ]);
+    let rows = ok(&mut c.iets(&args));
+    let aggregate = serde_json::Deserializer::from_slice(&rows.stdout)
+        .into_iter::<Value>()
+        .map(Result::unwrap)
+        .find(|job| job["attr"] == "success.indirect_aggregate")
+        .unwrap();
+    let path = aggregate["drvPath"].as_str().unwrap();
+    let bytes = fs::read(path).unwrap();
+    let references = || c.s.nix_store(&["-q", "--references", path]);
+    let registered = references();
+
+    // Recreate the same path independently in the same logical store.
+    c.s.nix_store(&["--delete", path]);
+    ok(&mut c.nej(&args));
+    assert_eq!(fs::read(path).unwrap(), bytes);
+    assert_eq!(references(), registered);
 }
 
 #[test]
@@ -475,6 +510,188 @@ fn ci(bin: &Iets) -> Command {
     c
 }
 
+#[rstest]
+#[case::walk("0")]
+#[case::collector("1024")]
+fn job_paths_require_utf8(bin: Iets, #[case] memory: &str) {
+    let run = |name| {
+        ci(&bin)
+            .args(["--max-memory-size", memory, "--arg", "name", name, "--expr"])
+            .arg(r#"{ name }: let job = derivation { name = "job"; system = "x"; builder = ":"; }; in { a = job; ${name} = job; }"#)
+            .output()
+            .unwrap()
+    };
+    let invalid = run(r#"builtins.substring 0 1 "é""#);
+    assert!(!invalid.status.success());
+    let error = stderr(&invalid);
+    assert!(error.contains("invalid UTF-8"), "{error}");
+    assert!(invalid.stdout.is_empty());
+
+    let valid = run(r#""<non-utf8>""#);
+    assert!(valid.status.success(), "{}", stderr(&valid));
+    assert!(
+        norm(&valid)
+            .iter()
+            .any(|line| line.contains(r#""attrPath":["<non-utf8>"]"#))
+    );
+}
+
+/// A shell process substitution names a pipe, which can be read only once.
+#[cfg(target_os = "linux")]
+#[rstest]
+fn the_collector_does_not_drain_file_arguments(bin: Iets) {
+    let (read, mut write) = io::pipe().unwrap();
+    write.write_all(b"aarch64-linux").unwrap();
+    drop(write);
+    let path = format!("/proc/self/fd/{}", read.as_raw_fd());
+    let mut c = bin.cmd();
+    c.args([
+        "eval-jobs",
+        "--workers",
+        "1",
+        "--no-instantiate",
+        "--arg-from-file",
+        "system",
+        &path,
+        "--max-memory-size",
+        "4096",
+        "--expr",
+        r#"{ system }: { job = derivation { inherit system; name = "job"; builder = ":"; }; }"#,
+    ]);
+    // Only the child inherits the descriptor, as with Bash's <(printf ...).
+    // fcntl is async-signal-safe between fork and exec.
+    unsafe {
+        c.pre_exec(move || {
+            rustix::io::fcntl_setfd(&read, rustix::io::FdFlags::empty()).map_err(Into::into)
+        });
+    }
+    let row: Value = serde_json::from_slice(&ok(&mut c).stdout).unwrap();
+    assert_eq!(row["system"], "aarch64-linux");
+}
+
+#[rstest]
+#[case::walk("0")]
+#[case::collector("1024")]
+fn job_argument_bytes(bin: Iets, #[case] memory: &str) {
+    let expr = r#"{ x }: { job = derivation { name = builtins.hashString "sha256" x; system = "x"; builder = ":"; }; }"#;
+    let run = |cmd: &mut Command, value: &[u8]| {
+        let out = ok(cmd.args(["--max-memory-size", memory, "--expr", expr]));
+        let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let expected = hash_bytes(HashAlgo::Sha256, value).to_base16();
+        assert_eq!(row["name"], expected);
+    };
+    let mixed = b"a\xf4\x8f\xbe\x80\xff\xf4\x8f\xbf\xbfb";
+    for value in [b"".as_slice(), b"ordinary", mixed] {
+        run(
+            ci(&bin)
+                .args(["--argstr", "x"])
+                .arg(OsStr::from_bytes(value)),
+            value,
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("input-\u{10ff80}");
+    fs::write(&path, mixed).unwrap();
+    run(ci(&bin).args(["--arg-from-file", "x"]).arg(&path), mixed);
+    run(
+        ci(&bin)
+            .args(["--arg-from-stdin", "x"])
+            .stdin(File::open(path).unwrap()),
+        mixed,
+    );
+}
+
+#[rstest]
+#[case::walk("0")]
+#[case::collector("4096")]
+fn only_the_last_auto_argument_supplies_a_value(bin: Iets, #[case] memory: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let expr = r#"{ label, system }: { job = derivation { system = "test-" + system; name = label; builder = ":"; }; }"#;
+    let job = || {
+        let mut c = ci(&bin);
+        c.current_dir(dir.path())
+            .args(["--max-memory-size", memory, "--expr", expr]);
+        c
+    };
+    fs::write(dir.path().join("input"), "from-stdin").unwrap();
+    let out = ok(job()
+        .args(["--argstr", "other", "--arg-from-file"])
+        .args(["--arg-from-file", "label", "missing"])
+        .args(["--arg", "label", r#""final""#])
+        .args(["--arg-from-stdin", "system", "--arg-from-stdin", "system"])
+        .stdin(File::open(dir.path().join("input")).unwrap()));
+    let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(row["name"], "final");
+    assert_eq!(row["system"], "test-from-stdin");
+
+    let distinct = ok(job()
+        .args(["--arg-from-stdin", "system", "--arg-from-stdin", "label"])
+        .stdin(File::open(dir.path().join("input")).unwrap()));
+    let row: Value = serde_json::from_slice(&distinct.stdout).unwrap();
+    assert_eq!(row["name"], "from-stdin");
+    assert_eq!(row["system"], "test-");
+
+    let missing = job()
+        .args(["--argstr", "label", "initial"])
+        .args(["--arg-from-file", "label", "missing"])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(stderr(&missing).contains("cannot read 'missing'"));
+}
+
+#[rstest]
+#[case::walk("0")]
+#[case::collector("4096")]
+fn winning_files_and_expressions_report_errors_in_name_order(bin: Iets, #[case] memory: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    for (file_name, expr_name, file_first) in [("z", "a", false), ("a", "z", true)] {
+        let out = ci(&bin)
+            .current_dir(dir.path())
+            .args([
+                "--max-memory-size",
+                memory,
+                "--expr",
+                "{}",
+                "--arg-from-file",
+                file_name,
+                "missing",
+                "--arg",
+                expr_name,
+                "(",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let err = stderr(&out);
+        assert_eq!(err.contains("cannot read 'missing'"), file_first, "{err}");
+        if !file_first {
+            assert!(
+                err.contains("syntax") || err.contains("unexpected"),
+                "{err}"
+            );
+        }
+    }
+}
+
+#[rstest]
+fn worker_keeps_flag_shaped_include_operand(bin: Iets) {
+    let system = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/evaljobs/system.txt");
+    let output = ok(ci(&bin).stdin(File::open(system).unwrap()).args([
+        "--max-memory-size",
+        "1024",
+        "--include",
+        "--arg-from-stdin",
+        "--arg-from-stdin",
+        "system",
+        "--expr",
+        r#"{ system }: { job = derivation { inherit system; name = "job"; builder = ":"; }; }"#,
+    ]));
+    let row: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(row["system"], "aarch64-linux");
+}
+
 /// Every line from a worker carries the `stats` nixbot reads.
 #[rstest]
 fn every_line_has_stats(bin: Iets) {
@@ -494,6 +711,48 @@ fn every_line_has_stats(bin: Iets) {
         lines
             .iter()
             .any(|l| l["stats"]["allocBytes"].as_u64() > Some(0))
+    );
+}
+
+/// A write that fails (here a full disk) fails the run: the output is not
+/// the whole job set. With worker processes and in one process.
+#[cfg(target_os = "linux")]
+#[rstest]
+fn a_failed_write_fails_the_run(bin: Iets, #[values("4096", "0")] max_memory: &str) {
+    assert_write_failure(ci(&bin).args(["--max-memory-size", max_memory, "ci.nix"]));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_write_of_a_withheld_aggregate_fails_the_run() {
+    let Some(store) = Store::start_with(&[]) else {
+        return;
+    };
+    // This named aggregate is the only result. It is written during finish.
+    assert_write_failure(
+        store
+            .iets()
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/evaljobs"))
+            .args([
+                "eval-jobs",
+                "--impure",
+                "--constituents",
+                "--select",
+                "j: { inherit (j.failures) missingOnly; }",
+                "aggregates.nix",
+            ]),
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn assert_write_failure(command: &mut Command) {
+    let full = File::options().write(true).open("/dev/full").unwrap();
+    let o = command.stdout(full).output().unwrap();
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("error: cannot write to stdout: No space left on device"),
+        "{}",
+        stderr(&o)
     );
 }
 
@@ -585,4 +844,33 @@ fn iets_options_reach_the_workers(bin: Iets) {
         .args(["--workers", "2", "--no-instantiate", "ci.nix"]);
     ok(&mut c);
     assert!(cache.exists());
+}
+
+#[rstest]
+fn worker_requests_only_admitted_children_at_the_chunk_depth(bin: Iets) {
+    let input = tempfile::NamedTempFile::new().unwrap();
+    fs::write(input.path(), "do []\nexit\n").unwrap();
+    let expr = r#"{ c = throw "unused"; b = null; M = null; a = null; }"#;
+    for (chunk, depth, names) in [
+        ("0", "1", vec!["M", "a", "c"]),
+        ("1", "1", vec!["b"]),
+        ("0", "2", vec!["M", "a", "b", "c"]),
+    ] {
+        let output = ok(ci(&bin)
+            .args([
+                "--worker",
+                "--chunks",
+                "2",
+                "--chunk",
+                chunk,
+                "--chunk-depth",
+                depth,
+                "--expr",
+                expr,
+            ])
+            .stdin(File::open(input.path()).unwrap()));
+        let text = str::from_utf8(&output.stdout).unwrap();
+        let response: Value = serde_json::from_str(text.lines().nth(1).unwrap()).unwrap();
+        assert_eq!(response["attrs"], serde_json::json!(names));
+    }
 }

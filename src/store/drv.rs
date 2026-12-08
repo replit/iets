@@ -1,6 +1,7 @@
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::{error, fmt, fs, mem, str};
+use std::{error, fmt, fs, str};
 
 use crate::bytescan::Escapes;
 use crate::syntax::symbol::FxHashMap;
@@ -8,7 +9,7 @@ use crate::syntax::symbol::FxHashMap;
 use super::hash::{
     Hash, HashAlgo, HashError, HashFormat, base16_encode_into, base16_encode_into_bytes, hash_bytes,
 };
-use super::json::normalise_structured_attrs;
+use super::json::{check_structured_attrs, document_of};
 use super::path::{
     DRV_EXTENSION, IngestionMethod, StorePath, StorePathError, make_fixed_output_path,
     make_output_path, make_text_path_sorted, output_path_name, store_dir,
@@ -76,6 +77,13 @@ impl InputNode {
 
     fn is_dynamic(&self) -> bool {
         !self.children.is_empty()
+    }
+
+    /// Drops every branch that names no output. Returns false when nothing
+    /// is left.
+    fn prune(&mut self) -> bool {
+        self.children.retain(|_, child| child.prune());
+        !self.outputs.is_empty() || !self.children.is_empty()
     }
 }
 
@@ -544,8 +552,10 @@ impl Derivation {
                 .all(|o| matches!(o, DerivationOutput::Fixed { .. }))
     }
 
-    /// Mirrors derivations.cc:parseDerivation, both the traditional `Derive(...)`
-    /// form and `DrvWithVersion("xp-dyn-drv",...)`.
+    /// Mirrors derivation/aterm.cc:parse, both the traditional `Derive(...)`
+    /// form and `DrvWithVersion("xp-dyn-drv",...)`. Only the canonical form
+    /// is read: the bytes are hashed, so a second spelling of a derivation
+    /// would be another derivation.
     pub fn parse(s: &[u8], name: &str) -> Result<Derivation, DrvError> {
         let mut p = Parser { s, pos: 0 };
         let mut drv = Derivation {
@@ -560,71 +570,100 @@ impl Derivation {
                     "derivation '{name}', ATerm format version '{v}' is not supported"
                 )));
             }
-            p.expect(b",[")?;
+            p.expect(b",")?;
             true
         } else {
-            p.expect(b"Derive([")?;
+            p.expect(b"Derive(")?;
             false
         };
-        while !p.end_of_list()? {
+        p.list(|p| {
             p.expect(b"(")?;
-            let id = p.string()?;
+            let id = p.plain()?;
             p.expect(b",")?;
-            let path = p.string()?;
+            let path = p.path_text()?;
             p.expect(b",")?;
             let hash_algo = p.string()?;
             p.expect(b",")?;
             let hash = p.string()?;
-            p.expect(b")")?;
-            drv.outputs
-                .insert(id, parse_output(&path, &hash_algo, &hash)?);
-        }
-        p.expect(b",[")?;
-        while !p.end_of_list()? {
+            let output = parse_output(name, &id, &path, &hash_algo, &hash)?;
+            ascending(drv.outputs.keys().next_back(), &id, || {
+                format!("output name '{id}'")
+            })?;
+            drv.outputs.insert(id, output);
+            p.expect(b")")
+        })?;
+        p.expect(b",")?;
+        let mut last = None;
+        p.list(|p| {
             p.expect(b"(")?;
-            let drv_path = p.path()?;
-            let node = p.input_node(dynamic)?;
-            p.expect(b")")?;
-            drv.input_drvs.insert(StorePath::parse(&drv_path)?, node);
-        }
-        p.expect(b",")?;
-        for src in p.string_list()? {
-            if !src.starts_with('/') {
-                return Err(DrvError(format!("bad path '{src}' in derivation")));
+            let drv_path = p.store_path()?;
+            if !drv_path.is_derivation() {
+                return Err(DrvError(format!(
+                    "store path '{}' is not a valid derivation path",
+                    drv_path.base_name()
+                )));
             }
-            drv.input_srcs.insert(StorePath::parse(&src)?);
-        }
+            p.expect(b",")?;
+            let mut node = p.input_node(dynamic)?;
+            if node.outputs.is_empty() && node.children.is_empty() {
+                return Err(DrvError(format!(
+                    "inputDrvs entry for '{drv_path}' specifies no outputs"
+                )));
+            }
+            ascending(last.as_ref(), &drv_path, || {
+                format!("input derivation '{drv_path}'")
+            })?;
+            last = Some(drv_path.clone());
+            // aterm.cc keeps the inputs as a set of the outputs they name
+            // (`FullInputs::toSet`), so a branch that names none is not
+            // there when Nix writes the derivation again
+            if node.prune() {
+                drv.input_drvs.insert(drv_path, node);
+            }
+            p.expect(b")")
+        })?;
         p.expect(b",")?;
-        drv.platform = p.string()?;
+        p.list(|p| {
+            let src = p.store_path()?;
+            ascending(drv.input_srcs.iter().next_back(), &src, || {
+                format!("store path '{src}'")
+            })?;
+            drv.input_srcs.insert(src);
+            Ok(())
+        })?;
+        p.expect(b",")?;
+        drv.platform = p.plain()?;
         p.expect(b",")?;
         drv.builder = p.string()?;
-        p.expect(b",[")?;
-        while !p.end_of_list()? {
+        p.expect(b",")?;
+        p.list(|p| {
             drv.args.push(p.bytes()?);
-        }
-        p.expect(b",[")?;
-        while !p.end_of_list()? {
+            Ok(())
+        })?;
+        p.expect(b",")?;
+        let mut last: Option<String> = None;
+        p.list(|p| {
             p.expect(b"(")?;
             let k = p.string()?;
             p.expect(b",")?;
             let v = p.bytes()?;
             p.expect(b")")?;
+            ascending(last.as_ref(), &k, || format!("environment variable '{k}'"))?;
+            last = Some(k.clone());
             if k == STRUCTURED_ATTRS_ENV {
-                drv.structured_attrs = Some(normalise_structured_attrs(&v)?);
+                drv.structured_attrs = Some(check_structured_attrs(&v)?);
             } else {
                 drv.env.push((k, v));
             }
-        }
+            Ok(())
+        })?;
         p.expect(b")")?;
-        drv.env.sort_by(|a, b| a.0.cmp(&b.0));
-        drv.env.dedup_by(|later, earlier| {
-            if later.0 == earlier.0 {
-                mem::swap(&mut earlier.1, &mut later.1);
-                true
-            } else {
-                false
-            }
-        });
+        if p.pos != s.len() {
+            return Err(DrvError(format!(
+                "expected end of file at offset {}",
+                p.pos
+            )));
+        }
         Ok(drv)
     }
 
@@ -676,6 +715,28 @@ impl Derivation {
         self.env_get(key).and_then(|v| str::from_utf8(v).ok())
     }
 
+    /// The features requested by the derivation itself, before output-type inference.
+    pub(crate) fn declared_system_features(&self) -> BTreeSet<String> {
+        let Some(json) = &self.structured_attrs else {
+            return self
+                .env_str("requiredSystemFeatures")
+                .unwrap_or_default()
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+        };
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(document_of(json))
+            && let Some(features) = v.get("requiredSystemFeatures").and_then(|v| v.as_array())
+        {
+            features
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        } else {
+            BTreeSet::new()
+        }
+    }
+
     /// Inserts or replaces `key` in the sorted env.
     pub fn env_set(&mut self, key: &str, value: Vec<u8>) {
         match self.env.binary_search_by(|(k, _)| k.as_str().cmp(key)) {
@@ -692,9 +753,35 @@ impl Derivation {
     }
 }
 
-/// Mirrors derivations.cc:parseDerivationOutput(store, pathS, hashAlgoStr, hashS).
-fn parse_output(path: &str, hash_algo: &str, hash: &str) -> Result<DerivationOutput, DrvError> {
+/// aterm.cc:checkMonotonic: the items of a list are in ascending order and
+/// none comes twice.
+fn ascending<T: Ord>(
+    last: Option<&T>,
+    key: &T,
+    describe: impl FnOnce() -> String,
+) -> Result<(), DrvError> {
+    match last.map(|last| last.cmp(key)) {
+        None | Some(Ordering::Less) => Ok(()),
+        Some(Ordering::Equal) => Err(DrvError(format!("duplicate {}", describe()))),
+        Some(Ordering::Greater) => Err(DrvError(format!(
+            "{} does not appear in a sorted order",
+            describe()
+        ))),
+    }
+}
+
+/// Mirrors aterm.cc:parseOutput.
+fn parse_output(
+    drv_name: &str,
+    output_name: &str,
+    path: &str,
+    hash_algo: &str,
+    hash: &str,
+) -> Result<DerivationOutput, DrvError> {
     if hash_algo.is_empty() {
+        if !hash.is_empty() {
+            return Err(DrvError("hash specified without hash algorithm".into()));
+        }
         if path.is_empty() {
             return Ok(DerivationOutput::Deferred);
         }
@@ -724,11 +811,17 @@ fn parse_output(path: &str, hash_algo: &str, hash: &str) -> Result<DerivationOut
         }
         return Ok(DerivationOutput::CaFloating { method, algo });
     }
-    if !path.starts_with('/') {
-        return Err(DrvError(format!("bad path '{path}' in derivation")));
-    }
+    let stated = StorePath::parse(path)?;
     let hash = Hash::parse_non_sri_unprefixed(hash, algo)?;
-    Ok(DerivationOutput::Fixed { method, hash })
+    let output = DerivationOutput::Fixed { method, hash };
+    // the path is a function of the content address; another one would be a
+    // second spelling of the same derivation
+    if output.fixed_path(drv_name, output_name)?.as_ref() != Some(&stated) {
+        return Err(DrvError(format!(
+            "derivation output '{output_name}' has path '{path}', which does not match its content address"
+        )));
+    }
+    Ok(output)
 }
 
 struct Parser<'a> {
@@ -754,18 +847,26 @@ impl Parser<'_> {
         }
     }
 
-    /// Mirrors derivations.cc:endOfList.
-    fn end_of_list(&mut self) -> Result<bool, DrvError> {
-        match self.peek() {
-            Some(b',') => {
-                self.pos += 1;
-                Ok(false)
+    /// Mirrors aterm.cc:parseList: `[`, the items with one `,` between
+    /// two, and `]`.
+    fn list(
+        &mut self,
+        mut item: impl FnMut(&mut Self) -> Result<(), DrvError>,
+    ) -> Result<(), DrvError> {
+        self.expect(b"[")?;
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(());
+        }
+        loop {
+            item(self)?;
+            let c = self.peek();
+            self.pos += 1;
+            match c {
+                Some(b']') => return Ok(()),
+                Some(b',') => {}
+                _ => return Err(DrvError("invalid list".into())),
             }
-            Some(b']') => {
-                self.pos += 1;
-                Ok(true)
-            }
-            _ => Ok(false),
         }
     }
 
@@ -774,7 +875,9 @@ impl Parser<'_> {
             .map_err(|_| DrvError("non-UTF-8 string in derivation".into()))
     }
 
-    /// Mirrors derivations.cc:parseString.
+    /// Mirrors aterm.cc:parseString: a field with any content. The five
+    /// characters that have an escape are written escaped, and there is no
+    /// other escape.
     fn bytes(&mut self) -> Result<Vec<u8>, DrvError> {
         self.expect(b"\"")?;
         let mut out = Vec::new();
@@ -796,8 +899,14 @@ impl Parser<'_> {
                         b'n' => b'\n',
                         b'r' => b'\r',
                         b't' => b'\t',
-                        e => e,
+                        b'\\' | b'"' => e,
+                        e => {
+                            return Err(DrvError(format!("unknown escape '\\{}'", e as char)));
+                        }
                     });
+                }
+                b'\n' | b'\r' | b'\t' => {
+                    return Err(DrvError("invalid character in string".into()));
                 }
                 c => out.push(c),
             }
@@ -805,30 +914,59 @@ impl Parser<'_> {
         Ok(out)
     }
 
-    /// Mirrors derivations.cc:parsePath.
-    fn path(&mut self) -> Result<String, DrvError> {
-        let s = self.string()?;
-        if !s.starts_with('/') {
-            return Err(DrvError(format!("bad path '{s}' in derivation")));
+    /// Mirrors aterm.cc:parseUnquotedString: a field from a restricted
+    /// alphabet (an output name, the platform, a store path), which has no
+    /// escape.
+    fn plain(&mut self) -> Result<String, DrvError> {
+        self.expect(b"\"")?;
+        let rest = &self.s[self.pos..];
+        let end = rest
+            .iter()
+            .position(|c| *c == b'"')
+            .ok_or_else(|| DrvError("unterminated string in derivation".into()))?;
+        let content = &rest[..end];
+        self.pos += end + 1;
+        if content.contains(&b'\\') {
+            return Err(DrvError(
+                "unexpected escape sequence in unquoted string".into(),
+            ));
         }
-        Ok(s)
+        String::from_utf8(content.to_vec())
+            .map_err(|_| DrvError("non-UTF-8 string in derivation".into()))
     }
 
-    /// Mirrors derivations.cc:parseStrings.
+    /// Mirrors aterm.cc:parseStorePath.
+    fn store_path(&mut self) -> Result<StorePath, DrvError> {
+        Ok(StorePath::parse(&self.path_text()?)?)
+    }
+
+    /// Mirrors aterm.cc:parseStorePathString: a store path has no escape,
+    /// unless the store directory is a Windows one, which `print_store_path`
+    /// writes with its backslashes escaped.
+    fn path_text(&mut self) -> Result<String, DrvError> {
+        match store_dir().contains('\\') {
+            true => self.string(),
+            false => self.plain(),
+        }
+    }
+
+    /// Mirrors aterm.cc:parseStrings.
     fn string_list(&mut self) -> Result<BTreeSet<String>, DrvError> {
         let mut res = BTreeSet::new();
-        self.expect(b"[")?;
-        while !self.end_of_list()? {
-            res.insert(self.string()?);
-        }
+        self.list(|p| {
+            let item = p.plain()?;
+            ascending(res.iter().next_back(), &item, || {
+                format!("set item '{item}'")
+            })?;
+            res.insert(item);
+            Ok(())
+        })?;
         Ok(res)
     }
 
-    /// Mirrors derivations.cc:parseDerivedPathMapNode. The leading comma is the
-    /// one after the `.drv` path or the output name. An `xp-dyn-drv` derivation
+    /// Mirrors aterm.cc:parseDerivedPathMapNode. An `xp-dyn-drv` derivation
     /// may still write the flat form for an input that has no dynamic output.
     fn input_node(&mut self, dynamic: bool) -> Result<InputNode, DrvError> {
-        self.expect(b",")?;
         if !dynamic || self.peek() == Some(b'[') {
             return Ok(InputNode::of(self.string_list()?));
         }
@@ -837,15 +975,19 @@ impl Parser<'_> {
         }
         self.expect(b"(")?;
         let outputs = self.string_list()?;
-        self.expect(b",[")?;
+        self.expect(b",")?;
         let mut children = BTreeMap::new();
-        while !self.end_of_list()? {
-            self.expect(b"(")?;
-            let name = self.string()?;
-            let child = self.input_node(dynamic)?;
-            self.expect(b")")?;
+        self.list(|p| {
+            p.expect(b"(")?;
+            let name = p.string()?;
+            p.expect(b",")?;
+            let child = p.input_node(dynamic)?;
+            ascending(children.keys().next_back(), &name, || {
+                format!("output name '{name}'")
+            })?;
             children.insert(name, child);
-        }
+            p.expect(b")")
+        })?;
         self.expect(b")")?;
         Ok(InputNode { outputs, children })
     }
@@ -988,12 +1130,20 @@ pub fn hash_derivation_modulo_with(
     mask_outputs: bool,
     inputs: &ModuloInputs,
 ) -> Result<Arc<DrvHash>, DrvError> {
-    let hash = with_aterm_buf(|s| {
-        drv.unparse_from(s, mask_outputs, Some(&inputs.inputs2), inputs.tail.as_ref())?;
-        Ok::<_, DrvError>(hash_bytes(HashAlgo::Sha256, s))
-    })?;
+    let hash = modulo_hash(drv, mask_outputs, inputs)?;
     let hashes = drv.outputs.keys().map(|k| (k.clone(), hash)).collect();
     Ok(Arc::new(DrvHash::new(hashes, inputs.kind)))
+}
+
+fn modulo_hash(
+    drv: &Derivation,
+    mask_outputs: bool,
+    inputs: &ModuloInputs,
+) -> Result<Hash, DrvError> {
+    with_aterm_buf(|s| {
+        drv.unparse_from(s, mask_outputs, Some(&inputs.inputs2), inputs.tail.as_ref())?;
+        Ok(hash_bytes(HashAlgo::Sha256, s))
+    })
 }
 
 /// Mirrors derivations.cc:pathDerivationModulo (memoized by .drv path).
@@ -1015,9 +1165,8 @@ pub fn path_derivation_modulo(
 /// local store; the default `DrvLoader`.
 pub fn load_derivation_from_store(drv_path: &StorePath) -> Result<Derivation, DrvError> {
     let name = Derivation::name_from_path(drv_path)?;
-    let full = format!("{}/{}", store_dir(), drv_path.base_name());
-    let text =
-        fs::read(&full).map_err(|e| DrvError(format!("cannot read derivation '{full}': {e}")))?;
+    let text = fs::read(drv_path.on_disk())
+        .map_err(|e| DrvError(format!("cannot read derivation '{drv_path}': {e}")))?;
     Derivation::parse(&text, name)
 }
 
@@ -1038,8 +1187,7 @@ pub fn finalize_with_inputs(
     cache: &mut DrvHashCache,
     loader: &mut DrvLoader<'_>,
 ) -> Result<Option<ModuloInputs>, DrvError> {
-    let mut modulo: Option<ModuloInputs> = None;
-    let mut hashes_modulo: Option<Arc<DrvHash>> = None;
+    let mut masked = None;
     let keys = drv.env.len();
     let names: Vec<String> = drv.outputs.keys().cloned().collect();
     for name in names {
@@ -1047,17 +1195,16 @@ pub fn finalize_with_inputs(
         let actual = match out {
             DerivationOutput::Fixed { .. } => drv.fixed_output_path(&name)?,
             DerivationOutput::InputAddressed(_) | DerivationOutput::Deferred => {
-                let hm = match hashes_modulo {
-                    Some(ref h) => h,
+                let (inputs, h) = match &masked {
+                    Some(pair) => pair,
                     None => {
                         let mut inputs = modulo_inputs(drv, cache, loader)?;
                         inputs.tail = Some(drv.aterm_tail()?);
-                        let h = hash_derivation_modulo_with(drv, true, &inputs)?;
-                        modulo = Some(inputs);
-                        hashes_modulo.insert(h)
+                        let h = modulo_hash(drv, true, &inputs)?;
+                        masked.insert((inputs, h))
                     }
                 };
-                match hm.kind {
+                match inputs.kind {
                     DrvHashKind::Deferred => {
                         if let DerivationOutput::InputAddressed(p) = out {
                             return Err(DrvError(format!(
@@ -1067,9 +1214,6 @@ pub fn finalize_with_inputs(
                         continue;
                     }
                     DrvHashKind::Regular => {
-                        let h = hm.hashes.get(&name).ok_or_else(|| {
-                            DrvError(format!("derivation produced no hash for output '{name}'"))
-                        })?;
                         let path = make_output_path(&name, h, &drv.name)?;
                         if let DerivationOutput::InputAddressed(p) = &out
                             && *p != path
@@ -1098,6 +1242,7 @@ pub fn finalize_with_inputs(
             Some(_) => {}
         }
     }
+    let mut modulo = masked.map(|(inputs, _)| inputs);
     // the tail has no hole for an env key added above
     if drv.env.len() != keys
         && let Some(m) = &mut modulo
@@ -1108,29 +1253,44 @@ pub fn finalize_with_inputs(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use std::path::{Path, PathBuf};
+    use std::io::Read;
+    use std::path::Path;
+    use std::sync::OnceLock;
 
-    fn fixture_dir() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/drv")
+    /// Copies of /nix/store/*.drv produced by Nix 2.36.0, by base name. Compressed, because
+    /// nixpkgs cannot fetch a source tree that contains store paths of its own stdenv.
+    pub(crate) fn fixture_files() -> &'static BTreeMap<String, Vec<u8>> {
+        static FILES: OnceLock<BTreeMap<String, Vec<u8>>> = OnceLock::new();
+        FILES.get_or_init(|| {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/drv.tar.zst");
+            let mut archive =
+                tar::Archive::new(zstd::Decoder::new(fs::File::open(path).unwrap()).unwrap());
+            let mut files = BTreeMap::new();
+            for entry in archive.entries().unwrap() {
+                let mut entry = entry.unwrap();
+                let name = entry.path().unwrap().to_str().unwrap().to_owned();
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes).unwrap();
+                files.insert(name, bytes);
+            }
+            files
+        })
     }
 
-    /// Copies of /nix/store/*.drv produced by Nix 2.34.8 (`cp /nix/store/<name> tests/fixtures/drv/`).
+    pub(crate) fn fixture_file(name: &str) -> &'static [u8] {
+        fixture_files()
+            .get(name)
+            .unwrap_or_else(|| panic!("no fixture {name}"))
+    }
+
     /// The file name is the store path, so `drv_path()` is checked against it.
     fn fixtures() -> Vec<(StorePath, Vec<u8>)> {
-        let mut v: Vec<(StorePath, Vec<u8>)> = fs::read_dir(fixture_dir())
-            .unwrap()
-            .map(|e| {
-                let e = e.unwrap();
-                let base = e.file_name().into_string().unwrap();
-                (
-                    StorePath::from_base_name(&base).unwrap(),
-                    fs::read(e.path()).unwrap(),
-                )
-            })
+        let v: Vec<(StorePath, Vec<u8>)> = fixture_files()
+            .iter()
+            .map(|(base, bytes)| (StorePath::from_base_name(base).unwrap(), bytes.clone()))
             .collect();
-        v.sort();
         assert!(
             v.len() >= 30,
             "expected at least 30 fixtures, got {}",
@@ -1140,10 +1300,8 @@ mod tests {
     }
 
     fn fixture_loader(drv_path: &StorePath) -> Result<Derivation, DrvError> {
-        let local = fixture_dir().join(drv_path.base_name());
-        if local.exists() {
-            let text = fs::read(local).unwrap();
-            return Derivation::parse(&text, Derivation::name_from_path(drv_path)?);
+        if let Some(text) = fixture_files().get(drv_path.base_name()) {
+            return Derivation::parse(text, Derivation::name_from_path(drv_path)?);
         }
         load_derivation_from_store(drv_path)
     }
@@ -1177,14 +1335,14 @@ mod tests {
         }
     }
 
-    /// The whole input closure of `drv` is vendored under tests/fixtures/drv.
+    /// The whole input closure of `drv` is among the fixtures.
     fn closure_in_fixtures(drv: &Derivation) -> bool {
         drv.input_drvs.keys().all(|p| {
-            let Ok(text) = fs::read(fixture_dir().join(p.base_name())) else {
+            let Some(text) = fixture_files().get(p.base_name()) else {
                 return false;
             };
             Derivation::name_from_path(p)
-                .and_then(|n| Derivation::parse(&text, n))
+                .and_then(|n| Derivation::parse(text, n))
                 .is_ok_and(|d| closure_in_fixtures(&d))
         })
     }
@@ -1233,7 +1391,7 @@ mod tests {
     fn fixtures_output_paths_recompute_from_store() {
         let n = recompute_fixtures(|drv| {
             drv.input_drvs.keys().all(|p| {
-                Path::new(&p.to_string()).exists() || fixture_dir().join(p.base_name()).exists()
+                Path::new(&p.to_string()).exists() || fixture_files().contains_key(p.base_name())
             })
         });
         assert!(n >= 20, "recomputed only {n} derivations");
@@ -1343,8 +1501,7 @@ mod tests {
             drv.env_str("dev"),
             Some("/nix/store/nx6zsacidiymqhs3yji2j0i0srcnnvkc-ia-dev")
         );
-        let expected =
-            fs::read(fixture_dir().join("73as87hfqgllqymcyhn1bi8iman2wwqx-ia.drv")).unwrap();
+        let expected = fixture_file("73as87hfqgllqymcyhn1bi8iman2wwqx-ia.drv");
         assert_eq!(drv.unparse().unwrap(), expected);
     }
 
@@ -1378,8 +1535,7 @@ mod tests {
             drv.drv_path().unwrap().to_string(),
             "/nix/store/sqjiq38d04j09g4dws6a9d644618zf21-fr.drv"
         );
-        let expected =
-            fs::read(fixture_dir().join("sqjiq38d04j09g4dws6a9d644618zf21-fr.drv")).unwrap();
+        let expected = fixture_file("sqjiq38d04j09g4dws6a9d644618zf21-fr.drv");
         assert_eq!(drv.unparse().unwrap(), expected);
     }
 
@@ -1482,8 +1638,8 @@ mod tests {
 
     #[test]
     fn masked_unparse_blanks_output_paths_and_env() {
-        let text = fs::read(fixture_dir().join("73as87hfqgllqymcyhn1bi8iman2wwqx-ia.drv")).unwrap();
-        let drv = Derivation::parse(&text, "ia").unwrap();
+        let text = fixture_file("73as87hfqgllqymcyhn1bi8iman2wwqx-ia.drv");
+        let drv = Derivation::parse(text, "ia").unwrap();
         let masked = String::from_utf8(drv.unparse_with(true, None).unwrap()).unwrap();
         assert!(masked.starts_with("Derive([(\"dev\",\"\",\"\",\"\"),(\"out\",\"\",\"\",\"\")],"));
         assert!(masked.contains("(\"dev\",\"\")"));

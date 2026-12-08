@@ -1,3 +1,5 @@
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use std::io::{self, Write};
 use std::{error, fmt};
 
@@ -126,7 +128,7 @@ impl Hash {
         match format {
             HashFormat::Base16 => base16_encode_into(s, self.bytes()),
             HashFormat::Nix32 => nix32_encode_into(s, self.bytes()),
-            HashFormat::Base64 | HashFormat::Sri => s.push_str(&base64_encode(self.bytes())),
+            HashFormat::Base64 | HashFormat::Sri => STANDARD.encode_string(self.bytes(), s),
         }
     }
 
@@ -237,9 +239,13 @@ impl Hash {
 
 /// Mirrors hash.cc:hashString.
 pub fn hash_bytes(algo: HashAlgo, data: &[u8]) -> Hash {
-    let mut h = Hasher::new(algo);
-    h.update(data);
-    h.finish()
+    match algo {
+        HashAlgo::Md5 => Hash::raw(algo, &md5::Md5::digest(data)),
+        HashAlgo::Sha1 => Hash::raw(algo, &sha1::Sha1::digest(data)),
+        HashAlgo::Sha256 => Hash::raw(algo, &sha2::Sha256::digest(data)),
+        HashAlgo::Sha512 => Hash::raw(algo, &sha2::Sha512::digest(data)),
+        HashAlgo::Blake3 => Hash::raw(algo, blake3::hash(data).as_bytes()),
+    }
 }
 
 /// Mirrors hash.cc:compressHash.
@@ -334,9 +340,17 @@ pub fn is_nix32_char(c: u8) -> bool {
     NIX32_DIGITS[c as usize] != 0xff
 }
 
-/// Mirrors base-nix-32.hh:BaseNix32::encodedLength.
+/// Number of Nix32 digits needed for `n` bytes.
+///
+/// # Panics
+///
+/// Panics if the encoded length exceeds `usize::MAX`.
 pub fn nix32_encoded_len(n: usize) -> usize {
-    (n * 8 - 1) / 5 + 1
+    // Each complete five-byte group contributes eight digits. A partial group adds at most seven.
+    let full = (n / 5)
+        .checked_mul(8)
+        .expect("Nix32 encoded length exceeds usize");
+    full + (n % 5 * 8).div_ceil(5)
 }
 
 #[cfg(test)]
@@ -352,21 +366,18 @@ pub fn nix32_encode(bytes: &[u8]) -> String {
 
 /// `nix32_encode` appended to a buffer the caller keeps.
 pub fn nix32_encode_into(s: &mut String, bytes: &[u8]) {
-    if bytes.is_empty() {
-        return;
-    }
-    let len = nix32_encoded_len(bytes.len());
-    for n in (0..len).rev() {
-        let b = n * 5;
-        let i = b / 8;
-        let j = b % 8;
-        let lo = bytes[i] >> j;
-        let hi = if i + 1 < bytes.len() {
-            bytes[i + 1].checked_shl((8 - j) as u32).unwrap_or(0)
-        } else {
-            0
-        };
-        s.push(NIX32_CHARS[((lo | hi) & 0x1f) as usize] as char);
+    // The first digit contains the high bits of the last byte, zero-padded
+    // on the left. Every five input bytes produce eight complete digits.
+    let tail_bits = bytes.len() % 5 * 8;
+    let mut available = tail_bits.next_multiple_of(5) - tail_bits;
+    let mut bits = 0u16;
+    for &byte in bytes.iter().rev() {
+        bits = (bits << 8) | u16::from(byte);
+        available += 8;
+        while available >= 5 {
+            available -= 5;
+            s.push(NIX32_CHARS[((bits >> available) & 31) as usize] as char);
+        }
     }
 }
 
@@ -450,6 +461,18 @@ pub fn base16_decode(s: &str) -> Result<Vec<u8>, HashError> {
 
 const BASE64_CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+/// The value of each byte as a Base64 digit, 0xff for none: base-n.cc's
+/// `base64DecodeChars`.
+const BASE64_DIGITS: [u8; 256] = {
+    let mut t = [0xffu8; 256];
+    let mut i = 0;
+    while i < BASE64_CHARS.len() {
+        t[BASE64_CHARS[i] as usize] = i as u8;
+        i += 1;
+    }
+    t
+};
+
 /// Mirrors base-n.hh:base64::encodedLength.
 pub fn base64_encoded_len(n: usize) -> usize {
     n.div_ceil(3) * 4
@@ -457,21 +480,7 @@ pub fn base64_encoded_len(n: usize) -> usize {
 
 /// Mirrors base-n.cc:base64::encode.
 pub fn base64_encode(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(base64_encoded_len(bytes.len()));
-    for chunk in bytes.chunks(3) {
-        let mut n: u32 = 0;
-        for (k, b) in chunk.iter().enumerate() {
-            n |= (*b as u32) << (16 - 8 * k);
-        }
-        for k in 0..4 {
-            if k <= chunk.len() {
-                s.push(BASE64_CHARS[((n >> (18 - 6 * k)) & 0x3f) as usize] as char);
-            } else {
-                s.push('=');
-            }
-        }
-    }
-    s
+    STANDARD.encode(bytes)
 }
 
 /// Mirrors base-n.cc:base64::decode (stops at '=', skips '\n').
@@ -486,12 +495,14 @@ pub fn base64_decode(s: &str) -> Result<Vec<u8>, HashError> {
         if c == b'\n' {
             continue;
         }
-        let digit = BASE64_CHARS.iter().position(|&x| x == c).ok_or_else(|| {
-            HashError(format!(
+        let digit = BASE64_DIGITS[c as usize];
+        if digit == 0xff {
+            return Err(HashError(format!(
                 "invalid character in Base64 string: '{}'",
                 c as char
-            ))
-        })? as u32;
+            )));
+        }
+        let digit = u32::from(digit);
         bits += 6;
         d = d << 6 | digit;
         if bits >= 8 {
@@ -519,6 +530,19 @@ mod tests {
     #[case::md5(HashAlgo::Md5, "3jgzhjhz9zjvbb0kyj7jc500ch")]
     fn nix32(#[case] algo: HashAlgo, #[case] want: &str) {
         assert_eq!(hash_bytes(algo, b"abc").to_nix32(), want);
+    }
+
+    #[test]
+    fn nix32_appends_partial_groups() {
+        let mut out = String::from("prefix:");
+        for (n, suffix) in ["", "7z", "1zzz", "gzzzz", "3zzzzzz", "zzzzzzzz"]
+            .into_iter()
+            .enumerate()
+        {
+            out.truncate("prefix:".len());
+            nix32_encode_into(&mut out, &[0xff; 5][..n]);
+            assert_eq!(out, format!("prefix:{suffix}"));
+        }
     }
 
     // printf abc | ALGOsum, printf '' | sha256sum
@@ -562,13 +586,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn streaming_matches_oneshot() {
-        let mut w = Hasher::new(HashAlgo::Sha256);
+    #[rstest]
+    #[case(HashAlgo::Sha256)]
+    #[case(HashAlgo::Blake3)]
+    fn streaming_matches_oneshot(#[case] algo: HashAlgo) {
+        let mut w = Hasher::new(algo);
         w.write_all(b"a").unwrap();
         w.write_all(b"bc").unwrap();
         assert_eq!(w.bytes_written(), 3);
-        assert_eq!(w.finish(), hash_bytes(HashAlgo::Sha256, b"abc"));
+        assert_eq!(w.finish(), hash_bytes(algo, b"abc"));
     }
 
     #[test]
@@ -599,13 +625,24 @@ mod tests {
 
     #[test]
     fn nix32_roundtrip_and_reject() {
-        for n in 1..70 {
+        for n in 0..70 {
             let data: Vec<u8> = (0..n).map(|i| (i * 37 + 11) as u8).collect();
-            assert_eq!(nix32_decode(&nix32_encode(&data)).unwrap(), data);
+            let encoded = nix32_encode(&data);
+            assert_eq!(nix32_encoded_len(n), encoded.len());
+            assert_eq!(nix32_decode(&encoded).unwrap(), data);
         }
         assert!(nix32_decode("e").is_err());
         assert_eq!(nix32_decode(&"z".repeat(32)).unwrap().len(), 20);
         assert!(Hash::from_nix32(HashAlgo::Sha256, &"z".repeat(52)).is_err());
+    }
+
+    #[test]
+    fn nix32_encoded_len_boundaries() {
+        // usize::MAX is 7 modulo 8. The largest encodable input produces
+        // usize::MAX digits, and one more byte needs usize::MAX + 1.
+        let last = usize::MAX / 8 * 5 + 4;
+        assert_eq!(nix32_encoded_len(last), usize::MAX);
+        assert!(std::panic::catch_unwind(|| nix32_encoded_len(last + 1)).is_err());
     }
 
     #[test]
@@ -617,6 +654,22 @@ mod tests {
             assert_eq!(base64_decode(&e).unwrap(), data);
         }
         assert!(base64_decode("ab$c").is_err());
+    }
+
+    /// The table is the alphabet inverted, and every other byte is no digit
+    /// and the error names it.
+    #[test]
+    fn base64_digits_invert_the_alphabet() {
+        for b in 0..=255u8 {
+            match BASE64_CHARS.iter().position(|&c| c == b) {
+                Some(i) => assert_eq!(BASE64_DIGITS[b as usize] as usize, i),
+                None => assert_eq!(BASE64_DIGITS[b as usize], 0xff, "{b}"),
+            }
+        }
+        assert_eq!(
+            base64_decode("QUJD*").unwrap_err().0,
+            "invalid character in Base64 string: '*'"
+        );
     }
 
     // compressHash is what makeStorePath applies; checked end-to-end in path.rs.

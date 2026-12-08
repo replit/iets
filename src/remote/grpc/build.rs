@@ -28,6 +28,7 @@ use crate::session;
 use crate::store::drv::Derivation;
 use crate::store::nar::restore_path;
 use crate::store::path::StorePath;
+use crate::store::source::SourceKind;
 
 use super::super::copy::topo_sort;
 use super::super::event::{Event, Log, Phase};
@@ -138,7 +139,7 @@ fn query(
 /// `QueryPathInfos`: the 1.16 `UnkeyedValidPathInfo` of each path the store
 /// has, signatures included. The worker substitutes a path it
 /// lacks from the cache first, so this also answers for cached outputs.
-fn query_path_infos(
+pub fn query_path_infos(
     c: &mut Client,
     paths: &[StorePath],
     t: &mut Timings,
@@ -174,6 +175,24 @@ struct ChunkShip {
 const CHUNK: usize = 256 << 10;
 
 impl ChunkShip {
+    fn new(
+        tx: tokio::sync::mpsc::Sender<proto::AddMultipleChunk>,
+        sent: Arc<AtomicU64>,
+    ) -> io::Result<Self> {
+        // store.cc reads the flags from this first, uncompressed message.
+        tx.blocking_send(proto::AddMultipleChunk {
+            repair: false,
+            check_sigs: true,
+            data: Vec::new(),
+        })
+        .map_err(|_| closed())?;
+        Ok(Self {
+            tx,
+            buf: Vec::with_capacity(CHUNK + (1 << 16)),
+            sent,
+        })
+    }
+
     fn ship(&mut self) -> io::Result<()> {
         if self.buf.is_empty() {
             return Ok(());
@@ -183,7 +202,7 @@ impl ChunkShip {
         self.tx
             .blocking_send(proto::AddMultipleChunk {
                 repair: false,
-                check_sigs: false,
+                check_sigs: true,
                 data,
             })
             .map_err(|_| closed())
@@ -208,9 +227,8 @@ impl Write for ChunkShip {
 /// count, then each `ValidPathInfo` at 1.16 followed by its NAR), from the same
 /// `write_object` the worker transport uses. Like the C++ sink, the stream is
 /// flushed once, at the end; the reader decodes a partial frame fine.
-/// `check_sigs` is false because every path sent is content-addressed, so the
-/// daemon recomputes its address. For a `write` token the server forces
-/// `CheckSigs` on anyway (daemon/main.cc), which those paths still pass.
+/// `check_sigs`: a `fetchClosure` path may be input-addressed, so only its
+/// narinfo's signatures vouch for it; CA sources and drvs need none.
 pub fn add_multiple(c: &mut Client, objects: &[&Object], t: &mut Timings) -> Result<u64> {
     let deadline = Instant::now() + Duration::from_secs(c.cfg.connect_timeout);
     let mut pause = Duration::from_millis(500);
@@ -249,19 +267,7 @@ fn upload(
             let tx = tx.clone();
             let sent = Arc::clone(&sent);
             s.spawn(session::bind(move || -> io::Result<()> {
-                // store.cc sends the flags alone first; the zstd stream
-                // follows in its own messages.
-                tx.blocking_send(proto::AddMultipleChunk {
-                    repair: false,
-                    check_sigs: false,
-                    data: Vec::new(),
-                })
-                .map_err(|_| closed())?;
-                let ship = ChunkShip {
-                    tx,
-                    buf: Vec::with_capacity(CHUNK + (1 << 16)),
-                    sent,
-                };
+                let ship = ChunkShip::new(tx, sent)?;
                 let mut enc = zstd::stream::write::Encoder::new(ship, 1)?;
                 write_u64(&mut enc, n as u64)?;
                 for o in objects {
@@ -303,24 +309,54 @@ fn upload_outcome<T>(
     }
 }
 
+/// The user's `timeout` and `max-silent-time`, in seconds. 0 is no limit.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Limits {
+    pub build_timeout: u64,
+    pub max_silent_time: u64,
+}
+
 /// One derivation the farm must build, in the shape `BuildDerivation` wants.
 pub struct Job {
     pub drv_path: StorePath,
     pub drv: Derivation,
     pub input_srcs: BTreeSet<StorePath>,
     pub features: Vec<String>,
+    limits: Limits,
 }
 
 impl Job {
     /// The features the balancer routes on.
-    pub fn new(drv_path: StorePath, drv: Derivation, input_srcs: BTreeSet<StorePath>) -> Job {
-        let features = required_system_features(&drv);
+    pub fn new(
+        drv_path: StorePath,
+        drv: Derivation,
+        input_srcs: BTreeSet<StorePath>,
+        limits: Limits,
+    ) -> Job {
+        let features = drv.declared_system_features().into_iter().collect();
         Job {
             drv_path,
             drv,
             input_srcs,
             features,
+            limits,
         }
+    }
+
+    fn request(&self, assign_id: u64) -> Result<proto::BuildDerivationRequest> {
+        let mut drv = Vec::new();
+        write_basic_derivation(&mut drv, &self.drv, &self.input_srcs)
+            .map_err(|e| Error::io("serialising a derivation", e))?;
+        Ok(proto::BuildDerivationRequest {
+            // `StorePath::to_string()` on the C++ side: the base name.
+            drv_path: self.drv_path.base_name().to_string(),
+            drv,
+            build_mode: 0,
+            protocol: BUILD_PROTOCOL,
+            assign_id,
+            build_timeout: self.limits.build_timeout,
+            max_silent_time: self.limits.max_silent_time,
+        })
     }
 
     /// build.cc:`fillWant`. `drv_path` is the base name, as C++
@@ -344,32 +380,6 @@ impl Job {
     }
 }
 
-/// nix-compat.hh:`requiredSystemFeatures`, which the balancer routes on: the
-/// `requiredSystemFeatures` environment variable, space separated, or the same
-/// key of `__json` when the derivation has structured attributes.
-fn required_system_features(drv: &Derivation) -> Vec<String> {
-    if let Some(json) = &drv.structured_attrs {
-        let mut out: BTreeSet<String> = BTreeSet::new();
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(json)
-            && let Some(list) = v.get("requiredSystemFeatures").and_then(|l| l.as_array())
-        {
-            for f in list {
-                if let Some(s) = f.as_str() {
-                    out.insert(s.to_string());
-                }
-            }
-        }
-        return out.into_iter().collect();
-    }
-    drv.env_str("requiredSystemFeatures")
-        .unwrap_or("")
-        .split_whitespace()
-        .map(str::to_string)
-        .collect::<BTreeSet<String>>()
-        .into_iter()
-        .collect()
-}
-
 /// One derivation through the scheduler (build.cc:`Run::resultFor`): a `Want`,
 /// then `BuildDerivation` on the worker it names. A worker that bounces the
 /// build sends it back to the scheduler, up to `reschedule-retries` times.
@@ -388,7 +398,7 @@ pub fn build(
     // fail the derivation with nothing attempted. Bounded like `Unplaceable`.
     let refuse_by = Instant::now() + sched.grace();
     loop {
-        let (worker, assign_id) = match sched.place(job.want())? {
+        let (worker, assign_id, system) = match sched.place(job.want())? {
             // 2 = AlreadyValid.
             Answer::Cached => {
                 return Ok((
@@ -399,7 +409,11 @@ pub fn build(
                     calls,
                 ));
             }
-            Answer::Assigned { worker, assign_id } => (worker, assign_id),
+            Answer::Assigned {
+                worker,
+                assign_id,
+                system,
+            } => (worker, assign_id, system),
         };
         if let Some(wait) = sched.health.refusal(&worker) {
             let left = refuse_by.saturating_duration_since(Instant::now());
@@ -413,7 +427,12 @@ pub fn build(
             thread::sleep(wait.min(left));
             continue;
         }
-        match build_derivation(c, job, &worker, assign_id, objects, tx, act, &mut calls)? {
+        let at = Placement {
+            worker: &worker,
+            assign_id,
+            system: &system,
+        };
+        match build_derivation(c, job, &at, objects, tx, act, &mut calls)? {
             Some(res) => {
                 sched.health.worked(&worker);
                 return Ok((res, calls));
@@ -443,37 +462,38 @@ fn reschedule_pause(n: u32) -> Duration {
     Duration::from_secs((1u64 << n.saturating_sub(1).min(5)).min(30))
 }
 
+/// Where the scheduler put a build.
+struct Placement<'a> {
+    worker: &'a str,
+    assign_id: u64,
+    /// The worker's native system; empty from an older scheduler.
+    system: &'a str,
+}
+
 /// build.cc:`buildAssigned`: `NOT_FOUND` means the worker lacks the `.drv`
 /// closure, so upload it and ask once more. `None` when the worker bounced
 /// the build and the scheduler must place it again.
-#[allow(clippy::too_many_arguments)]
 fn build_derivation(
     c: &Client,
     job: &Job,
-    worker: &str,
-    assign_id: u64,
+    at: &Placement,
     objects: &Objects,
     tx: &Sender<Event>,
     act: &Activity,
     calls: &mut usize,
 ) -> Result<Option<BuildResult>> {
-    let mut drv_bytes = Vec::new();
-    write_basic_derivation(&mut drv_bytes, &job.drv, &job.input_srcs)
-        .map_err(|e| Error::io("serialising a derivation", e))?;
-    let req = proto::BuildDerivationRequest {
-        // `StorePath::to_string()` on the C++ side: the base name.
-        drv_path: job.drv_path.base_name().to_string(),
-        drv: drv_bytes,
-        build_mode: 0,
-        protocol: BUILD_PROTOCOL,
-        assign_id,
+    let req = job.request(at.assign_id)?;
+    // build.cc:routingFor. The worker's own system beats the derivation's,
+    // which may be `builtin` or an extra platform only some workers offer.
+    let system = match at.system {
+        "" => job.drv.platform.clone(),
+        s => s.to_string(),
     };
-    // build.cc:routingFor.
     let mut headers = c.headers()?;
     headers.retain(|(k, _)| *k != "x-nix-system");
-    headers.push(("x-nix-system", job.drv.platform.clone()));
+    headers.push(("x-nix-system", system));
     headers.push(("x-nix-features", job.features.join(",")));
-    headers.push(("x-nix-worker", worker.to_string()));
+    headers.push(("x-nix-worker", at.worker.to_string()));
 
     *calls += 1;
     let mut r = try_build_derivation(c, &req, &headers, &job.drv_path, tx, act);
@@ -569,9 +589,9 @@ impl Objects {
     fn closure(&self, drv_path: &StorePath) -> Vec<&Object> {
         let mut out = Vec::new();
         let mut seen: HashSet<&str> = HashSet::new();
-        let mut stack = vec![(drv_path.base_name().to_string(), false)];
+        let mut stack = vec![(drv_path.base_name(), false)];
         while let Some((name, expanded)) = stack.pop() {
-            let Some(o) = self.by_name.get(name.as_str()) else {
+            let Some(o) = self.by_name.get(name) else {
                 continue;
             };
             if expanded {
@@ -582,10 +602,17 @@ impl Objects {
                 continue;
             }
             stack.push((name, true));
-            if let Object::Drv { references, .. } = o {
-                for r in references {
-                    stack.push((r.base_name().to_string(), false));
-                }
+            let references = match o {
+                Object::Drv { references, .. }
+                | Object::Source {
+                    kind: SourceKind::Text { references },
+                    ..
+                } => references,
+                Object::Closure { fetched, .. } => &fetched.info.references,
+                _ => continue,
+            };
+            for r in references {
+                stack.push((r.base_name(), false));
             }
         }
         out
@@ -837,9 +864,50 @@ fn remote_closure(
 
 #[cfg(test)]
 mod tests {
+    use crate::store::source::SourceOrigin;
+
     use super::*;
 
     use crate::build::backend::tests::every_timing;
+    use crate::store::drv::DerivationOutput;
+
+    #[test]
+    fn upload_chunks_always_request_signature_checks() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let sent = Arc::new(AtomicU64::new(0));
+        let mut ship = ChunkShip::new(tx, Arc::clone(&sent)).unwrap();
+        let first = rx.try_recv().unwrap();
+        assert!(first.check_sigs);
+        assert!(!first.repair);
+        assert!(first.data.is_empty());
+        ship.flush().unwrap();
+        assert!(rx.try_recv().is_err());
+        let full = vec![7; CHUNK];
+        ship.write_all(&full).unwrap();
+        ship.write_all(b"tail").unwrap();
+        ship.flush().unwrap();
+        drop(ship);
+        for expected in [&full[..], &b"tail"[..]] {
+            let chunk = rx.blocking_recv().unwrap();
+            assert!(chunk.check_sigs);
+            assert!(!chunk.repair);
+            assert_eq!(chunk.data, expected);
+        }
+        assert!(rx.blocking_recv().is_none());
+        assert_eq!(sent.load(Ordering::Relaxed), (CHUNK + 4) as u64);
+    }
+
+    #[test]
+    fn the_request_carries_the_build_limits() {
+        let drv_path = StorePath::from_base_name("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x.drv").unwrap();
+        let limits = Limits {
+            build_timeout: 600,
+            max_silent_time: 60,
+        };
+        let job = Job::new(drv_path, Derivation::default(), BTreeSet::new(), limits);
+        let req = job.request(7).unwrap();
+        assert_eq!((req.build_timeout, req.max_silent_time), (600, 60));
+    }
 
     #[test]
     fn the_timings_report_with_every_line() {
@@ -898,6 +966,42 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_retry_includes_the_retained_references_of_text_sources() {
+        let path = |name| {
+            StorePath::from_base_name(&format!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-{name}")).unwrap()
+        };
+        let leaf = path("leaf");
+        let text = path("text");
+        let drv = path("root.drv");
+        let other = path("not-uploaded");
+        let leaf_object = Object::source(
+            leaf.clone(),
+            SourceOrigin::text(b"leaf".to_vec(), BTreeSet::new()),
+        )
+        .unwrap();
+        let text_object = Object::source(
+            text.clone(),
+            SourceOrigin::text(b"text".to_vec(), BTreeSet::from([leaf.clone(), other])),
+        )
+        .unwrap();
+        let root = Object::drv(
+            drv.clone(),
+            Arc::new(Vec::new()),
+            BTreeSet::from([text.clone()]),
+        );
+        let mut objects = Objects::default();
+        objects.extend(&[&leaf_object, &text_object, &root]);
+        assert_eq!(
+            objects
+                .closure(&drv)
+                .iter()
+                .map(|o| o.store_path())
+                .collect::<Vec<_>>(),
+            [&leaf, &text, &drv]
+        );
+    }
+
+    #[test]
     fn topo_sort_puts_references_first() {
         let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a";
         let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-b";
@@ -924,17 +1028,20 @@ mod tests {
 
     #[test]
     fn required_features_come_from_the_env_or_structured_attrs() {
-        let mut drv = Derivation {
-            name: "x".into(),
-            platform: "x86_64-linux".into(),
-            ..Derivation::default()
+        let mut drv = Derivation::default();
+        drv.outputs.insert("out".into(), DerivationOutput::Deferred);
+        let want_features = |drv| {
+            let path = StorePath::from_base_name("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x.drv").unwrap();
+            Job::new(path, drv, BTreeSet::new(), Limits::default())
+                .want()
+                .required_features
         };
-        drv.env_set("requiredSystemFeatures", "kvm big-parallel".into());
-        assert_eq!(
-            required_system_features(&drv),
-            vec!["big-parallel".to_string(), "kvm".to_string()]
-        );
-        drv.structured_attrs = Some(r#"{"requiredSystemFeatures":["kvm"]}"#.into());
-        assert_eq!(required_system_features(&drv), vec!["kvm".to_string()]);
+        drv.env_set("requiredSystemFeatures", b"kvm big-parallel kvm".to_vec());
+        assert_eq!(want_features(drv.clone()), ["big-parallel", "kvm"]);
+        let json = r#"{"requiredSystemFeatures":["kvm"]}"#;
+        drv.structured_attrs = Some(json.into());
+        assert_eq!(want_features(drv.clone()), ["kvm"]);
+        drv.structured_attrs = Some("{".into());
+        assert!(want_features(drv).is_empty());
     }
 }

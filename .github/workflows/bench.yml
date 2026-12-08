@@ -1,0 +1,107 @@
+name: bench
+
+on:
+  pull_request:
+  schedule:
+    - cron: "27 4 * * 1"
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: bench-${{ github.event.pull_request.number || github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(github.event_name == 'schedule' && '["ramdisk"]' || '["eval","outpaths"]') }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            extra-substituters = https://cache.numtide.com
+            extra-trusted-public-keys = niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=
+      - uses: Mic92/hestia@v3
+        continue-on-error: true
+        with:
+          read-only: true
+      - name: Build the base with the candidate's locked inputs
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          BASE=${BASE:-$(git rev-list -1 --first-parent --before="1 week ago" HEAD)}
+          nix build "git+file://$PWD?rev=$BASE#default" -o result-base --inputs-from . \
+            --override-input nixpkgs flake:nixpkgs --override-input crane flake:crane
+      - run: nix build .#bench-compare -o result-compare
+      - if: github.event_name == 'pull_request'
+        run: sudo sysctl kernel.perf_event_paranoid=2
+      - name: Compare
+        shell: bash
+        env:
+          SUITE: ${{ matrix.suite }}
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          # read at run time: a run started again sees a label set after the push
+          allow=()
+          if [[ -n $PR ]] && gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels" --jq '.[].name' | grep -qx output-change; then
+            allow=(--allow-output-change)
+          fi
+          {
+            echo "Runner: $RUNNER_NAME ($RUNNER_ARCH, $(nproc) CPUs, image ${ImageVersion:-unknown})"
+            echo
+            result-compare/bin/iets-bench-compare result-base/bin/iets "--$SUITE" "${allow[@]}"
+          } | tee summary.md
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: bench-${{ matrix.suite }}
+          overwrite: true
+          path: |
+            summary.md
+            ab.json
+            target/gungraun
+
+  ab:
+    needs: measure
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: bench-*
+          path: results
+      - name: Collect measurements
+        shell: bash
+        env:
+          MEASURE: ${{ needs.measure.result }}
+        run: |
+          shopt -s globstar
+          cat results/**/summary.md >> "$GITHUB_STEP_SUMMARY"
+          shopt -s nullglob
+          profiles=(results/**/target)
+          if (( ${#profiles[@]} )); then mv "${profiles[@]}" .; fi
+          records=(results/**/ab.json)
+          if (( ${#records[@]} )); then jq -es 'add' "${records[@]}" > ab.json; fi
+          test "$MEASURE" = success
+          test -d target/gungraun
+          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then test "${#records[@]}" = 2; fi
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ab
+          overwrite: true
+          if-no-files-found: error
+          path: |
+            ab.json
+            target/gungraun

@@ -15,7 +15,8 @@ use crate::error::{Error, Result};
 use crate::eval::Evaluator;
 use crate::print;
 use crate::remote::plan::{load_drv, walk};
-use crate::store::drv::{Derivation, DerivationOutput};
+use crate::store::drv::{Derivation, DerivationOutput, InputNode};
+use crate::store::json::document_of;
 use crate::store::path::{IngestionMethod, StorePath};
 use crate::syntax::symbol::FxHashMap;
 
@@ -88,7 +89,7 @@ fn write_json(out: &mut Vec<u8>, v: &Value, indent: Option<usize>) {
                 if let Some(d) = inner {
                     newline(out, d);
                 }
-                out.extend_from_slice(&serde_json::to_vec(k).unwrap_or_default());
+                serde_json::to_writer(&mut *out, k).expect("writing JSON to a Vec");
                 out.push(b':');
                 if indent.is_some() {
                     out.push(b' ');
@@ -100,7 +101,7 @@ fn write_json(out: &mut Vec<u8>, v: &Value, indent: Option<usize>) {
             }
             out.push(b'}');
         }
-        _ => out.extend_from_slice(&serde_json::to_vec(v).unwrap_or_default()),
+        _ => serde_json::to_writer(out, v).expect("writing JSON to a Vec"),
     }
 }
 
@@ -168,7 +169,7 @@ fn derivation(drv: &Derivation) -> Result<Value> {
     if let Some(json) = &drv.structured_attrs {
         // nix parses `__json` out of the env and dumps the parsed value, so a
         // non-canonical text is renormalised rather than passed through.
-        let parsed = serde_json::from_str(json).map_err(|e| {
+        let parsed = serde_json::from_str(document_of(json)).map_err(|e| {
             Error::Store(format!(
                 "derivation '{}' has unparsable structured attrs: {e}",
                 drv.name
@@ -187,7 +188,7 @@ fn inputs(drv: &Derivation) -> Value {
         "drvs".into(),
         Value::Object(
             (drv.input_drvs.iter())
-                .map(|(p, node)| (p.base_name().to_string(), input_drv(&node.outputs)))
+                .map(|(p, node)| (p.base_name().to_string(), input_drv(node)))
                 .collect(),
         ),
     );
@@ -195,14 +196,26 @@ fn inputs(drv: &Derivation) -> Value {
     Value::Object(o)
 }
 
-/// One `inputDrvs` entry. `dynamicOutputs` is always empty: iets refuses a
-/// dynamic-derivation input when it parses the ATerm.
-fn input_drv(outputs: &BTreeSet<String>) -> Value {
+/// A node in the input derivation's output tree.
+fn input_drv(node: &InputNode) -> Value {
     let mut o = Map::new();
-    o.insert("dynamicOutputs".into(), Value::Object(Map::new()));
+    o.insert(
+        "dynamicOutputs".into(),
+        Value::Object(
+            node.children
+                .iter()
+                .map(|(name, child)| (name.clone(), input_drv(child)))
+                .collect(),
+        ),
+    );
     o.insert(
         "outputs".into(),
-        Value::Array(outputs.iter().map(|s| Value::from(s.as_str())).collect()),
+        Value::Array(
+            node.outputs
+                .iter()
+                .map(|s| Value::from(s.as_str()))
+                .collect(),
+        ),
     );
     Value::Object(o)
 }
@@ -251,15 +264,43 @@ fn paths(v: &BTreeSet<StorePath>) -> Value {
 }
 
 /// Each pair is one `.drv` and what `nix derivation show` printed for it,
-/// captured from `nix (Nix) 2.34.8` on a case built for it.
+/// captured from `nix (Nix) 2.36.0` on a case built for it.
 #[cfg(test)]
 mod tests {
     use super::*;
     use rstest::rstest;
+    use std::collections::BTreeMap;
 
     fn json_of(aterm: &str, name: &str) -> String {
         let drv = Derivation::parse(aterm.as_bytes(), name).unwrap();
         derivation(&drv).unwrap().to_string()
+    }
+
+    #[test]
+    fn dynamic_inputs_preserve_every_layer_and_static_outputs() {
+        let leaf = InputNode::of(BTreeSet::from(["bin".into(), "dev".into()]));
+        let nested = InputNode {
+            outputs: BTreeSet::from(["log".into()]),
+            children: BTreeMap::from([("drv".into(), leaf)]),
+        };
+        let root = InputNode {
+            outputs: BTreeSet::from(["out".into()]),
+            children: BTreeMap::from([("generated".into(), nested)]),
+        };
+        assert_eq!(
+            input_drv(&root),
+            serde_json::json!({
+                "outputs": ["out"],
+                "dynamicOutputs": {
+                    "generated": {
+                        "outputs": ["log"],
+                        "dynamicOutputs": {
+                            "drv": {"outputs": ["bin", "dev"], "dynamicOutputs": {}}
+                        }
+                    }
+                }
+            })
+        );
     }
 
     #[rstest]
@@ -292,7 +333,7 @@ mod tests {
         );
     }
 
-    /// The forms `nix (Nix) 2.34.8` printed for the same values.
+    /// The forms `nix (Nix) 2.36.0` printed for the same values.
     #[test]
     fn floats_take_nlohmanns_form() {
         let v: Value = serde_json::from_str(

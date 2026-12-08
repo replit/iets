@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str;
 
-use super::{Argv, Common, eval_config, fallback, local, nix};
+use super::{Argv, Common, building, eval_config, fallback, local, nix};
 use crate::api::build::{self, Dispatch, Options, Plan, Root, Style, Transport};
 use crate::api::flake::{self, FlakeRef};
 use crate::api::installable::{self, Prefixes, Want};
@@ -96,9 +96,8 @@ pub fn main(argv: &[String], rest: &[String]) -> i32 {
     let mut a = EvalArgs::new();
     a.input = Some(Input::Flake(".".into()));
     a.attr = Some(attr.clone());
-    a.includes = f.c.flags.includes.clone();
     a.pure = f.c.flags.pure;
-    let ec = eval_config(&f.c, &cfg);
+    let ec = building(eval_config(&f.c, &cfg), &transport, &options);
     let run = Run::on(ec).cached(&a, "fmt");
 
     if let Some(hit) = run.hit_result().as_deref().and_then(Built::decode)
@@ -154,7 +153,8 @@ fn usable(hit: &Built) -> bool {
 /// daemon will not take one, the formatter still runs, so this warns.
 fn keep(link: Option<&Path>, out_path: &str) {
     let Some(l) = link else { return };
-    let done = link_dir(l).and_then(|()| devenv::ensure_gc_root(&local(), l, out_path, None));
+    let done =
+        link_dir(l).and_then(|()| devenv::ensure_gc_root(&local(), l, out_path, None, false));
     match done {
         Ok(()) => cachefs::touch_link(l),
         Err(e) => log::line(&format!(

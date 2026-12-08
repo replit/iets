@@ -41,7 +41,7 @@ const fn in_repo(quadrant: &'static str, topic: &'static str, about: &'static st
 }
 
 /// Every page, embedded ones first.
-pub const PAGES: &[Page] = &[
+pub static PAGES: &[Page] = &[
     embedded(
         "commands",
         "every command, its flags and its exit codes",
@@ -104,7 +104,7 @@ pub const PAGES: &[Page] = &[
     ),
     embedded(
         "divergences",
-        "where iets differs from Nix 2.34.8",
+        "where iets differs from Nix 2.36.0",
         include_str!("../../docs/reference/divergences.md"),
     ),
     embedded(

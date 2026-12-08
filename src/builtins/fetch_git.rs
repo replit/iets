@@ -72,41 +72,12 @@ pub fn fetch_git(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
     if ev.pure() {
         check_locked(&args, &fixed, pos)?;
     }
-    let root = workdir_root(&fixed);
-    // a local repository is a source on this machine: a pure evaluation
-    // reads one only where it may read
-    // (docs/explanation/pure-eval-and-local-sources.md)
-    let root = match root {
-        Some(r) if ev.pure() => {
-            let dir = store_hooks::local_dir(ev, r.as_bytes(), pos)?;
-            Some(dir.to_string_lossy().into_owned())
-        }
-        root => root,
-    };
     let shown = input_string(&args, &fixed).unwrap_or(url.clone());
-    if submodules && bool_attr(&args, "exportIgnore") == Some(true) {
-        bail!(
-            ErrorKind::Unsupported,
-            pos,
-            "exportIgnore and submodules are not supported together yet"
-        );
-    }
-    let url = fixed;
-    let unpinned = !args.contains_key("rev") && !args.contains_key("ref");
-    let workdir = root
-        .as_deref()
-        .map(Path::new)
-        .filter(|r| r.join(".git").exists());
-    let mut tree = match workdir {
-        Some(root) if unpinned => {
-            let tree = from_workdir(ev, &args, root, pos)?;
-            let rev = str_attr(&tree.attrs, "rev").filter(|r| *r != NULL_REV);
-            verify(&args, rev.map(|r| (root, r)), &shown, pos)?;
-            tree
-        }
-        _ => from_commit(ev, &args, &url, workdir, pos)?,
-    };
+    let mut tree = tree(ev, &args, &fixed, &shown, pos)?;
     // fetchTree.cc:emitTreeAttrs with `emptyRevFallback`
+    tree.attrs
+        .entry("rev".into())
+        .or_insert_with(|| AttrVal::Str(NULL_REV.into()));
     if tree.counter.is_none() {
         tree.attrs
             .entry("revCount".into())
@@ -114,6 +85,60 @@ pub fn fetch_git(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
     }
     check_nar_hash(&args, &tree, &shown, pos)?;
     emit_tree_attrs(ev, &tree, None, pos)
+}
+
+/// A `git` input that `fetchTree` got without a `narHash`. The set form of
+/// `fetchTree` fetches `shallow` unless told otherwise (fetchTree.cc).
+pub(crate) fn unhashed(
+    ev: &mut Evaluator,
+    mut args: Attrs,
+    shallow: bool,
+    pos: Pos,
+) -> EvalResult<Tree> {
+    let Some(url) = str_attr(&args, "url").map(String::from) else {
+        bail!(ErrorKind::Eval, pos, "input attribute 'url' is missing");
+    };
+    let fixed = flakeref::fix_git_url(&url).map_err(|e| eval_error(e, pos))?;
+    args.remove("type");
+    check_attrs(&args, pos)?;
+    if shallow {
+        args.entry("shallow".into()).or_insert(AttrVal::Bool(true));
+    }
+    let shown = input_string(&args, &fixed).unwrap_or(url);
+    tree(ev, &args, &fixed, &shown, pos)
+}
+
+/// git.cc:getAccessor reads an unpinned local checkout from the working tree.
+pub(crate) fn tree(
+    ev: &mut Evaluator,
+    args: &Attrs,
+    url: &str,
+    shown: &str,
+    pos: Pos,
+) -> EvalResult<Tree> {
+    let root = local_git_path(url)
+        .filter(|p| p.starts_with('/'))
+        .map(|p| store_hooks::local_dir(ev, p.as_bytes(), pos))
+        .transpose()?;
+    if bool_attr(args, "submodules") == Some(true) && bool_attr(args, "exportIgnore") == Some(true)
+    {
+        bail!(
+            ErrorKind::Unsupported,
+            pos,
+            "exportIgnore and submodules are not supported together yet"
+        );
+    }
+    let unpinned = !args.contains_key("rev") && !args.contains_key("ref");
+    let workdir = root.as_deref().filter(|r| r.join(".git").exists());
+    match workdir {
+        Some(root) if unpinned => {
+            let tree = from_workdir(ev, args, root, pos)?;
+            let rev = str_attr(&tree.attrs, "rev").filter(|r| *r != NULL_REV);
+            verify(args, rev.map(|r| (root, r)), shown, pos)?;
+            Ok(tree)
+        }
+        _ => from_commit(ev, args, url, workdir, pos),
+    }
 }
 
 /// git.cc:getPublicKeys. `publicKeys` is the JSON of a list of keys, and
@@ -188,7 +213,12 @@ fn call_attrs(ev: &mut Evaluator, arg: Word, pos: Pos) -> EvalResult<Attrs> {
         bail!(ErrorKind::Eval, pos, "unexpected argument 'type'");
     }
     let attrs = input_attrs(ev, a, "fetchGit", pos)?;
-    // fetchers.cc:Input::fromAttrs, then git.cc:inputFromAttrs
+    check_attrs(&attrs, pos)?;
+    Ok(attrs)
+}
+
+/// fetchers.cc:Input::fromAttrs, then git.cc:inputFromAttrs.
+fn check_attrs(attrs: &Attrs, pos: Pos) -> EvalResult<()> {
     if let Some(k) = attrs.keys().find(|k| !ALLOWED.contains(&k.as_str())) {
         bail!(
             ErrorKind::Eval,
@@ -207,7 +237,18 @@ fn call_attrs(ev: &mut Evaluator, arg: Word, pos: Pos) -> EvalResult<Attrs> {
             "input attribute '{k}' is not a Boolean"
         );
     }
-    Ok(attrs)
+    // a key of another type would turn verification off without a word
+    if attrs
+        .get("publicKey")
+        .is_some_and(|v| !matches!(v, AttrVal::Str(_)))
+    {
+        bail!(
+            ErrorKind::Eval,
+            pos,
+            "input attribute 'publicKey' is not a string"
+        );
+    }
+    Ok(())
 }
 
 /// fetchers.cc:Input::to_string of the input `args` make.
@@ -246,10 +287,14 @@ fn check_locked(args: &Attrs, url: &str, pos: Pos) -> EvalResult<()> {
     )
 }
 
-/// git.cc:getRepoInfo: the path of a `file:` URL, when it is absolute. It
-/// is a working tree when it has a `.git`; any other is a repository.
-fn workdir_root(url: &str) -> Option<String> {
-    flakeref::file_url_path(url).filter(|p| p.starts_with('/'))
+/// git.cc:getRepoInfo: the local path of a Git input, if it has one.
+pub(crate) fn local_git_path(url: &str) -> Option<String> {
+    let url = url.strip_prefix("git+").unwrap_or(url);
+    if url.starts_with('/') {
+        Some(url.to_string())
+    } else {
+        flakeref::file_url_path(url)
+    }
 }
 
 /// git.cc:getAccessorFromWorkdir, with fetchTree.cc:emitTreeAttrs'
@@ -268,15 +313,18 @@ fn from_workdir(ev: &mut Evaluator, args: &Attrs, root: &Path, pos: Pos) -> Eval
         tree.counter = Some((git, root.to_path_buf()));
     }
     if dirty {
-        log::line(&format!("warning: Git tree '{}' is dirty", root.display()));
+        log::evaluation_message(&format!("warning: Git tree '{}' is dirty", root.display()));
     }
     if shallow {
         tree.counter = None;
     }
     let a = &mut tree.attrs;
     a.insert("submodules".into(), AttrVal::Bool(submodules));
-    a.entry("rev".into())
-        .or_insert_with(|| AttrVal::Str(NULL_REV.into()));
+    // a clean repository without a commit
+    if !dirty {
+        a.entry("rev".into())
+            .or_insert_with(|| AttrVal::Str(NULL_REV.into()));
+    }
     Ok(tree)
 }
 
@@ -368,16 +416,19 @@ fn is_rev(r: &str) -> bool {
     r.len() == 40 && r != NULL_REV && r.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// A plain branch or tag name. It cannot start with `-`, so git never reads
-/// it as an option.
+/// A branch or tag name by the rules of `git check-ref-format`. It cannot
+/// start with `-`, so git never reads it as an option.
 fn is_ref_name(r: &str) -> bool {
-    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b'+');
+    let bad = |b: u8| b <= b' ' || b == 0x7f || b"~^:?*[\\".contains(&b);
     !r.is_empty()
-        && !r.starts_with(['-', '/', '.'])
-        && !r.ends_with(['/', '.'])
+        && r != "@"
+        && !r.starts_with('-')
+        && !r.ends_with('.')
         && !r.contains("..")
-        && !r.contains("//")
-        && r.bytes().all(plain)
+        && !r.contains("@{")
+        && !r.bytes().any(bad)
+        && r.split('/')
+            .all(|c| !c.is_empty() && !c.starts_with('.') && !c.ends_with(".lock"))
 }
 
 #[cfg(test)]
@@ -396,14 +447,28 @@ mod tests {
 
     #[rstest]
     fn a_plain_ref_name_is_read_by_iets(
-        #[values("main", "HEAD", "v1.0", "refs/tags/v1", "a_b+c")] r: &str,
+        #[values(
+            "main",
+            "HEAD",
+            "v1.0",
+            "refs/tags/v1",
+            "a_b+c",
+            "release@2026",
+            "a=b",
+            "a@b{c}"
+        )]
+        r: &str,
     ) {
         assert!(is_ref_name(r));
     }
 
     #[rstest]
     fn a_ref_name_git_would_refuse_is_not(
-        #[values("", "-x", "/a", "a/", "a..b", "a//b", "a b", "a~1", "a^", "x.", ".x")] r: &str,
+        #[values(
+            "", "-x", "/a", "a/", "a..b", "a//b", "a b", "a~1", "a^", "x.", ".x", "a/.b", "@",
+            "a@{1}", "a.lock", "a.lock/b", "a:b", "a?", "a*", "a[", "a\\b", "a\tb"
+        )]
+        r: &str,
     ) {
         assert!(!is_ref_name(r));
     }
@@ -412,13 +477,10 @@ mod tests {
     #[case("/r/a b", Some("/r/a b"))]
     #[case("file:///r/x", Some("/r/x"))]
     #[case("git+file:///r/x", Some("/r/x"))]
-    #[case("rel/x", None)]
+    #[case("rel/x", Some("rel/x"))]
     #[case("https://x.org/a.git", None)]
-    fn a_working_tree_is_a_file_url_of_an_absolute_path(
-        #[case] url: &str,
-        #[case] root: Option<&str>,
-    ) {
+    fn a_local_git_url_names_its_path(#[case] url: &str, #[case] root: Option<&str>) {
         let fixed = flakeref::fix_git_url(url).unwrap();
-        assert_eq!(workdir_root(&fixed).as_deref(), root);
+        assert_eq!(local_git_path(&fixed).as_deref(), root);
     }
 }

@@ -4,9 +4,15 @@
 mod hermetic;
 
 use hermetic::{Iets, bin, stderr, stdout};
+use iets::store::hash::{HashAlgo, hash_bytes};
 
+use iets::sys::path_to_internal;
 use rstest::rstest;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::Path;
+#[cfg(unix)]
+use std::process::Stdio;
 use std::process::{Command, Output};
 use std::{env, fs};
 use tempfile::tempdir;
@@ -20,6 +26,94 @@ fn run_complete(mut c: Command, words: &[&str]) -> String {
     assert_eq!(o.status.code(), Some(0), "{words:?}: {}", stderr(&o));
     assert!(o.stderr.is_empty(), "{words:?}: {}", stderr(&o));
     String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+#[rstest]
+#[case("1", "0")]
+#[case("8", "0")]
+#[case("2", "4096")]
+fn eval_jobs_reports_each_derivation_definition(
+    bin: Iets,
+    #[case] workers: &str,
+    #[case] memory: &str,
+) {
+    let d = tempdir().unwrap();
+    let file = d.path().join("jobs.nix");
+    let store = d.path().join("store");
+    fs::create_dir(&store).unwrap();
+    let store_dir = String::from_utf8(path_to_internal(&store)).unwrap();
+    fs::write(
+        &file,
+        concat!(
+            "let\n",
+            "  left = derivation { name = \"same\"; system = \"x\"; builder = \"/bin/sh\"; };\n",
+            "  right = derivation { name = \"same\"; system = \"x\"; builder = \"/bin/sh\"; };\n",
+            "in { a = left; b = right; c = left;\n",
+            "  d = left // { drvPath = { outPath = left.drvPath; }; };\n",
+            "  e = right // { drvPath = { __toString = _: builtins.trace \"coercing e\" right.drvPath; }; };\n",
+            "  f = left // { drvPath = builtins.unsafeDiscardStringContext left.drvPath; };\n",
+            "  g = import left.drvPath; }\n",
+        ),
+    )
+    .unwrap();
+    let seed = bin
+        .cmd()
+        .env("NIX_STORE_DIR", &store_dir)
+        .args(["eval", "--impure", "--no-cache", "--dump-drvs"])
+        .arg(&store)
+        .args(["-A", "a.drvPath"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(seed.status.success(), "{}", stderr(&seed));
+    let o = bin
+        .cmd()
+        .env("NIX_STORE_DIR", &store_dir)
+        .args([
+            "eval-jobs",
+            "--quiet",
+            "--no-tracing-cache",
+            "--max-memory-size",
+            memory,
+            "--impure",
+            "--no-instantiate",
+            "--provenance",
+            "--workers",
+            workers,
+        ])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stderr(&o).matches("trace: coercing e").count(), 1);
+    let mut rows: Vec<serde_json::Value> = stdout(&o)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    rows.sort_by(|a, b| a["attr"].as_str().cmp(&b["attr"].as_str()));
+    assert_eq!(rows.len(), 7);
+    for (row, attr) in rows[5..].iter().zip(["f", "g"]) {
+        assert_eq!(row["attr"], attr);
+        assert_eq!(row["drvPath"], rows[0]["drvPath"]);
+        assert!(row.get("pos").is_none());
+    }
+    for (row, (attr, line, col)) in rows.iter().zip([
+        ("a", 2, 23),
+        ("b", 3, 24),
+        ("c", 2, 23),
+        ("d", 2, 23),
+        ("e", 3, 24),
+    ]) {
+        assert_eq!(row["attr"], attr);
+        assert_eq!(row["drvPath"], rows[0]["drvPath"]);
+        assert_eq!(
+            row["pos"],
+            format!(
+                "{}:{line}:{col}",
+                String::from_utf8(path_to_internal(&file)).unwrap()
+            )
+        );
+    }
 }
 
 #[rstest]
@@ -374,6 +468,27 @@ fn build_cache_ignores_installable_order(bin: Iets) {
     assert!(second.contains("eval: skipped"), "{second}");
 }
 
+/// macOS starts a worker under the classic name of its collector.
+#[cfg(unix)]
+#[rstest]
+fn a_worker_ignores_the_classic_name_it_was_started_as(bin: Iets) {
+    let o = bin
+        .cmd()
+        .arg0("nix-eval-jobs")
+        .args([
+            "eval-jobs",
+            "--worker",
+            "--",
+            "--no-instantiate",
+            "-E",
+            "{ }",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run iets");
+    assert!(o.status.success(), "{}", stderr(&o));
+}
+
 #[rstest]
 fn eval_json_forces_without_strict(bin: Iets) {
     let o = run(&bin, &["eval", "--json", "--expr", "{ a = [ (1 + 1) ]; }"]);
@@ -478,4 +593,210 @@ fn eval_prints_every_attr(bin: Iets) {
     let o = run(&bin, &["eval", "-E", e, "-A", "a", "-A", "c", "-A", "b"]);
     assert!(!o.status.success());
     assert_eq!(o.stdout, "1\n".as_bytes());
+}
+
+#[rstest]
+fn conditional_set_calls_use_the_actual_helper_and_keys(bin: Iets) {
+    let src = r#"let
+      optional = c: a: if c then a else {};
+      different = c: a: if c then { value = 9; } else a;
+      keys = builtins.mapAttrs (_: _: throw "membership forced a member")
+        (builtins.fromJSON ''{"present":1}'');
+    in builtins.seq (keys ? prepare) [
+      (optional (keys ? present) { value = 4; }).value
+      (builtins.attrNames (optional (keys ? missing) { value = throw "unused"; }))
+      (different (keys ? present) { value = 6; }).value
+    ]"#;
+    let o = run(&bin, &["eval", "--no-cache", "--json", "-E", src]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "[4,[],9]");
+}
+
+#[rstest]
+fn conditional_set_calls_preserve_local_demand(bin: Iets, #[values("1", "8")] workers: &str) {
+    // Forcing the field through an alias leaves the local holding a boxed value.
+    let src = r#"let
+      optional = c: value: if c then value else {};
+      run = keys:
+        let alias = { field = keys; };
+        in builtins.seq alias.field (
+          builtins.seq (optional (keys ? wanted) { ok = 1; })
+            (builtins.trace { probe = keys; } true));
+    in run (builtins.mapAttrs (_: _: 1) { wanted = 1; })"#;
+    let run_expr = |expr: &str| {
+        run(
+            &bin,
+            &["eval", "--no-cache", "--workers", workers, "-E", expr],
+        )
+    };
+    let ordinary = run_expr(&src.replace("else {}", "else builtins.seq null {}"));
+    let optional = run_expr(src);
+    assert!(ordinary.status.success(), "{}", stderr(&ordinary));
+    assert!(optional.status.success(), "{}", stderr(&optional));
+    assert_eq!(stdout(&optional), "true");
+    assert_eq!(stderr(&optional), stderr(&ordinary));
+
+    let src = src.replace(
+        "builtins.trace { probe = keys; } true",
+        "builtins.toString { probe = keys; }",
+    );
+    let ordinary = run_expr(&src.replace("else {}", "else builtins.seq null {}"));
+    let optional = run_expr(&src);
+    let message = |o: &Output| {
+        stderr(o)
+            .lines()
+            .find(|s| s.contains("error:"))
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(optional.status.code(), Some(1));
+    assert_eq!(ordinary.status.code(), Some(1));
+    assert_eq!(message(&optional), message(&ordinary));
+}
+
+#[rstest]
+fn dynamic_selection_preserves_name_and_value_effect_order(
+    bin: Iets,
+    #[values("a", "revCount")] field: &str,
+    #[values("1", "4", "8")] workers: &str,
+) {
+    let src = format!(
+        r#"({{ {field} = builtins.trace "VALUE" {{ b = 42; }}; }}).{field}.${{builtins.trace "NAME" "b"}}"#
+    );
+    let o = run(
+        &bin,
+        &["eval", "--no-cache", "--workers", workers, "-E", &src],
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "42");
+    assert_eq!(stderr(&o), "trace: NAME\ntrace: VALUE\n");
+}
+
+#[rstest]
+fn json_lambda_errors_point_to_the_definition(bin: Iets) {
+    let d = tempdir().unwrap();
+    fs::write(d.path().join("function.nix"), "# definition\n  x: x").unwrap();
+    fs::write(
+        d.path().join("caller.nix"),
+        "let f = import ./function.nix; in { top = f; nested = [ (builtins.seq null f) ]; }",
+    )
+    .unwrap();
+    for attr in ["top", "nested"] {
+        let o = bin
+            .cmd()
+            .current_dir(d.path())
+            .args(["eval", "--json", "-f", "caller.nix", "-A", attr])
+            .output()
+            .unwrap();
+        let err = stderr(&o);
+        assert_eq!(o.status.code(), Some(1), "{err}");
+        let location = err.lines().nth(1).unwrap_or_default();
+        assert!(location.ends_with("function.nix:2:3"), "{err}");
+    }
+}
+
+/// `--strict` names every attribute above a failure, with one worker as
+/// with several.
+#[rstest]
+fn a_strict_error_names_the_attributes_above_it(bin: Iets, #[values("1", "4")] workers: &str) {
+    let expr = r#"{ v = { a = throw "t"; }; }"#;
+    let o = run(
+        &bin,
+        &["eval", "--strict", "--workers", workers, "-E", expr],
+    );
+    let err = stderr(&o);
+    for name in ["a", "v"] {
+        let frame = format!("while evaluating the attribute '{name}'");
+        assert!(err.contains(&frame), "{workers} workers: {err}");
+    }
+}
+
+/// Each list fits; their concatenation does not.
+#[rstest]
+fn a_concatenation_too_long_for_a_list_is_out_of_memory(bin: Iets) {
+    let expr = "let l = builtins.genList (x: x) 65536; in \
+                builtins.length (builtins.concatLists (builtins.genList (_: l) 65536))";
+    let o = run(&bin, &["eval", "-E", expr]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("error: out of memory"),
+        "{}",
+        stderr(&o)
+    );
+}
+
+#[rstest]
+fn workers_receive_stdin_values_verbatim(bin: Iets) {
+    let d = tempdir().unwrap();
+    let input = d.path().join("stdin");
+    let expr = r#"{ x }: let d = derivation { name = builtins.hashString "sha256" x;
+      system = "x"; builder = ":"; }; in { a = d; b = d; }"#;
+    for bytes in [
+        b"--iets-option".to_vec(),
+        b"--max-memory-size".to_vec(),
+        b"a\0z".to_vec(),
+        vec![b'a'; 163840],
+        vec![0xff; 163840],
+    ] {
+        fs::write(&input, &bytes).unwrap();
+        let expected = hash_bytes(HashAlgo::Sha256, &bytes).to_base16();
+        for memory in ["0", "1"] {
+            let out = hermetic::ok(
+                bin.cmd()
+                    .args([
+                        "eval-jobs",
+                        "--workers",
+                        "1",
+                        "--no-instantiate",
+                        "--max-memory-size",
+                        memory,
+                        "--arg-from-stdin",
+                        "x",
+                        "--expr",
+                        expr,
+                    ])
+                    .stdin(fs::File::open(&input).unwrap()),
+            );
+            let rows: Vec<serde_json::Value> = stdout(&out)
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|r| r["name"] == expected));
+            #[cfg(target_os = "linux")]
+            if memory == "1" {
+                assert!(stderr(&out).contains("3 worker processes spawned"));
+            }
+        }
+    }
+}
+
+#[rstest]
+fn framed_worker_keeps_a_global_option_name_as_a_value(bin: Iets) {
+    let d = tempdir().unwrap();
+    let input = d.path().join("stdin");
+    let expr = r#"{ x }: assert x == "--iets-option"; { good = null; }"#;
+    let args = serde_json::json!([
+        "--iets-option",
+        "workers",
+        "1",
+        "--",
+        "--no-instantiate",
+        "--argstr",
+        "x",
+        "--iets-option",
+        "--expr",
+        expr
+    ]);
+    fs::write(&input, format!("{args}\ndo []\nexit\n")).unwrap();
+    let out = hermetic::ok(
+        bin.cmd()
+            .args(["eval-jobs", "--worker", "--worker-args-from-pipe"])
+            .stdin(fs::File::open(&input).unwrap()),
+    );
+    assert!(
+        stdout(&out)
+            .lines()
+            .any(|line| line.contains(r#""attrs":["good"]"#))
+    );
 }

@@ -2,10 +2,9 @@
 //! handshake. Evaluator-agnostic: the `Driver` supplies the per-fiber
 //! payload and runs tasks.
 
-use std::collections::HashMap;
 use std::ops::Deref;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::{Mutex, OnceLock};
 use std::thread::{self, Builder, JoinHandle};
 use std::time::{Duration, Instant};
 use std::{hint, process, ptr};
@@ -92,9 +91,7 @@ pub struct Task {
 }
 
 impl Task {
-    /// 8 bits of kind, the whole 32 of start, 16 of len. A container holds
-    /// at most `u32::MAX` cells and a range is at most one batch, so
-    /// nothing is dropped.
+    /// 8 bits of kind, 32 of start, 16 of len. The caller checks the length.
     #[inline]
     fn pack(self) -> (u64, u64) {
         debug_assert!(self.len <= LEN_MAX);
@@ -185,6 +182,8 @@ pub struct Runtime {
     /// never one per push).
     spinners: Padded<AtomicUsize>,
     sleepers: Padded<AtomicUsize>,
+    /// Counts the times a worker has left `park`.
+    departures: Padded<AtomicUsize>,
     /// Wake a sleeper for every queued task. For drivers whose fibers
     /// busy-wait on a queued peer instead of parking (tests).
     eager_wakes: AtomicBool,
@@ -197,9 +196,8 @@ pub struct Runtime {
     next_id: AtomicU32,
     all: Mutex<Vec<*mut Slot>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
-    /// Effects held back by `force::defer`, by thunk address. Per runtime,
-    /// so a run that ends drops the effects nothing took.
-    pub(crate) pending: Mutex<HashMap<u64, Vec<force::Effect>>>,
+    /// Only this runtime can take the callbacks its own helpers parked.
+    pub(crate) callbacks: OnceLock<force::Callbacks>,
     driver: Box<dyn Driver>,
     stack_size: usize,
     tune: Tuning,
@@ -215,6 +213,9 @@ pub struct Runtime {
     pub stat_main_parks: AtomicUsize,
     /// Nanoseconds the main fiber spent parked.
     pub stat_main_wait_ns: AtomicUsize,
+    pub(super) timeline_start: Option<Instant>,
+    pub(super) main_pos: AtomicU32,
+    pub(super) effect_bails: AtomicUsize,
     pub stat_fiber_parks: AtomicUsize,
 }
 
@@ -251,6 +252,7 @@ impl Runtime {
             wstat: (0..n).map(|_| WorkerStat::default()).collect(),
             spinners: Padded(AtomicUsize::new(0)),
             sleepers: Padded(AtomicUsize::new(0)),
+            departures: Padded(AtomicUsize::new(0)),
             eager_wakes: AtomicBool::new(false),
             epoch: Padded(AtomicU32::new(0)),
             shutdown: AtomicBool::new(false),
@@ -259,7 +261,7 @@ impl Runtime {
             next_id: AtomicU32::new(1),
             all: Mutex::new(Vec::new()),
             threads: Mutex::new(Vec::new()),
-            pending: Mutex::new(HashMap::new()),
+            callbacks: Default::default(),
             driver,
             stack_size,
             tune: Tuning::read(n),
@@ -270,6 +272,9 @@ impl Runtime {
             stat_parks: AtomicUsize::new(0),
             stat_main_parks: AtomicUsize::new(0),
             stat_main_wait_ns: AtomicUsize::new(0),
+            timeline_start: (Session::current().settings().par_stats >= 2).then(Instant::now),
+            main_pos: AtomicU32::new(0),
+            effect_bails: AtomicUsize::new(0),
             stat_fiber_parks: AtomicUsize::new(0),
         }));
         let mut threads = rt.threads.lock().unwrap();
@@ -294,15 +299,13 @@ impl Runtime {
     /// other work while it is parked. Returns when `entry` has returned.
     /// Fails only when the main fiber's own stack cannot be reserved.
     fn run_main(&'static self, user: *mut (), entry: MainEntry) -> Result<(), fiber::StackError> {
-        if Session::current().settings().par_stats >= 2 {
-            force::SAMPLE_POS.store(true, Ordering::Relaxed);
-            let _ = force::START.set(Instant::now());
-            self.spawn_timeline();
+        if let Some(start) = self.timeline_start {
+            self.spawn_timeline(start);
         }
         fiber::install_overflow_handler();
         let mut w = Worker::new(0);
         // the demand path keeps the stack it has at one worker
-        let slot = match self.new_slot_sized(user, fiber::MAIN_STACK) {
+        let slot = match self.new_slot(fiber::MAIN_STACK, || user) {
             Ok(s) => s,
             Err(e) => {
                 self.driver.drop_user(user);
@@ -352,7 +355,6 @@ impl Runtime {
                 self.driver.drop_user(slot.user);
             }
         }
-        self.pending.lock().unwrap().clear();
         parked
     }
 
@@ -443,18 +445,22 @@ impl Runtime {
         }
     }
 
-    fn new_slot(&self, user: *mut ()) -> Result<*mut Slot, fiber::StackError> {
-        self.new_slot_sized(user, self.stack_size)
+    fn new_helper_slot(&self) -> Result<*mut Slot, fiber::StackError> {
+        self.new_slot(self.stack_size, || self.driver.new_user(self))
     }
 
-    fn new_slot_sized(&self, user: *mut (), stack: usize) -> Result<*mut Slot, fiber::StackError> {
+    fn new_slot(
+        &self,
+        stack: usize,
+        user: impl FnOnce() -> *mut (),
+    ) -> Result<*mut Slot, fiber::StackError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let slot = Box::into_raw(Box::new(Slot {
             fiber: Fiber::new(stack, slot_entry, ptr::null_mut())?,
             id,
             cancel: AtomicBool::new(false),
             is_main: false,
-            user,
+            user: user(),
             task: Task {
                 kind: 0,
                 obj: Word::EMPTY,
@@ -480,8 +486,7 @@ impl Runtime {
 
     fn prewarm(&self, w: &mut Worker) {
         for _ in 0..PREWARM {
-            let user = self.driver.new_user(self);
-            match self.new_slot(user) {
+            match self.new_helper_slot() {
                 Ok(s) => w.pool.push(s),
                 Err(e) => return self.report_no_stack(&e),
             }
@@ -495,8 +500,7 @@ impl Runtime {
                 if self.stack_failed.load(Ordering::Relaxed) {
                     return;
                 }
-                let user = self.driver.new_user(self);
-                match self.new_slot(user) {
+                match self.new_helper_slot() {
                     Ok(s) => s,
                     Err(e) => return self.report_no_stack(&e),
                 }
@@ -590,7 +594,8 @@ impl Runtime {
     fn push_ready(&self, w: &mut Worker, slot: *mut Slot) {
         self.pending_ready.0.fetch_add(1, Ordering::SeqCst);
         if !self.lanes[w.idx].ready.push(slot as u64, 0) {
-            self.overflow.lock().unwrap().push(slot);
+            let mut overflow = self.overflow.lock().unwrap();
+            overflow.push(slot);
             self.overflow_len.0.fetch_add(1, Ordering::Release);
         }
         self.notify();
@@ -633,13 +638,18 @@ impl Runtime {
     }
 
     /// Owner push from the worker currently running the caller.
+    /// Returns false if the lane is full or the task length exceeds 65,535.
     pub fn submit_urgent(&self, w: &Worker, t: Task) -> bool {
+        if t.len > LEN_MAX {
+            return false;
+        }
         let (a, b) = t.pack();
+        self.pending_tasks.0.fetch_add(1, Ordering::SeqCst);
         if self.lanes[w.idx].urgent.push(a, b) {
-            self.pending_tasks.0.fetch_add(1, Ordering::SeqCst);
             self.notify();
             true
         } else {
+            self.pending_tasks.0.fetch_sub(1, Ordering::SeqCst);
             false
         }
     }
@@ -734,21 +744,30 @@ impl Runtime {
         w.parks += 1;
         self.stat_parks.fetch_add(1, Ordering::Relaxed);
         self.trim_pool(w);
-        let s = self.sleepers.0.fetch_add(1, Ordering::SeqCst) + 1;
+        self.sleepers.0.fetch_add(1, Ordering::SeqCst);
         let e = self.epoch.0.load(Ordering::Acquire);
-        if done() || self.has_work() {
-            self.sleepers.0.fetch_sub(1, Ordering::SeqCst);
-            return;
+        if !done() && !self.has_work() {
+            if self.all_idle() {
+                // Everyone is asleep and main is not finished: every fiber is
+                // parked on another parked fiber. Break the cycle.
+                self.resolve_deadlock(w);
+            } else {
+                sys::futex_wait(&self.epoch.0, e);
+            }
         }
-        if s == self.n && !self.main_done.load(Ordering::Acquire) {
-            // Everyone is asleep and main is not finished: every fiber is
-            // parked on another parked fiber. Break the cycle.
-            self.resolve_deadlock(w);
-            self.sleepers.0.fetch_sub(1, Ordering::SeqCst);
-            return;
-        }
-        sys::futex_wait(&self.epoch.0, e);
+        // in this order: see `all_idle`
         self.sleepers.0.fetch_sub(1, Ordering::SeqCst);
+        self.departures.0.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Every worker is in `park` and nothing is queued. A worker that left
+    /// to take work moved `departures` first.
+    fn all_idle(&self) -> bool {
+        let left = self.departures.0.load(Ordering::SeqCst);
+        self.sleepers.0.load(Ordering::SeqCst) == self.n
+            && !self.has_work()
+            && !self.main_done.load(Ordering::Acquire)
+            && self.departures.0.load(Ordering::SeqCst) == left
     }
 
     fn resolve_deadlock(&self, w: &mut Worker) {
@@ -769,7 +788,7 @@ impl Runtime {
         }
         drop(all);
         if woken == 0 {
-            if self.has_work() {
+            if !self.all_idle() {
                 return;
             }
             errln!("iets: internal error: all workers idle with the main fiber parked");
@@ -832,9 +851,8 @@ impl Runtime {
 
     /// Print, every 20 ms, how many workers are inside fibers, how much
     /// work is queued and whether main is parked.
-    fn spawn_timeline(&'static self) {
+    fn spawn_timeline(&'static self, start: Instant) {
         let t = thread::spawn(session::bind(move || {
-            let t0 = Instant::now();
             let mut last_busy = 0;
             let mut last_tasks = 0;
             loop {
@@ -844,10 +862,10 @@ impl Runtime {
                 }
                 let busy = self.stat_busy_ns();
                 let tasks = self.stat_tasks();
-                let pos = force::MAIN_POS.load(Ordering::Relaxed);
+                let pos = self.main_pos.load(Ordering::Relaxed);
                 errln!(
                     "t={:4}ms running={:2} busy-workers={:.1} tasks/20ms={:5} queued={:5} sleepers={:2} main-at=pos{}",
-                    t0.elapsed().as_millis(),
+                    start.elapsed().as_millis(),
                     self.stat_running(),
                     (busy - last_busy) as f64 / 20e6,
                     tasks - last_tasks,
@@ -964,6 +982,7 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::eval::Evaluator;
     use rstest::rstest;
     use std::sync::atomic::{AtomicPtr, AtomicU64};
 
@@ -984,6 +1003,18 @@ mod tests {
         };
         let (a, b) = t.pack();
         assert_eq!(Task::unpack(a, b), t);
+    }
+
+    #[test]
+    fn a_helper_does_not_recount_the_templates_derivations() {
+        let mut ev = Evaluator::new();
+        ev.drv.nr_derivations = 1;
+        let driver = Box::new(force::SyncEv(ev.clone()));
+        let rt = Runtime::start(1, driver, fiber::DEFAULT_STACK).unwrap();
+        // Switch a helper payload in and out without running any evaluation.
+        let user = rt.driver.new_user(&rt);
+        rt.run_main(user, Box::new(|_| {})).unwrap();
+        assert_eq!(ev.counts().derivations, 1);
     }
 
     struct Counter {
@@ -1079,6 +1110,34 @@ mod tests {
     }
 
     #[test]
+    fn rejecting_a_full_urgent_lane_leaves_no_pending_task() {
+        let rt = Runtime::start(1, Box::new(TestDriver(counter())), 1 << 20).unwrap();
+        rt.run_main(
+            ptr::null_mut(),
+            Box::new(|slot| {
+                let rt = slot.runtime();
+                let w = slot.worker();
+                let task = Task {
+                    kind: ADD,
+                    obj: Word::EMPTY,
+                    start: 0,
+                    len: 1,
+                };
+                for _ in 0..TASK_CAP {
+                    assert!(rt.submit_urgent(w, task));
+                }
+                assert!(!rt.submit_urgent(w, task));
+                assert_eq!(rt.pending_tasks.0.load(Ordering::Relaxed), TASK_CAP);
+                for _ in 0..TASK_CAP {
+                    assert_eq!(rt.take_task(w), Some(task));
+                }
+                assert_eq!(rt.pending_tasks.0.load(Ordering::Relaxed), 0);
+            }),
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn fan_out_from_main() {
         let c = counter();
         let rt = Runtime::start(4, Box::new(TestDriver(c)), 1 << 20).expect("runtime");
@@ -1087,15 +1146,18 @@ mod tests {
             ptr::null_mut(),
             Box::new(move |slot: &mut Slot| {
                 let rt = slot.runtime();
-                let n = 64;
-                for i in 0..n {
-                    let t = Task {
-                        kind: SPAWN,
-                        obj: Word::EMPTY,
-                        start: 0,
-                        len: 8,
-                    };
-                    let _ = i;
+                let t = Task {
+                    kind: SPAWN,
+                    obj: Word::EMPTY,
+                    start: 0,
+                    len: 8,
+                };
+                let oversized = Task {
+                    len: LEN_MAX + 1,
+                    ..t
+                };
+                assert!(!rt.submit_urgent(slot.worker(), oversized));
+                for _ in 0..64 {
                     assert!(rt.submit_urgent(slot.worker(), t));
                 }
                 // 64 spawners, 8 adds each.

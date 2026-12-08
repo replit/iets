@@ -1,13 +1,20 @@
 //! Paths and names as bytes, the way the store and the wire format see them.
 
+#[cfg(unix)]
 pub use std::os::unix::ffi::{OsStrExt, OsStringExt};
+#[cfg(target_os = "wasi")]
+pub use std::os::wasi::ffi::{OsStrExt, OsStringExt};
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 /// The file system path an evaluator path names. The same bytes on Unix.
 pub fn path_from_internal(b: &[u8]) -> PathBuf {
-    PathBuf::from(<std::ffi::OsStr as OsStrExt>::from_bytes(b))
+    native_path(b).into_owned()
+}
+
+pub(crate) fn native_path(b: &[u8]) -> Cow<'_, Path> {
+    Cow::Borrowed(Path::new(<std::ffi::OsStr as OsStrExt>::from_bytes(b)))
 }
 
 /// The evaluator's name for a file system path.

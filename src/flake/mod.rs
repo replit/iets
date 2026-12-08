@@ -1,6 +1,6 @@
 //! Locked flakes: `PATH#attr.path` on the command line and
 //! `builtins.getFlake`, evaluated through
-//! Nix 2.34.8's `call-flake.nix` (embedded verbatim) with `fetchTree` for
+//! Nix 2.36.0's `call-flake.nix` (embedded verbatim) with `fetchTree` for
 //! the locked inputs and the root tree copied like Nix copies it. Only a
 //! complete `flake.lock` is accepted, or none for a flake without inputs;
 //! nothing is locked or looked up in a registry. See
@@ -8,21 +8,22 @@
 
 pub mod flakeref;
 
-use std::path::{Path, PathBuf};
-use std::{fs, io, mem};
+use std::path::{Component, Path, PathBuf};
+use std::{io, mem};
 
 use crate::builtins::fetch::{self, fetch_tree};
-use crate::builtins::store_hooks::locate;
+use crate::builtins::fetch_git;
+use crate::builtins::store_hooks::{self, locate};
 use crate::compile;
 use crate::compile::ir::ParamIr;
 use crate::error::{Error, Result};
-use crate::eval::{Error as EvalError, ErrorKind, EvalResult, Evaluator, Pos};
+use crate::eval::{Error as EvalError, ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::ignored;
 use crate::runtime::{AttrsObj, Value, Word};
 use crate::source::lock::Declared;
 use crate::source::{self, AttrVal, SourceRef, lock};
-use crate::store::path::StorePath;
-use crate::sys;
+use crate::trace::Kind;
+use crate::{argv, sys, treestore};
 
 pub const CALL_FLAKE: &str = include_str!("call-flake.nix");
 pub const LOCK_ERROR: &str = "flake.lock missing or incomplete, run nix flake lock";
@@ -44,10 +45,15 @@ pub struct FlakeRef {
 }
 
 /// A command-line input that names a flake rather than a `.nix` file: it
-/// has a `#`, a `path:` prefix, or is a directory with `flake.nix` and no
-/// `default.nix`.
+/// has a `#`, a `path:` prefix, the `file:` URL of a checkout an SCM names
+/// (`git+file:`), or is a directory with `flake.nix` and no `default.nix`.
 pub fn is_flake_ref(arg: &str) -> bool {
     if arg.contains('#') || arg.starts_with("path:") {
+        return true;
+    }
+    if let Some((scm, _)) = arg.split_once("+file:")
+        && source::scm::named(scm).is_some()
+    {
         return true;
     }
     let p = Path::new(arg);
@@ -92,7 +98,8 @@ pub fn parse_flake_ref(arg: &str, cwd: &[u8], home: Option<&[u8]>) -> Result<Fla
     // `git+file:///path?ref=HEAD&rev=SHA`, which this process reads out of
     // the repository beside it (docs/reference/flakes.md).
     if let Some(scm) = ty.filter(|_| !p.bare).and_then(source::scm::named) {
-        return scm_flake(&p, scm, loc, parse_attr_path(&p.fragment)?);
+        let root = scm_root(&p, scm, loc)?;
+        return scm_flake(&p, scm, loc, parse_attr_path(&p.fragment)?, root);
     }
     let why = match ty {
         Some("path") => None,
@@ -144,24 +151,8 @@ pub fn parse_flake_ref(arg: &str, cwd: &[u8], home: Option<&[u8]>) -> Result<Fla
     Ok(fr)
 }
 
-/// `git+file:///path[?ref=…&rev=…][&dir=…]`: the flake in `dir` of that
-/// tree. With a `rev` the source is that revision, read out of the
-/// repository; without one it is the working tree, as Nix reads it. A `ref`
-/// beside a `rev` is advisory, as it is for Nix: the rev names the tree. The
-/// `flake.lock` is the checked-out one either way
-/// (docs/reference/divergences.md).
-fn scm_flake(
-    p: &flakeref::Parsed,
-    scm: &'static dyn source::scm::Scm,
-    loc: &str,
-    attr: Vec<String>,
-) -> Result<FlakeRef> {
-    const KNOWN: [&str; 4] = ["type", "url", "ref", "rev"];
-    if let Some(k) = p.input.keys().find(|k| !KNOWN.contains(&k.as_str())) {
-        return Err(Error::Unsupported(format!(
-            "'{k}' in flake reference '{loc}' is not supported"
-        )));
-    }
+/// The local repository path named by an explicit SCM URL.
+fn scm_root(p: &flakeref::Parsed, scm: &dyn source::scm::Scm, loc: &str) -> Result<PathBuf> {
     let url = source::str_attr(&p.input, "url").unwrap_or("");
     let Some(root) = flakeref::file_url_path(url).filter(|r| r.starts_with('/')) else {
         return Err(Error::Unsupported(format!(
@@ -169,31 +160,81 @@ fn scm_flake(
             scm.name()
         )));
     };
-    let root = sys::path_from_internal(root.as_bytes());
-    let dir = root.join(&p.dir);
-    let mut fr = local_flake(&sys::path_to_internal(&dir), false, attr)?;
-    let Some(rev) = source::str_attr(&p.input, "rev") else {
-        if p.input.contains_key("ref") {
-            return Err(Error::Unsupported(format!(
-                "flake reference '{loc}' names a '{}' but no 'rev'; iets resolves no reference of a root flake, so name the rev or the directory",
-                scm.name()
-            )));
-        }
-        return Ok(fr);
-    };
-    if !flakeref::is_rev(rev) {
-        return Err(Error::Flake(format!(
-            "flake reference '{loc}': 'rev={rev}' is not a revision; name the 40 hex digits of a commit"
+    Ok(sys::path_from_internal(root.as_bytes()))
+}
+
+/// `git+file:///path[?ref=…&rev=…][&shallow=1][&dir=…]`: the flake in `dir`
+/// of that tree. With a `rev` the source is that revision, read out of the
+/// repository; without one it is the working tree, as Nix reads it. A `ref`
+/// beside a `rev` is advisory, as it is for Nix: the rev names the tree.
+/// `shallow=1` drops `revCount`, so a shallow clone works. The lock file
+/// comes from the same tree as `flake.nix`.
+fn scm_flake(
+    p: &flakeref::Parsed,
+    scm: &'static dyn source::scm::Scm,
+    loc: &str,
+    attr: Vec<String>,
+    root: PathBuf,
+) -> Result<FlakeRef> {
+    const KNOWN: [&str; 5] = ["type", "url", "ref", "rev", "shallow"];
+    if Path::new(&p.dir).components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    }) {
+        return Err(Error::Unsupported(format!(
+            "'dir' in flake reference '{loc}' must stay inside the source tree"
         )));
     }
-    fr.source = source::SourceRef::Commit {
-        scm,
-        root,
-        rev: rev.to_string(),
-        subdir: p.dir.clone(),
+    if let Some(k) = p.input.keys().find(|k| !KNOWN.contains(&k.as_str())) {
+        return Err(Error::Unsupported(format!(
+            "'{k}' in flake reference '{loc}' is not supported"
+        )));
+    }
+    let dir = root.join(&p.dir);
+    let source = if let Some(rev) = source::str_attr(&p.input, "rev") {
+        if !flakeref::is_rev(rev) {
+            return Err(Error::Flake(format!(
+                "flake reference '{loc}': 'rev={rev}' is not a revision; name the 40 hex digits of a commit"
+            )));
+        }
+        SourceRef::Commit {
+            scm,
+            root,
+            rev: rev.to_string(),
+            r#ref: source::str_attr(&p.input, "ref").map(str::to_owned),
+            subdir: p.dir.clone(),
+            shallow: source::bool_attr(&p.input, "shallow").unwrap_or(false),
+        }
+    } else {
+        if let Some(k) = ["ref", "shallow"]
+            .into_iter()
+            .find(|k| p.input.contains_key(*k))
+        {
+            return Err(Error::Unsupported(format!(
+                "flake reference '{loc}' names a '{k}' but no 'rev'; iets resolves no reference of a root flake, so name the rev or the directory"
+            )));
+        }
+        if !scm.root_marker(&root).exists() {
+            return Err(Error::Unsupported(format!(
+                "flake reference '{loc}' does not name a local {} working tree",
+                scm.title()
+            )));
+        }
+        SourceRef::Tracked {
+            scm,
+            root: sys::fs::canonicalize(&root).unwrap_or(root),
+            subdir: p.dir.clone(),
+        }
     };
-    fr.probed = false;
-    Ok(fr)
+    Ok(FlakeRef {
+        dir,
+        source,
+        attr,
+        probed: false,
+        lock: None,
+    })
 }
 
 /// The flake in directory `full`: a `path:` input, or unless `explicit_path`
@@ -242,6 +283,7 @@ fn local_flake(full: &[u8], explicit_path: bool, attr: Vec<String>) -> Result<Fl
 
 /// attr-path.cc:parseAttrPath: `.` separates, `"..."` quotes.
 pub fn parse_attr_path(s: &str) -> Result<Vec<String>> {
+    let s = &*argv::text(s);
     let mut res = Vec::new();
     let mut cur = String::new();
     let mut it = s.chars();
@@ -268,17 +310,6 @@ pub fn parse_attr_path(s: &str) -> Result<Vec<String>> {
     Ok(res)
 }
 
-fn read_traced(ev: &Evaluator, p: &Path) -> io::Result<Vec<u8>> {
-    let meta = fs::metadata(p)?;
-    let bytes = fs::read(p)?;
-    ev.trace().file(
-        <std::ffi::OsStr as crate::sys::OsStrExt>::as_bytes(p.as_os_str()),
-        &meta,
-        &bytes,
-    );
-    Ok(bytes)
-}
-
 /// Evaluates the top-level flake: the `callFlake` result (`_type`, `inputs`,
 /// `outputs`, `sourceInfo` and its fields), as `nix-eval-jobs --flake DIR`
 /// walks it.
@@ -290,14 +321,91 @@ pub fn eval_flake_value(ev: &mut Evaluator, fr: &FlakeRef) -> EvalResult<Word> {
 /// `builtins.getFlake` loads one that is not.
 fn load_flake(ev: &mut Evaluator, fr: &FlakeRef, top: bool) -> EvalResult<Word> {
     let pos = Pos::NONE;
-    let lock_path = fr.lock.clone().unwrap_or_else(|| fr.dir.join("flake.lock"));
-    let lock_bytes = match read_traced(ev, &lock_path) {
+    if fr.probed {
+        let found = match &fr.source {
+            SourceRef::Tracked { root, .. } | SourceRef::Submodules { root, .. } => {
+                Some(root.as_path())
+            }
+            _ => None,
+        };
+        source::scm::record_detect(ev.trace(), &fr.dir, found);
+    }
+    let root = source::tree(ev, &fr.source, pos)?;
+    load_flake_tree(ev, fr, root, top, true)
+}
+
+fn load_flake_tree(
+    ev: &mut Evaluator,
+    fr: &FlakeRef,
+    root: source::Tree,
+    top: bool,
+    apply_self: bool,
+) -> EvalResult<Word> {
+    let pos = Pos::NONE;
+    let store = root.path.to_full_string();
+    let base = sys::from_native(store.as_bytes());
+    let resolved;
+    let (flake_dir, subdir) = if root.subdir.is_empty() {
+        (base.as_ref(), b"".as_slice())
+    } else {
+        let dir = [base.as_ref(), b"/", root.subdir.as_bytes()].concat();
+        // The tracked-file filter indexes the target directory's paths.
+        resolved = store_hooks::resolve_links(ev, &dir, store_hooks::Follow::Full, pos)?;
+        let Some(rest) = resolved
+            .strip_prefix(base.as_ref())
+            .filter(|rest| rest.is_empty() || rest[0] == b'/')
+        else {
+            return Err(EvalError::boxed(
+                ErrorKind::Eval,
+                format!(
+                    "flake subdirectory '{}' escapes its source tree",
+                    root.subdir
+                ),
+                pos,
+            ));
+        };
+        (resolved.as_slice(), rest.strip_prefix(b"/").unwrap_or(rest))
+    };
+    let v = ev.eval_file(&[flake_dir, b"/flake.nix"].concat(), pos)?;
+    let attrs = ev.force_attrs(v, pos, "while evaluating flake.nix")?;
+    check_schema(ev, attrs)?;
+    let inputs = match attrs.get(ev.sym(b"inputs")) {
+        Some(a) => Some(ev.force_attrs(
+            a.cell.get(),
+            pos,
+            "while evaluating the 'inputs' attribute of flake.nix",
+        )?),
+        None => None,
+    };
+    if apply_self
+        && let Some(a) = inputs.and_then(|a| a.get(ev.sym(b"self")))
+        && let Some(tree) = refetch_self(ev, fr, &root, a.cell.get(), pos)?
+    {
+        return load_flake_tree(ev, fr, tree, top, false);
+    }
+    let tree_lock = [flake_dir, b"/flake.lock"].concat();
+    if fr.lock.is_none() && store_hooks::stat(ev, &tree_lock, false) == Kind::Symlink {
+        return Err(EvalError::boxed(
+            ErrorKind::Unsupported,
+            format!(
+                "lock file '{}' is a symlink",
+                sys::path_from_internal(&tree_lock).display()
+            ),
+            pos,
+        ));
+    }
+    let read_lock = match &fr.lock {
+        Some(path) => ev.trace().read_file(path),
+        None => store_hooks::resolve(ev, &tree_lock)
+            .read(ev, false)
+            .map_err(|(_, e)| e),
+    };
+    let lock_bytes = match read_lock {
         Ok(b) => b,
         // flake.cc locks a flake without inputs to an empty lock and writes
         // no file; one that declares inputs fails check_declared_inputs
         Err(e) if e.kind() == io::ErrorKind::NotFound && fr.lock.is_none() => {
-            ev.trace()
-                .stat_now(lock_path.as_os_str().as_encoded_bytes(), true);
+            store_hooks::stat(ev, &tree_lock, true);
             lock::EMPTY.as_bytes().to_vec()
         }
         Err(_) => {
@@ -317,51 +425,13 @@ fn load_flake(ev: &mut Evaluator, fr: &FlakeRef, top: bool) -> EvalResult<Word> 
         ev.input_names.insert(hash.to_string(), name.to_string());
     }
 
-    if fr.probed {
-        let found = match &fr.source {
-            SourceRef::Tracked { root, .. } | SourceRef::Submodules { root, .. } => {
-                Some(root.as_path())
-            }
-            _ => None,
-        };
-        source::scm::record_detect(ev.trace(), &fr.dir, found);
-    }
-    let root = source::tree(ev, &fr.source, pos)?;
     let source_info = fetch::emit_tree_attrs(ev, &root, Some("self"), pos)?;
-    let subdir = root.subdir;
-    let out_path = {
-        let ctx = format!(
-            "while evaluating the sourceInfo of flake '{}'",
-            fr.dir.display()
-        );
-        let a = ev.force_attrs(source_info, pos, &ctx)?;
-        let Some(attr) = a.get(ev.s.out_path) else {
-            return Err(EvalError::boxed(
-                ErrorKind::MissingAttr,
-                format!(
-                    "flake '{}': sourceInfo has no attribute 'outPath'",
-                    fr.dir.display()
-                ),
-                pos,
-            ));
-        };
-        ev.force_string(attr.cell.get(), pos, "while evaluating the flake's outPath")?
-            .bytes
-            .to_vec()
-    };
-    if let Ok(sp) = StorePath::parse(&String::from_utf8_lossy(&out_path)) {
-        ev.known.name_flake(&sp, lock.root.clone());
-        if top {
-            ev.known.mark_root(&sp);
-        }
+    ev.known.name_flake(&root.path, lock.root.clone());
+    if top {
+        ev.known.mark_root(&root.path);
     }
-    let mut flake_dir = out_path.clone();
-    if !subdir.is_empty() {
-        flake_dir.push(b'/');
-        flake_dir.extend_from_slice(subdir.as_bytes());
-    }
-    let has_nix_config = check_declared_inputs(ev, &flake_dir, &lock, pos)?;
-    if top && has_nix_config {
+    check_declared_inputs(ev, attrs, inputs, &lock, pos)?;
+    if top && attrs.get(ev.sym(b"nixConfig")).is_some() {
         ignored::nix_config_seen();
     }
 
@@ -369,7 +439,7 @@ fn load_flake(ev: &mut Evaluator, fr: &FlakeRef, top: bool) -> EvalResult<Word> 
     let root_env = ev.root_env;
     let call_flake = ev.eval(root_env, ir)?;
     let lock_str = ev.mk_string(&lock_bytes);
-    let dir_w = ev.mk_string(subdir.as_bytes());
+    let dir_w = ev.mk_string(subdir);
     let mut ov = vec![
         (ev.sym(b"sourceInfo"), pos, source_info),
         (ev.sym(b"dir"), pos, dir_w),
@@ -387,7 +457,7 @@ fn load_flake(ev: &mut Evaluator, fr: &FlakeRef, top: bool) -> EvalResult<Word> 
 
 /// flake-primops.cc:prim_getFlake on a local path, parsed by
 /// `flakeref::parse_absolute`. Impure, or pure on a `path:` reference with a
-/// `narHash` the tree matches; a pure evaluation refuses every other one.
+/// `narHash` the tree matches or a local SCM reference locked by a revision.
 /// Nothing is locked here. A directory is always a `path:` input, even
 /// inside a git repository: flakeref.cc looks for `.git` only when it has a
 /// base directory, and getFlake passes none. A virtual copy stands for its
@@ -404,18 +474,66 @@ pub fn get_flake(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
         let msg = format!("builtins.getFlake on '{s}' {why} is not supported");
         EvalError::boxed(ErrorKind::Unsupported, msg, pos)
     };
-    let pinned = pinned_path(&p);
-    if let Some((path, expected)) = pinned {
-        let expected = source::parse_nar_hash(expected).map_err(|e| eval_error(e, pos))?;
-        if let Err(got) = fetch::path_nar_hash(ev, path, Some(&expected), pos)? {
-            let msg = format!(
-                "NAR hash mismatch in input '{s}', expected '{}' but got '{}'",
-                expected.to_sri(),
-                got.to_sri()
-            );
-            return Err(EvalError::boxed(ErrorKind::Eval, msg, pos));
+    if let Some(scm) = source::str_attr(&p.input, "type").and_then(source::scm::named) {
+        if ev.pure() && !p.input.contains_key("rev") {
+            return Err(unsupported(
+                "without a locked revision in pure evaluation mode",
+            ));
         }
-    } else if ev.pure() {
+        if scm.name() == "git" && git_is_fetched(&p.input) {
+            let tree = fetch_git::unhashed(ev, p.input.clone(), false, pos)?;
+            return fetched_flake(ev, p.input, tree, p.dir);
+        }
+        let root = scm_root(&p, scm, &s).map_err(|e| eval_error(e, pos))?;
+        let root = store_hooks::local_dir(ev, &sys::path_to_internal(&root), pos)
+            // Nix can fetch a locked source outside the native allow list.
+            // Classic mode must delegate that case rather than reject it.
+            .map_err(|mut e| {
+                e.kind = ErrorKind::Unsupported;
+                e
+            })?;
+        if !p.input.contains_key("rev") && ev.trace().is_on() {
+            ev.trace()
+                .stat_now(&sys::path_to_internal(&scm.root_marker(&root)), true);
+        }
+        let fr =
+            scm_flake(&p, scm, &s, Vec::new(), root.clone()).map_err(|e| eval_error(e, pos))?;
+        if let SourceRef::Tracked { root: real, .. } = &fr.source {
+            ev.trace().canon(&sys::path_to_internal(&root), Some(real));
+        }
+        return load_flake(ev, &fr, false);
+    }
+    if matches!(
+        source::str_attr(&p.input, "type"),
+        Some("github" | "gitlab")
+    ) {
+        return forge_flake(ev, p, &s, pos);
+    }
+    if source::str_attr(&p.input, "type") == Some("tarball") {
+        if ev.pure() && !p.input.contains_key("narHash") {
+            // flake-primops.cc prints the primop's position, which it never has
+            bail!(
+                ErrorKind::Eval,
+                pos,
+                "cannot call 'getFlake' on unlocked flake reference '{s}', at «none»:0 (use --impure to override)"
+            );
+        }
+        let source = SourceRef::Locked(p.input);
+        let tree = source::tree(ev, &source, pos)?;
+        let SourceRef::Locked(input) = source else {
+            unreachable!()
+        };
+        return fetched_flake(ev, input, tree, p.dir);
+    }
+    const PATH_ATTRS: [&str; 6] = ["type", "path", "narHash", "lastModified", "rev", "revCount"];
+    if !p.dir.is_empty() || p.input.keys().any(|k| !PATH_ATTRS.contains(&k.as_str())) {
+        return Err(unsupported("(only a local path)"));
+    }
+    let expected = source::str_attr(&p.input, "narHash")
+        .map(source::parse_nar_hash)
+        .transpose()
+        .map_err(|e| eval_error(e, pos))?;
+    if expected.is_none() && ev.pure() {
         // a rev may lock it; the real nix decides that
         if p.input.contains_key("rev") || p.input.contains_key("narHash") {
             return Err(unsupported("in pure evaluation mode"));
@@ -429,9 +547,20 @@ pub fn get_flake(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
             pos,
         ));
     }
-    let local = (p.input.len() == 2 || pinned.is_some()) && p.dir.is_empty();
-    let Some(path) = source::str_attr(&p.input, "path").filter(|_| local) else {
+    let Some(path) = source::str_attr(&p.input, "path") else {
         return Err(unsupported("(only a local path)"));
+    };
+    let (hash, mtime) = match fetch::path_nar_hash(ev, path, expected.as_ref(), pos)? {
+        Ok(found) => found,
+        Err(got) => {
+            let expected = expected.expect("only a narHash mismatches");
+            let msg = format!(
+                "NAR hash mismatch in input '{s}', expected '{}' but got '{}'",
+                expected.to_sri(),
+                got.to_sri()
+            );
+            return Err(EvalError::boxed(ErrorKind::Eval, msg, pos));
+        }
     };
     let full = match locate(ev, path.as_bytes()) {
         Some(at) if !at.hidden() => match at.local() {
@@ -441,15 +570,68 @@ pub fn get_flake(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
         _ => path.as_bytes().to_vec(),
     };
     let fr = local_flake(&full, true, Vec::new()).map_err(|e| eval_error(e, pos))?;
-    load_flake(ev, &fr, false)
+    let mut attrs = p.input;
+    attrs.insert("narHash".into(), AttrVal::Str(hash.to_sri()));
+    attrs
+        .entry("lastModified".into())
+        .or_insert(AttrVal::Int(mtime.max(0) as u64));
+    let root = source::Tree {
+        path: treestore::store_path("source", &hash).map_err(|e| eval_error(e, pos))?,
+        attrs,
+        subdir: String::new(),
+        counter: None,
+    };
+    load_flake_tree(ev, &fr, root, false, true)
 }
 
-/// `path:DIR?narHash=H` and nothing else: a reference its NAR hash locks, so
-/// a pure evaluation may take it once the tree matches.
-fn pinned_path(p: &flakeref::Parsed) -> Option<(&str, &str)> {
-    let only = p.input.len() == 3 && p.dir.is_empty();
-    let path = source::str_attr(&p.input, "path").filter(|_| only)?;
-    Some((path, source::str_attr(&p.input, "narHash")?))
+/// [`get_flake`] on a `github` or `gitlab` reference. Without a `rev`, the
+/// forge says which commit the reference names, and that commit replaces the
+/// `ref`, as in github.cc.
+fn forge_flake(ev: &mut Evaluator, p: flakeref::Parsed, s: &str, pos: Pos) -> EvalResult<Word> {
+    let mut attrs = p.input;
+    if !attrs.contains_key("rev") {
+        if ev.pure() {
+            // flake-primops.cc prints the primop's position, which it never has
+            bail!(
+                ErrorKind::Eval,
+                pos,
+                "cannot call 'getFlake' on unlocked flake reference '{s}', at «none»:0 (use --impure to override)"
+            );
+        }
+        let rev = source::resolve_ref(ev, &attrs, pos)?;
+        attrs.remove("ref");
+        attrs.insert("rev".into(), AttrVal::Str(rev));
+    }
+    let root = source::tree(ev, &SourceRef::Locked(attrs.clone()), pos)?;
+    fetched_flake(ev, attrs, root, p.dir)
+}
+
+/// A `git` reference that [`get_flake`] gets from the fetcher: a repository
+/// that is not a local directory, or a `ref` or `shallow` without a `rev`.
+/// The other local references are read in place (`scm_flake`).
+fn git_is_fetched(input: &source::Attrs) -> bool {
+    let url = source::str_attr(input, "url").unwrap_or("");
+    let local = flakeref::file_url_path(url).is_some_and(|r| r.starts_with('/'));
+    !local
+        || (!input.contains_key("rev") && ["ref", "shallow"].iter().any(|k| input.contains_key(*k)))
+}
+
+/// The flake in `dir` of the tree that a fetcher gave for `input`.
+fn fetched_flake(
+    ev: &mut Evaluator,
+    input: source::Attrs,
+    mut root: source::Tree,
+    dir: String,
+) -> EvalResult<Word> {
+    root.subdir = dir;
+    let fr = FlakeRef {
+        dir: PathBuf::from(root.path.to_full_string()),
+        source: SourceRef::Locked(input),
+        attr: Vec::new(),
+        probed: false,
+        lock: None,
+    };
+    load_flake_tree(ev, &fr, root, false, true)
 }
 
 /// An error outside the evaluator as an evaluation error at `pos`.
@@ -541,37 +723,154 @@ pub fn select(ev: &mut Evaluator, mut v: Word, path: &[String]) -> EvalResult<Op
     Ok(Some(v))
 }
 
-/// Every input `flake.nix` declares must have a lock entry; Nix would
-/// otherwise fetch and lock it. flake.cc:getFlake declares one for each
-/// name in `inputs`, and one for each formal of `outputs` but `self`.
-/// True when `flake.nix` has a `nixConfig`.
+/// flake.cc:getFlake applies self attributes to the *locked* reference: a
+/// clean checkout already has a revision; a dirty checkout keeps its files.
+fn refetch_self(
+    ev: &mut Evaluator,
+    fr: &FlakeRef,
+    root: &source::Tree,
+    decl: Word,
+    pos: Pos,
+) -> EvalResult<Option<source::Tree>> {
+    let decl = ev.force_attrs(decl, pos, "while evaluating 'inputs.self'")?;
+    let git = source::str_attr(&root.attrs, "type") == Some("git");
+    let mut attrs = root.attrs.clone();
+    for a in decl.iter() {
+        let name = match ev.interner.name(a.sym) {
+            b"lfs" => "lfs",
+            b"submodules" => "submodules",
+            name => bail!(
+                ErrorKind::Eval,
+                a.pos,
+                "flake 'self' attribute '{}' is not supported",
+                String::from_utf8_lossy(name)
+            ),
+        };
+        let value = a.cell.get();
+        if !git
+            && !value.is_thunk()
+            && (value.as_string().is_some() || value.as_int().is_some_and(|n| n >= 0))
+        {
+            continue;
+        }
+        let flag = match value {
+            Word::TRUE => true,
+            Word::FALSE => false,
+            _ => bail!(
+                ErrorKind::Eval,
+                a.pos,
+                "input attribute '{name}' is not a Boolean"
+            ),
+        };
+        attrs.insert(name.into(), AttrVal::Bool(flag));
+    }
+    if !git || attrs == root.attrs {
+        return Ok(None);
+    }
+    if let SourceRef::Locked(input) = &fr.source {
+        // the reference `get_flake` fetched, again with the flags, at the
+        // commit the first fetch gave
+        let mut input = input.clone();
+        for k in ["lfs", "submodules"] {
+            input.extend(attrs.get(k).map(|v| (k.to_string(), v.clone())));
+        }
+        if let Some(rev) = root.rev() {
+            input.insert("rev".into(), AttrVal::Str(rev.to_string()));
+        }
+        let mut tree = fetch_git::unhashed(ev, input, false, pos)?;
+        tree.subdir.clone_from(&root.subdir);
+        return Ok(Some(tree));
+    }
+    let (repo, shallow) = match &fr.source {
+        SourceRef::Tracked { root, .. } | SourceRef::Submodules { root, .. } => (root, false),
+        SourceRef::Commit {
+            root,
+            shallow,
+            r#ref,
+            ..
+        } => {
+            if let Some(name) = r#ref {
+                attrs.insert("ref".into(), AttrVal::Str(name.clone()));
+            }
+            (root, *shallow)
+        }
+        _ => return Ok(None),
+    };
+    if root.rev().is_none() {
+        let submodules = source::bool_attr(&attrs, "submodules").unwrap_or(false);
+        if submodules == source::bool_attr(&root.attrs, "submodules").unwrap_or(false) {
+            return Ok(None);
+        }
+        let scm = source::scm::named("git").expect("Git source");
+        return source::tracked_source(ev, scm, repo, &root.subdir, submodules, pos).map(Some);
+    }
+    let url = source::str_attr(&attrs, "url").expect("Git source URL");
+    let _entered = ev.session().enter();
+    let mut tree = fetch_git::from_commit(ev, &attrs, url, Some(repo), pos)?;
+    if shallow {
+        tree.counter = None;
+    }
+    tree.subdir.clone_from(&root.subdir);
+    Ok(Some(tree))
+}
+
+/// flake.cc:readFlake: `flake.nix` has only the attributes Nix knows, and a
+/// `description` that is a string without being evaluated.
+fn check_schema(ev: &mut Evaluator, attrs: &'static AttrsObj) -> EvalResult<()> {
+    for a in attrs.iter() {
+        let name = ev.interner.name(a.sym);
+        if !matches!(name, b"description" | b"inputs" | b"outputs" | b"nixConfig") {
+            bail!(
+                ErrorKind::Eval,
+                a.pos,
+                "flake has an unsupported attribute '{}'",
+                String::from_utf8_lossy(name)
+            );
+        }
+        let v = a.cell.get();
+        if name == b"description" && (v.is_thunk() || v.as_string().is_none()) {
+            bail!(
+                ErrorKind::Eval,
+                a.pos,
+                "expected a string but got {}",
+                literal_type(v)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// What flake.cc calls a value it does not evaluate.
+fn literal_type(v: Word) -> &'static str {
+    match v.is_thunk() {
+        true => "a thunk",
+        false => v.value_type().name(),
+    }
+}
+
+/// Every input flake.nix declares, except the root tree options in
+/// `inputs.self`, must have a lock entry.
 fn check_declared_inputs(
     ev: &mut Evaluator,
-    flake_dir: &[u8],
+    attrs: &'static AttrsObj,
+    inputs: Option<&'static AttrsObj>,
     lock: &lock::Lock,
     pos: Pos,
-) -> EvalResult<bool> {
-    let mut p = flake_dir.to_vec();
-    p.extend_from_slice(b"/flake.nix");
-    let v = ev.eval_file(&p, pos)?;
-    let attrs = ev.force_attrs(v, pos, "while evaluating flake.nix")?;
+) -> EvalResult<()> {
+    let self_sym = ev.sym(b"self");
+    // before 'outputs' is forced, which can evaluate a computed declaration
+    if let Some(inputs) = inputs {
+        check_inputs(ev, lock, &lock.root, "", inputs, pos)?;
+    }
     let mut declared = Vec::new();
-    let mut inputs = None;
-    if let Some(a) = attrs.get(ev.sym(b"inputs")) {
-        let a = ev.force_attrs(
-            a.cell.get(),
-            pos,
-            "while evaluating the 'inputs' attribute of flake.nix",
-        )?;
-        declared.extend(a.iter().map(|a| (a.sym, "")));
-        inputs = Some(a);
+    if let Some(a) = inputs {
+        declared.extend(a.iter().filter(|a| a.sym != self_sym).map(|a| (a.sym, "")));
     }
     if let Some(outputs) = attrs.get(ev.sym(b"outputs")) {
         let outputs = ev.force(outputs.cell.get())?;
         if let Value::Lambda(l) = outputs.view()
             && let ParamIr::Formals { formals, .. } = &l.lam.param
         {
-            let self_sym = ev.sym(b"self");
             let implicit = ", an argument of 'outputs' that Nix looks up in the flake registry,";
             declared.extend(
                 formals
@@ -582,22 +881,19 @@ fn check_declared_inputs(
         }
     }
     for (sym, how) in declared {
-        let name = ev.interner.name(sym).to_vec();
-        if !lock.root_inputs().any(|k| k.as_bytes() == name) {
+        let name = ev.interner.name(sym);
+        if !lock.has_root_input(name) {
             return Err(EvalError::boxed(
                 ErrorKind::Unsupported,
                 format!(
                     "{LOCK_ERROR} (input '{}'{how} has no lock entry)",
-                    String::from_utf8_lossy(&name)
+                    String::from_utf8_lossy(name)
                 ),
                 pos,
             ));
         }
     }
-    if let Some(inputs) = inputs {
-        check_inputs(ev, lock, &lock.root, "", inputs, pos)?;
-    }
-    Ok(attrs.get(ev.sym(b"nixConfig")).is_some())
+    Ok(())
 }
 
 /// flake.cc:computeLocks keeps a lock entry only while `flake.nix`, with
@@ -613,15 +909,36 @@ fn check_inputs(
 ) -> EvalResult<()> {
     for a in inputs.iter() {
         let name = String::from_utf8_lossy(ev.interner.name(a.sym)).into_owned();
+        if name == "self" {
+            if path.is_empty() {
+                continue;
+            }
+            return Err(EvalError::boxed(
+                ErrorKind::Eval,
+                "'self' input attribute not allowed",
+                a.pos,
+            ));
+        }
         let at = if path.is_empty() {
             name.clone()
         } else {
             format!("{path}/{name}")
         };
         let decl = ev.force_attrs(a.cell.get(), pos, "while evaluating a flake input")?;
+        // flake.cc:parseFlakeInput reads an attribute without evaluating it
+        for d in decl.iter() {
+            if d.cell.get().is_thunk() && ev.interner.name(d.sym) != b"inputs" {
+                bail!(
+                    ErrorKind::Eval,
+                    d.pos,
+                    "expected a string or a path but got a thunk"
+                );
+            }
+        }
         let mut get = |k: &[u8]| decl.get(ev.sym(k)).map(|x| x.cell.get());
         let (url, follows, sub) = (get(b"url"), get(b"follows"), get(b"inputs"));
-        let is_ref = url.is_some() || get(b"type").is_some();
+        let typed = get(b"type").is_some();
+        let is_ref = url.is_some() || typed;
         let want = match (follows, url) {
             (Some(_), _) if is_ref => {
                 let m = format!(
@@ -639,7 +956,16 @@ fn check_inputs(
                         .collect(),
                 )
             }
-            (None, Some(u)) => declared_ref(ev, u)?,
+            (None, _) if typed => declared_attrs(ev, decl)?,
+            (None, Some(u)) => {
+                let require_tree = match get(b"flake") {
+                    Some(flag) => {
+                        ev.force_bool(flag, pos, "while evaluating the 'flake' input attribute")?
+                    }
+                    None => true,
+                };
+                declared_ref(ev, u, require_tree)?
+            }
             (None, None) => Declared::Unknown,
         };
         if let Some(why) = lock.disagrees(node, &name, &want) {
@@ -656,15 +982,57 @@ fn check_inputs(
     Ok(())
 }
 
+/// flake.cc:parseFlakeInput with a `type`: every attribute is one of the
+/// reference, and `url` is not a flake reference. An attribute that is not
+/// a string, a boolean or a natural number is not compared.
+fn declared_attrs(ev: &mut Evaluator, decl: &'static AttrsObj) -> EvalResult<Declared> {
+    let mut original = serde_json::Map::new();
+    for a in decl.iter() {
+        let k = String::from_utf8_lossy(ev.interner.name(a.sym)).into_owned();
+        if ["flake", "inputs", "follows"].contains(&k.as_str()) {
+            continue;
+        }
+        let v = match ev.force(a.cell.get())?.view() {
+            Value::String(s) => match str::from_utf8(s.bytes) {
+                Ok(s) => serde_json::Value::String(s.into()),
+                Err(_) => return Ok(Declared::Unknown),
+            },
+            Value::Bool(b) => serde_json::Value::Bool(b),
+            Value::Int(n) if n >= 0 => serde_json::Value::from(n),
+            _ => return Ok(Declared::Unknown),
+        };
+        // flakeref.cc:toAttrs leaves out an empty `dir`
+        if k == "dir" && v == "" {
+            continue;
+        }
+        original.insert(k, v);
+    }
+    let str_of = |m: &serde_json::Map<_, serde_json::Value>, k: &str| {
+        m.get(k).and_then(|v| v.as_str()).map(str::to_owned)
+    };
+    let shown = str_of(&original, "url").unwrap_or_default();
+    // git.cc:inputFromAttrs stores the url that fixGitURL gives
+    if str_of(&original, "type").as_deref() == Some("git") {
+        match flakeref::fix_git_url(&shown) {
+            Ok(u) => original.insert("url".into(), u.into()),
+            Err(_) => return Ok(Declared::Unknown),
+        };
+    }
+    Ok(Declared::Ref(shown, original))
+}
+
 /// A url string as the lock's `original` holds it; a path value or a url
-/// iets cannot parse is not compared.
-fn declared_ref(ev: &mut Evaluator, url: Word) -> EvalResult<Declared> {
+/// of a form iets does not support is not compared.
+fn declared_ref(ev: &mut Evaluator, url: Word, require_tree: bool) -> EvalResult<Declared> {
     let Value::String(s) = ev.force(url)?.view() else {
         return Ok(Declared::Unknown);
     };
     let url = String::from_utf8_lossy(s.bytes).into_owned();
-    let Ok(mut p) = flakeref::parse(&url) else {
-        return Ok(Declared::Unknown);
+    let mut p = match flakeref::parse_with_tree(&url, require_tree) {
+        Ok(p) => p,
+        // Nix refuses the url before it reads the lock
+        Err(e @ Error::Flake(_)) => return Err(eval_error(e, Pos::NONE)),
+        Err(_) => return Ok(Declared::Unknown),
     };
     if !p.dir.is_empty() {
         p.input
@@ -689,6 +1057,7 @@ fn declared_ref(ev: &mut Evaluator, url: Word) -> EvalResult<Declared> {
 mod tests {
     use super::*;
     use crate::sys::internal_string;
+    use std::fs;
 
     use crate::source::scm;
     use crate::store::nar::tests::{Tree, tree};
@@ -706,6 +1075,8 @@ mod tests {
         );
         assert_eq!(parse_attr_path("").unwrap(), Vec::<String>::new());
         assert!(parse_attr_path("a.\"b").is_err());
+        let typed = argv::encode("a.\u{10FF80}".into());
+        assert_eq!(parse_attr_path(&typed).unwrap(), ["a", "\u{10FF80}"]);
     }
 
     #[rstest]
@@ -758,6 +1129,9 @@ mod tests {
 
         assert!(is_flake_ref(&format!("{}/sub", d.display())));
         assert!(!is_flake_ref("x.nix"));
+        // a pinned checkout, as CI names it, needs no `#`
+        assert!(is_flake_ref("git+file:///repo?ref=HEAD&rev=0&shallow=1"));
+        assert!(!is_flake_ref("hg+file:///repo"));
     }
 
     #[rstest]
@@ -779,7 +1153,9 @@ mod tests {
                 scm: git,
                 root: d.clone(),
                 rev: rev.clone(),
+                r#ref: Some("HEAD".into()),
                 subdir: String::new(),
+                shallow: false,
             }
         );
 
@@ -792,7 +1168,9 @@ mod tests {
                 scm: git,
                 root: d.clone(),
                 rev,
+                r#ref: None,
                 subdir: "sub".to_string(),
+                shallow: false,
             }
         );
 
@@ -812,6 +1190,7 @@ mod tests {
             other => panic!("{r}: {other:?}"),
         };
         assert!(unsupported(&format!("{url}?ref=main")).contains("no 'rev'"));
+        assert!(unsupported(&format!("{url}?shallow=1")).contains("no 'rev'"));
         assert!(unsupported(&format!("{url}?submodules=1")).contains("'submodules'"));
         assert!(unsupported("git+https://x.org/a").contains("only local paths"));
 

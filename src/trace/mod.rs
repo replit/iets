@@ -13,14 +13,17 @@ use crate::sys::OsStrExt;
 use crate::sys::{
     self,
     fs::{ctime_ns, file_id, is_executable, mtime_ns, mtime_secs},
+    link_target,
 };
-use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::env::var_os;
 use std::ffi::OsStr;
+use std::io::ErrorKind::{NotADirectory, NotFound};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, io, mem};
@@ -33,7 +36,7 @@ use sha2::{Digest, Sha256};
 pub type Digest32 = [u8; 32];
 
 /// What a stat saw.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Kind {
     Missing,
     Regular,
@@ -43,36 +46,21 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// The kind a `FileType` names. `of` takes the same decision from a
-    /// `Metadata`; a directory entry already carries the type, so a listing
-    /// needs no second `stat`.
+    /// Classify the file type supplied by a directory entry.
     pub fn of_file_type(ft: &fs::FileType) -> Kind {
-        if ft.is_symlink() {
-            Kind::Symlink
-        } else if ft.is_dir() {
-            Kind::Directory
-        } else if ft.is_file() {
-            Kind::Regular
-        } else {
-            Kind::Other
-        }
+        nar_kind(FileType::of(*ft))
     }
 
     pub fn of(r: &io::Result<fs::Metadata>) -> Kind {
+        Self::observed(r).unwrap_or(Kind::Missing)
+    }
+
+    /// Only a missing path or a non-directory ancestor proves absence.
+    fn observed(r: &io::Result<fs::Metadata>) -> Result<Kind, &io::Error> {
         match r {
-            Ok(m) => {
-                let ft = m.file_type();
-                if ft.is_symlink() {
-                    Kind::Symlink
-                } else if ft.is_dir() {
-                    Kind::Directory
-                } else if ft.is_file() {
-                    Kind::Regular
-                } else {
-                    Kind::Other
-                }
-            }
-            Err(_) => Kind::Missing,
+            Ok(m) => Ok(Kind::of_file_type(&m.file_type())),
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(Kind::Missing),
+            Err(e) => Err(e),
         }
     }
 
@@ -94,7 +82,7 @@ impl Kind {
 
 /// The filter result of a `filterSource`/`builtins.path` copy: every entry
 /// the filter was asked about (hashed) and the ones it accepted.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Filtered {
     /// `None` when the accepted set came from outside the tree (a git
     /// index), so entries the set does not name cannot change the result.
@@ -104,14 +92,16 @@ pub struct Filtered {
 }
 
 /// One observation of the outside world.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Obs {
     File {
         path: Vec<u8>,
+        /// False when the final component was independently observed as regular.
+        follow: bool,
         size: u64,
         mtime_ns: i64,
-        /// Changes on every write, and no user program can set it: without
-        /// it a `cp -p` in place over a file of the same length is a hit.
+        /// A copy can preserve the mtime. Writes in the same filesystem
+        /// timestamp tick can also share this kernel-supplied change time.
         ctime_ns: i64,
         dev: u64,
         ino: u64,
@@ -140,6 +130,12 @@ pub enum Obs {
         path: Vec<u8>,
         target: Option<Vec<u8>>,
     },
+    /// A host component examined by a path resolver. A miss records
+    /// that it did not redirect the walk, including when it did not exist.
+    ReadLink {
+        path: Vec<u8>,
+        target: Option<Vec<u8>>,
+    },
     /// `value` is a keyed hash, not the value: the observation needs only to
     /// know whether the value changed, and an entry that held the answer of
     /// every `getEnv` in clear would be a file of the user's secrets.
@@ -163,23 +159,50 @@ pub enum Obs {
         entry: Vec<u8>,
         version: u8,
     },
+    /// The checked archive-revision record that supplied a NAR hash and date.
+    RevMapping {
+        key: Digest32,
+        size: u64,
+        hash: Digest32,
+    },
 }
 
 impl Obs {
-    /// Identity for deduplication: kind and subject, not the observed value.
-    fn dedupe_key(&self) -> (u8, Cow<'_, [u8]>, u8) {
+    fn subject(&self) -> &[u8] {
         match self {
-            Obs::File { path, .. } => (0, Cow::Borrowed(path), 0),
-            Obs::Dir { path, .. } => (1, Cow::Borrowed(path), 0),
-            Obs::Stat { path, follow, .. } => (2, Cow::Borrowed(path), u8::from(*follow)),
-            Obs::Tree { root, filtered, .. } => {
-                (3, Cow::Borrowed(root), u8::from(filtered.is_some()))
-            }
-            Obs::Canon { path, .. } => (4, Cow::Borrowed(path), 0),
-            Obs::Env { name, .. } => (5, Cow::Borrowed(name), 0),
-            Obs::Cmd { dir, query, .. } => (6, Cow::Borrowed(dir), query.to_u8()),
-            Obs::Input { entry, .. } => (7, Cow::Borrowed(entry), 0),
+            Self::File { path, .. }
+            | Self::Dir { path, .. }
+            | Self::Stat { path, .. }
+            | Self::Canon { path, .. }
+            | Self::ReadLink { path, .. } => path,
+            Self::Tree { root, .. } => root,
+            Self::Env { name, .. } => name,
+            Self::Cmd { dir, .. } => dir,
+            Self::Input { entry, .. } => entry,
+            Self::RevMapping { key, .. } => key,
         }
+    }
+
+    /// Whether this observes the file system at or below one of `roots`,
+    /// and saw something there. A path seen missing stays: it may have been
+    /// read before the build, and replay must notice that it is there now.
+    fn is_under_realised(&self, roots: &HashSet<Vec<u8>>) -> bool {
+        let path = match self {
+            Self::Stat {
+                kind: Kind::Missing,
+                ..
+            } => return false,
+            Self::File { path, .. }
+            | Self::Dir { path, .. }
+            | Self::Stat { path, .. }
+            | Self::Canon { path, .. }
+            | Self::ReadLink { path, .. } => path,
+            Self::Tree { root, .. } => root,
+            _ => return false,
+        };
+        // each ancestor at a component boundary, and the path itself
+        let ends = path.iter().enumerate().filter(|(_, b)| **b == b'/');
+        (ends.map(|(i, _)| i).chain([path.len()])).any(|i| roots.contains(&path[..i]))
     }
 }
 
@@ -188,7 +211,7 @@ impl Obs {
 /// directory a stranger can write names no program of its own. `Scm`
 /// implementations reach it through [`Trace::cmd`], which refuses a command
 /// the table does not hold.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Query {
     GitLsFiles,
     GitStatus,
@@ -333,9 +356,22 @@ pub fn cmd_hash(status: i32, stdout: &[u8]) -> Digest32 {
     h.finalize().into()
 }
 
+/// Zero denotes a tree that no recorder has observed. A new read set never
+/// takes an old one's identity, even when their recorder allocations are reused.
+fn next_readset() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .expect("read set ids exhausted")
+}
+
 struct Inner {
+    /// Sampled before the reads whose bytes this trace records.
+    stable_before: i64,
     obs: Mutex<Vec<Obs>>,
+    readset: AtomicU64,
     uncacheable: AtomicBool,
+    /// See [`Trace::realised`].
+    realised: Mutex<HashSet<Vec<u8>>>,
     /// Where the run keeps its entry, and what follows from a revision.
     store: Option<store::Store>,
 }
@@ -351,10 +387,22 @@ impl Trace {
 
     pub fn enabled_in(store: Option<store::Store>) -> Trace {
         Trace(Some(Arc::new(Inner {
+            stable_before: stable_before(),
             obs: Mutex::new(Vec::new()),
+            readset: AtomicU64::new(next_readset()),
             uncacheable: AtomicBool::new(false),
+            realised: Mutex::new(HashSet::new()),
             store,
         })))
+    }
+
+    /// What was seen at or below the realised output `out` is no
+    /// observation: the derivation fixes it (docs/explanation/caching.md).
+    /// A path seen missing stays, so replay notices that it is there.
+    pub fn realised(&self, out: &[u8]) {
+        if let Some(i) = &self.0 {
+            i.realised.lock().unwrap().insert(out.to_vec());
+        }
     }
 
     /// The answer that the store of the run keeps for `key`. It follows
@@ -374,10 +422,25 @@ impl Trace {
         self.0.is_some()
     }
 
+    pub(crate) fn readset_id(&self) -> Option<u64> {
+        Some(self.0.as_ref()?.readset.load(Ordering::Relaxed))
+    }
+
     pub fn record(&self, o: Obs) {
         if let Some(i) = &self.0 {
             i.obs.lock().unwrap().push(o);
         }
+    }
+
+    pub(crate) fn read_link(&self, path: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        let target = link_target(path)?;
+        if self.is_on() {
+            self.record(Obs::ReadLink {
+                path: path.to_vec(),
+                target: target.clone(),
+            });
+        }
+        Ok(target)
     }
 
     pub fn mark_uncacheable(&self) {
@@ -392,36 +455,108 @@ impl Trace {
             .is_some_and(|i| !i.uncacheable.load(Ordering::Relaxed))
     }
 
-    /// Every observation, deduplicated on (kind, subject); two observations
-    /// of one subject with different values are both kept.
+    /// Every distinct observation, in the order it was first recorded.
     pub fn take(&self) -> Vec<Obs> {
         let Some(i) = &self.0 else {
             return Vec::new();
         };
-        let all = mem::take(&mut *i.obs.lock().unwrap());
-        // one pass to find the subjects that repeat, and a second that encodes
-        // only those: comparing each repeat with every earlier observation was
-        // quadratic, and 80,000 of one subject took 12 s
-        let mut counts: HashMap<(u8, Cow<'_, [u8]>, u8), u32> = HashMap::with_capacity(all.len());
-        for o in &all {
-            *counts.entry(o.dedupe_key()).or_default() += 1;
-        }
-        let mut exact: HashSet<Vec<u8>> = HashSet::new();
-        let keep: Vec<bool> = all
+        let all = {
+            let mut obs = i.obs.lock().unwrap();
+            i.readset.store(next_readset(), Ordering::Relaxed);
+            let all = mem::take(&mut *obs);
+            let realised = i.realised.lock().unwrap();
+            if realised.is_empty() {
+                all
+            } else {
+                (all.into_iter())
+                    .filter(|o| !o.is_under_realised(&realised))
+                    .collect()
+            }
+        };
+        // Most subjects have one answer. Hash the full observation only
+        // when another answer for the same subject differs from the first.
+        let mut first = HashMap::with_capacity(all.len());
+        let mut other = HashSet::new();
+        let keep: Vec<_> = all
             .iter()
-            .map(|o| counts[&o.dedupe_key()] == 1 || exact.insert(wire::encode_obs(o)))
+            .map(|obs| match first.entry(obs.subject()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(obs);
+                    true
+                }
+                Entry::Occupied(entry) => *entry.get() != obs && other.insert(obs),
+            })
             .collect();
         all.into_iter()
             .zip(keep)
-            .filter_map(|(o, k)| k.then_some(o))
+            .filter_map(|(obs, keep)| keep.then_some(obs))
             .collect()
     }
 
-    /// A regular file whose bytes are in memory.
+    /// Record bytes provided by a caller that has already read the file.
     pub fn file(&self, path: &[u8], meta: &fs::Metadata, bytes: &[u8]) {
-        if self.is_on() {
-            self.record(file_obs(&sys::from_native(path), meta, sha256(bytes)));
+        self.record_bytes(path, meta, bytes, None);
+    }
+
+    fn record_bytes(
+        &self,
+        path: &[u8],
+        meta: &fs::Metadata,
+        bytes: &[u8],
+        stamp: Option<((u64, u64), i64)>,
+    ) {
+        let Some(inner) = &self.0 else { return };
+        // Streams such as procfs can change without updating their size or times.
+        if bytes.len() as u64 != meta.len() {
+            self.mark_uncacheable();
+        } else {
+            self.record(stamped_file_obs(
+                &sys::from_native(path),
+                meta,
+                sha256(bytes),
+                stamp,
+                true,
+                inner.stable_before,
+            ));
         }
+    }
+
+    /// Take the stamp before the read, from the descriptor that supplies the bytes.
+    pub(crate) fn read_with(
+        &self,
+        path: &[u8],
+        file: &fs::File,
+        meta: &fs::Metadata,
+        read: impl FnOnce(&fs::File) -> io::Result<Vec<u8>>,
+    ) -> io::Result<Vec<u8>> {
+        if !self.is_on() {
+            return read(file);
+        }
+        let stamp = sys::fs::opened_stamp(file, meta).ok();
+        let bytes = read(file)?;
+        self.record_bytes(path, meta, &bytes, stamp);
+        Ok(bytes)
+    }
+
+    pub(crate) fn read_open_file(
+        &self,
+        path: &Path,
+        file: &fs::File,
+        meta: &fs::Metadata,
+    ) -> io::Result<Vec<u8>> {
+        self.read_with(path.as_os_str().as_bytes(), file, meta, |mut f| {
+            let mut bytes = Vec::new();
+            f.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })
+    }
+
+    pub(crate) fn read_file(&self, path: &Path) -> io::Result<Vec<u8>> {
+        if !self.is_on() {
+            return fs::read(path);
+        }
+        let file = fs::File::open(path)?;
+        self.read_open_file(path, &file, &file.metadata()?)
     }
 
     pub fn stat(&self, path: &[u8], follow: bool, kind: Kind) {
@@ -434,11 +569,30 @@ impl Trace {
         }
     }
 
+    /// Preserve callers' fallback for failed probes without recording an
+    /// unobservable kind as evidence for that result.
+    pub(crate) fn record_stat(
+        &self,
+        path: &[u8],
+        follow: bool,
+        r: &io::Result<fs::Metadata>,
+    ) -> Kind {
+        match Kind::observed(r) {
+            Ok(kind) => {
+                self.stat(path, follow, kind);
+                kind
+            }
+            Err(_) => {
+                self.mark_uncacheable();
+                Kind::Missing
+            }
+        }
+    }
+
     /// Stats `path` and records what it saw; returns the kind.
     pub fn stat_now(&self, path: &[u8], follow: bool) -> Kind {
-        let kind = stat_kind(&sys::path_from_internal(&sys::from_native(path)), follow);
-        self.stat(path, follow, kind);
-        kind
+        let r = stat_metadata(&sys::native_path(&sys::from_native(path)), follow);
+        self.record_stat(path, follow, &r)
     }
 
     pub fn env(&self, name: &[u8]) {
@@ -544,7 +698,16 @@ impl Trace {
             // never read, 8.4 MB for one observation.
             let mut accepted: Vec<Vec<u8>> = a
                 .iter()
-                .filter(|p| p.starts_with(root))
+                .filter(|p| {
+                    let bytes = p.as_os_str().as_bytes();
+                    let root_bytes = root.as_os_str().as_bytes();
+                    // A literal slash is a component boundary on Unix.
+                    (cfg!(unix)
+                        && bytes
+                            .strip_prefix(root_bytes)
+                            .is_some_and(|rest| rest.starts_with(b"/")))
+                        || p.starts_with(root)
+                })
                 .map(|p| p.as_os_str().as_bytes().to_vec())
                 .collect();
             accepted.sort();
@@ -585,27 +748,44 @@ fn exec_bit(st: &fs::Metadata) -> u32 {
     if is_executable(st) { 0o100 } else { 0 }
 }
 
-/// An mtime this close to the present may share its timestamp with a write
-/// still to come: FAT counts in 2 s, and Windows may set it late. A future
-/// one comes from a clock ahead of ours, such as an NFS server's.
+/// Filesystems may timestamp distinct writes within two seconds identically.
 const RACY_NS: i64 = 2_000_000_000;
 
-/// Never an mtime a file has, so the next validation rehashes.
+/// A recorded mtime that requires validation by content.
 const UNTRUSTED_MTIME: i64 = i64::MIN;
 
-pub fn file_obs(path: &[u8], meta: &fs::Metadata, hash: Digest32) -> Obs {
-    let at = sys::path_from_internal(path);
-    let (dev, ino) = file_id(&at, meta);
-    let mtime = mtime_ns(meta);
-    let now = SystemTime::now()
+fn stable_before() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as i64);
-    let racy = mtime > now.saturating_sub(RACY_NS);
+        .ok()
+        .and_then(|d| i64::try_from(d.as_nanos()).ok())
+        .map_or(i64::MIN, |now| now.saturating_sub(RACY_NS))
+}
+
+/// A caller-supplied digest must be verified before trusting the pathname.
+pub fn file_obs(path: &[u8], meta: &fs::Metadata, hash: Digest32) -> Obs {
+    stamped_file_obs(path, meta, hash, None, true, i64::MIN)
+}
+
+fn stamped_file_obs(
+    path: &[u8],
+    meta: &fs::Metadata,
+    hash: Digest32,
+    stamp: Option<((u64, u64), i64)>,
+    follow: bool,
+    stable_before: i64,
+) -> Obs {
+    let ((dev, ino), ctime) = stamp.unwrap_or_default();
+    let mtime = mtime_ns(meta);
+    // A writer can restore mtime. A recent ctime can still match another
+    // write in the same tick, even if a slow read has since finished.
+    let trusted = ctime != 0 && mtime.max(ctime) < stable_before;
     Obs::File {
         path: path.to_vec(),
+        follow,
         size: meta.len(),
-        mtime_ns: if racy { UNTRUSTED_MTIME } else { mtime },
-        ctime_ns: ctime_ns(&at, meta),
+        mtime_ns: if trusted { mtime } else { UNTRUSTED_MTIME },
+        ctime_ns: ctime,
         dev,
         ino,
         hash,
@@ -613,12 +793,15 @@ pub fn file_obs(path: &[u8], meta: &fs::Metadata, hash: Digest32) -> Obs {
 }
 
 pub fn stat_kind(p: &Path, follow: bool) -> Kind {
-    let r = if follow {
+    Kind::of(&stat_metadata(p, follow))
+}
+
+pub(crate) fn stat_metadata(p: &Path, follow: bool) -> io::Result<fs::Metadata> {
+    if follow {
         fs::metadata(p)
     } else {
         fs::symlink_metadata(p)
-    };
-    Kind::of(&r)
+    }
 }
 
 /// sha256 of the sorted `(name, type)` listing of a directory, as `readDir`
@@ -687,7 +870,7 @@ pub fn read_dir_kinds(p: &Path) -> io::Result<Vec<(Vec<u8>, Kind)>> {
     for e in fs::read_dir(p)? {
         let e = e?;
         let kind = Kind::of_file_type(&e.file_type()?);
-        out.push((e.file_name().as_bytes().to_vec(), kind));
+        out.push((e.file_name().into_encoded_bytes(), kind));
     }
     Ok(out)
 }
@@ -712,11 +895,19 @@ pub struct TreeFp {
 }
 
 impl TreeFp {
+    pub(crate) fn is_complete(&self) -> bool {
+        self.ok
+    }
+
+    pub(crate) fn newest(&self) -> i64 {
+        self.newest
+    }
+
     /// Seeds the fingerprint with the root's own `lstat`, the one node the
     /// dump never offers to the filter. `None` when the root cannot be read.
     pub fn new(root: &Path) -> Option<TreeFp> {
         let mut fp = TreeFp {
-            root_len: root.as_os_str().as_bytes().len(),
+            root_len: nar::walk_root(root).len(),
             stat_h: Sha256::new(),
             seen_h: Sha256::new(),
             newest: i64::MIN,
@@ -730,12 +921,9 @@ impl TreeFp {
     /// answered. Rejected entries reach `seen_hash` only, as in `walk_fp`.
     pub fn entry(&mut self, p: &Path, t: FileType, accepted: bool) {
         let rel = &p.as_os_str().as_bytes()[self.root_len..];
-        self.seen_h.update((rel.len() as u64).to_le_bytes());
-        self.seen_h.update(rel);
-        self.seen_h.update([nar_kind(t).to_u8()]);
+        hash_tree_entry(&mut self.seen_h, rel, nar_kind(t));
         if accepted {
-            let rel = rel.to_vec();
-            self.stat(p, &rel);
+            self.stat(p, rel);
         }
     }
 
@@ -744,23 +932,9 @@ impl TreeFp {
             self.ok = false;
             return;
         };
-        let kind = Kind::of(&Ok(st.clone()));
         self.newest = self.newest.max(mtime_secs(&st));
-        self.stat_h.update((rel.len() as u64).to_le_bytes());
-        self.stat_h.update(rel);
-        self.stat_h.update([kind.to_u8()]);
-        self.stat_h.update(st.len().to_le_bytes());
-        self.stat_h.update(mtime_ns(&st).to_le_bytes());
-        let (dev, ino) = file_id(p, &st);
-        self.stat_h.update(ctime_ns(p, &st).to_le_bytes());
-        self.stat_h.update(dev.to_le_bytes());
-        self.stat_h.update(ino.to_le_bytes());
-        self.stat_h.update(exec_bit(&st).to_le_bytes());
-        if kind == Kind::Symlink {
-            match fs::read_link(p) {
-                Ok(t) => self.stat_h.update(t.as_os_str().as_bytes()),
-                Err(_) => self.ok = false,
-            }
+        if hash_tree_stat(&mut self.stat_h, p, rel, &st).is_err() {
+            self.ok = false;
         }
     }
 
@@ -772,6 +946,31 @@ impl TreeFp {
     }
 }
 
+fn hash_tree_entry(h: &mut Sha256, rel: &[u8], kind: Kind) {
+    h.update((rel.len() as u64).to_le_bytes());
+    h.update(rel);
+    h.update([kind.to_u8()]);
+}
+
+fn hash_tree_stat(h: &mut Sha256, path: &Path, rel: &[u8], st: &fs::Metadata) -> io::Result<Kind> {
+    let kind = Kind::of_file_type(&st.file_type());
+    hash_tree_entry(h, rel, kind);
+    let (dev, ino) = file_id(path, st);
+    let fields = [
+        st.len().to_le_bytes(),
+        mtime_ns(st).to_le_bytes(),
+        ctime_ns(path, st).to_le_bytes(),
+        dev.to_le_bytes(),
+        ino.to_le_bytes(),
+    ];
+    h.update(fields.as_flattened());
+    h.update(exec_bit(st).to_le_bytes());
+    if kind == Kind::Symlink {
+        h.update(fs::read_link(path)?.as_os_str().as_bytes());
+    }
+    Ok(kind)
+}
+
 /// Walks `root` like the NAR dump does (sorted entries, no descent into
 /// rejected directories) and hashes what `lstat` reports for every accepted
 /// entry (`stat_hash`) and the `(relative path, type)` of every entry the
@@ -780,57 +979,52 @@ pub fn tree_fingerprint(
     root: &Path,
     accepted: Option<&HashSet<PathBuf>>,
 ) -> io::Result<(Digest32, Digest32)> {
+    tree_fingerprint_with(root, &mut |p| accepts(accepted, p), true)
+}
+
+fn tree_fingerprint_with(
+    root: &Path,
+    accept: &mut dyn FnMut(&Path) -> bool,
+    hash_names: bool,
+) -> io::Result<(Digest32, Digest32)> {
     let mut stat_h = Sha256::new();
     let mut seen_h = Sha256::new();
-    walk_fp(root, b"", accepted, &mut stat_h, &mut seen_h, 0)?;
+    let mut names = hash_names.then_some(&mut seen_h);
+    walk_fp(root, &mut Vec::new(), accept, &mut stat_h, &mut names, 0)?;
     Ok((stat_h.finalize().into(), seen_h.finalize().into()))
 }
 
 fn walk_fp(
     path: &Path,
-    rel: &[u8],
-    accepted: Option<&HashSet<PathBuf>>,
+    rel: &mut Vec<u8>,
+    accept: &mut dyn FnMut(&Path) -> bool,
     stat_h: &mut Sha256,
-    seen_h: &mut Sha256,
+    seen_h: &mut Option<&mut Sha256>,
     depth: usize,
 ) -> io::Result<()> {
     if depth > 64 {
         return Err(io::Error::other("tree too deep"));
     }
     let st = fs::symlink_metadata(path)?;
-    let kind = Kind::of(&Ok(st.clone()));
-    stat_h.update((rel.len() as u64).to_le_bytes());
-    stat_h.update(rel);
-    stat_h.update([kind.to_u8()]);
-    stat_h.update(st.len().to_le_bytes());
-    stat_h.update(mtime_ns(&st).to_le_bytes());
-    let (dev, ino) = file_id(path, &st);
-    stat_h.update(ctime_ns(path, &st).to_le_bytes());
-    stat_h.update(dev.to_le_bytes());
-    stat_h.update(ino.to_le_bytes());
-    stat_h.update(exec_bit(&st).to_le_bytes());
-    match kind {
-        Kind::Symlink => {
-            let t = fs::read_link(path)?;
-            stat_h.update(t.as_os_str().as_bytes());
-        }
-        Kind::Directory => {
-            let mut entries = read_dir_kinds(path)?;
-            entries.sort();
-            for (name, ekind) in entries {
-                let child = path.join(OsStr::from_bytes(&name));
-                let mut crel = rel.to_vec();
-                crel.push(b'/');
-                crel.extend_from_slice(&name);
-                seen_h.update((crel.len() as u64).to_le_bytes());
-                seen_h.update(&crel);
-                seen_h.update([ekind.to_u8()]);
-                if accepts(accepted, &child) {
-                    walk_fp(&child, &crel, accepted, stat_h, seen_h, depth + 1)?;
-                }
+    let kind = hash_tree_stat(stat_h, path, rel, &st)?;
+    if kind == Kind::Directory {
+        let mut entries = read_dir_kinds(path)?;
+        entries.sort();
+        let parent_len = rel.len();
+        let mut child = PathBuf::new();
+        for (name, ekind) in entries {
+            path.clone_into(&mut child);
+            child.push(OsStr::from_bytes(&name));
+            rel.push(b'/');
+            rel.extend_from_slice(&name);
+            if let Some(seen) = seen_h {
+                hash_tree_entry(seen, rel, ekind);
             }
+            if accept(&child) {
+                walk_fp(&child, rel, accept, stat_h, seen_h, depth + 1)?;
+            }
+            rel.truncate(parent_len);
         }
-        _ => {}
     }
     Ok(())
 }
@@ -842,9 +1036,16 @@ pub fn tree_rehash(
     root: &Path,
     accepted: Option<&HashSet<PathBuf>>,
 ) -> io::Result<(Digest32, Digest32, Digest32, i64)> {
+    tree_rehash_with(root, &mut |p| accepts(accepted, p))
+}
+
+fn tree_rehash_with(
+    root: &Path,
+    accept: &mut dyn FnMut(&Path) -> bool,
+) -> io::Result<(Digest32, Digest32, Digest32, i64)> {
     let mut fp = TreeFp::new(root).ok_or_else(|| io::Error::other("tree is gone"))?;
     let mut filter = |p: &Path, t: FileType| -> bool {
-        let keep = accepts(accepted, p);
+        let keep = accept(p);
         fp.entry(p, t, keep);
         keep
     };
@@ -856,7 +1057,7 @@ pub fn tree_rehash(
     Ok((hash_to_digest(&h), seen_hash, stat_hash, newest))
 }
 
-fn nar_kind(t: FileType) -> Kind {
+pub(crate) fn nar_kind(t: FileType) -> Kind {
     match t {
         FileType::Regular => Kind::Regular,
         FileType::Directory => Kind::Directory,
@@ -897,6 +1098,42 @@ mod tests {
         t.record(o2.clone());
         let v = t.take();
         assert_eq!(v, vec![o1, o2]);
+    }
+
+    /// A read that saw the output missing is kept, or a hit would replay
+    /// `false`. Also when recorded after the build, as a concurrent probe
+    /// can be.
+    #[test]
+    fn a_read_before_the_build_stays_an_observation() {
+        let out = b"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-out";
+        let stat = |path: &[u8], kind| Obs::Stat {
+            path: path.to_vec(),
+            follow: true,
+            kind,
+        };
+        let t = Trace::enabled();
+        let before = stat(out, Kind::Missing);
+        t.record(before.clone());
+        t.realised(out);
+        let late = stat(
+            b"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-out/none",
+            Kind::Missing,
+        );
+        t.record(late.clone());
+        t.record(stat(out, Kind::Directory));
+        t.record(stat(
+            b"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-out/f",
+            Kind::Regular,
+        ));
+        let other = stat(
+            b"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-outer",
+            Kind::Missing,
+        );
+        t.record(other.clone());
+        assert_eq!(t.take(), vec![before, late, other]);
+        // the next read set starts after the build
+        t.record(stat(out, Kind::Directory));
+        assert!(t.take().is_empty());
     }
 
     /// `pathExists` on the same path 80,000 times cost 12 s to deduplicate,
@@ -965,6 +1202,17 @@ mod tests {
                 tree_fingerprint(&dir, accepted.as_ref()).unwrap()
             );
         }
+    }
+
+    #[rstest]
+    #[case("/")]
+    #[case("////////////////")]
+    fn rehash_matches_walk_with_trailing_separators(#[from(tree)] dir: Tree, #[case] suffix: &str) {
+        let mut spelling = dir.as_os_str().to_owned();
+        spelling.push(suffix);
+        let root = Path::new(&spelling);
+        let (_, seen, stat, _) = tree_rehash(root, None).unwrap();
+        assert_eq!((stat, seen), tree_fingerprint(root, None).unwrap());
     }
 
     #[rstest]

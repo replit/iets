@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,7 @@ use crate::log::{self, Activity};
 use crate::remote::closure;
 use crate::remote::copy::{self, Copying};
 use crate::remote::event::Event;
-use crate::remote::grpc::backend::Grpc;
+use crate::remote::grpc;
 use crate::remote::plan::{self, Object, Plan};
 use crate::remote::worker::wire::{self, write_object};
 use crate::remote::worker::{Connection, Missing, Options, Stats, Transport, default_socket};
@@ -161,6 +161,14 @@ pub trait Backend {
     /// Restores one output into `dir`, whose existence the caller checked.
     fn fetch(&mut self, store_path: &str, dir: &Path) -> Result<()>;
 
+    /// The references of `store_path`. They are the string context of what
+    /// an evaluation reads from it (primops.cc:prim_readFile).
+    fn references(&mut self, store_path: &str) -> Result<BTreeSet<StorePath>> {
+        Err(Error::Unsupported(format!(
+            "this builder cannot report the references of '{store_path}'"
+        )))
+    }
+
     /// An indirect GC root at `link` for `store_path`.
     fn add_root(&mut self, store_path: &str, link: &Path) -> Result<()>;
 
@@ -168,7 +176,7 @@ pub trait Backend {
     /// registered there first, and a symlink with its GC root where a link is
     /// named. `--no-link` names none, yet the path stays valid, as the build
     /// hook leaves it.
-    fn out_links(&mut self, links: &[(String, Option<String>)]) -> Result<()>;
+    fn out_links(&mut self, links: &[(String, Option<PathBuf>)]) -> Result<()>;
 
     fn note_connect(&mut self, d: Duration);
 
@@ -185,7 +193,7 @@ pub fn local() -> Transport {
 }
 
 /// The store paths `out_links` was given.
-pub fn link_targets(links: &[(String, Option<String>)]) -> Result<Vec<StorePath>> {
+pub fn link_targets(links: &[(String, Option<PathBuf>)]) -> Result<Vec<StorePath>> {
     links
         .iter()
         .map(|(p, _)| Ok(StorePath::parse(p)?))
@@ -193,10 +201,10 @@ pub fn link_targets(links: &[(String, Option<String>)]) -> Result<Vec<StorePath>
 }
 
 /// Makes each symlink that was asked for, as a GC root of `conn`'s store.
-pub fn add_roots(conn: &mut Connection, links: &[(String, Option<String>)]) -> Result<()> {
+pub fn add_roots(conn: &mut Connection, links: &[(String, Option<PathBuf>)]) -> Result<()> {
     for (path, link) in links {
         if let Some(link) = link {
-            conn.add_perm_root(path, Path::new(link))?;
+            conn.add_perm_root(path, link)?;
         }
     }
     Ok(())
@@ -209,7 +217,7 @@ pub fn open(
     on_event: &mut dyn FnMut(Event),
 ) -> Result<Box<dyn Backend>> {
     if let Transport::Grpc(cfg) = transport {
-        return Ok(Box::new(Grpc::open(cfg)?));
+        return grpc::open(cfg, options);
     }
     Ok(Box::new(Worker::open(transport, options, on_event)?))
 }
@@ -325,6 +333,7 @@ pub struct Worker {
     transport: Transport,
     options: Options,
     t: Timings,
+    built_outputs: HashMap<String, BTreeMap<String, Option<String>>>,
 }
 
 impl Worker {
@@ -342,6 +351,7 @@ impl Worker {
             conn,
             transport: transport.clone(),
             options: options.clone(),
+            built_outputs: HashMap::new(),
         })
     }
 }
@@ -457,6 +467,12 @@ impl Backend for Worker {
         let mut out: HashMap<String, Status> = HashMap::new();
         for r in &results {
             let drv = r.path.split('!').next().unwrap_or(&r.path).to_string();
+            if r.success() {
+                self.built_outputs
+                    .entry(drv.clone())
+                    .or_default()
+                    .extend(r.outputs.clone());
+            }
             let e = out.entry(drv).or_insert_with(Status::ok);
             if !r.success() {
                 let exit = log::build_exit(r.status, &r.msg);
@@ -479,6 +495,9 @@ impl Backend for Worker {
         drv: &str,
         on_event: &mut dyn FnMut(Event),
     ) -> Result<BTreeMap<String, Option<String>>> {
+        if let Some(outputs) = self.built_outputs.get(drv).filter(|o| !o.is_empty()) {
+            return Ok(outputs.clone());
+        }
         let t0 = Instant::now();
         let map = self.conn.query_derivation_output_map(drv, on_event)?;
         self.t.outputs += t0.elapsed();
@@ -507,11 +526,20 @@ impl Backend for Worker {
         Ok(())
     }
 
+    fn references(&mut self, store_path: &str) -> Result<BTreeSet<StorePath>> {
+        let info = (self.conn.query_path_info(store_path, &mut |_| {})?)
+            .ok_or_else(|| Error::Store(format!("the builder has no '{store_path}'")).local())?;
+        // an answer, so the connection is still good
+        (info.references.iter())
+            .map(|r| StorePath::parse(r).map_err(|e| Error::from(e).local()))
+            .collect()
+    }
+
     fn add_root(&mut self, store_path: &str, link: &Path) -> Result<()> {
         self.conn.add_perm_root(store_path, link)
     }
 
-    fn out_links(&mut self, links: &[(String, Option<String>)]) -> Result<()> {
+    fn out_links(&mut self, links: &[(String, Option<PathBuf>)]) -> Result<()> {
         if links.is_empty() {
             return Ok(());
         }

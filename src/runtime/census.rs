@@ -13,7 +13,14 @@ use super::value::{
 use super::word::Word;
 use crate::syntax::symbol::fx_bytes;
 use std::fmt::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+/// A census can outlive a replaced file table, including all its addresses.
+pub(crate) fn next_file_id() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .expect("file census IDs exhausted")
+}
 
 pub const SIZE_BUCKETS: [&str; 11] = [
     "0", "1", "2", "3-4", "5-8", "9-16", "17-32", "33-64", "65-128", "129-256", "257+",
@@ -97,7 +104,7 @@ pub struct Upd {
     /// Each new result: chain length, uses as left and as right operand.
     pub results: HashMap<*const AttrsObj, (u32, u32, u32)>,
     /// By the file of the `//`: path, count, bytes.
-    pub by_file: HashMap<usize, (&'static [u8], u64, u64)>,
+    pub by_file: HashMap<usize, (Box<[u8]>, u64, u64)>,
 }
 
 /// The branch `update_attrs` takes; read before the update, which may
@@ -158,6 +165,8 @@ pub struct Census {
     /// and forces of older thunks inside it (each one writes a value
     /// built inside the scope into memory that outlives it).
     pub scope_open: bool,
+    /// A parallel scope attempt made this arena's scope metrics incomplete.
+    pub scope_unavailable: bool,
     pub scope_thunks: HashSet<u64>,
     pub scope_escapes: u64,
     pub scope_start: usize,
@@ -181,9 +190,11 @@ fn by_bucket(counts: &[u64]) -> String {
 
 impl Census {
     /// Open an escape-tracking scope at `bytes` allocated; false when one
-    /// is already open (nested scopes are not tracked).
-    pub(crate) fn scope_enter(&mut self, bytes: usize) -> bool {
-        if self.scope_open {
+    /// is already open (nested scopes are not tracked). A parallel attempt
+    /// makes this arena's assessment unavailable, including later serial use.
+    pub(crate) fn scope_enter(&mut self, bytes: usize, parallel: bool) -> bool {
+        self.scope_unavailable |= parallel;
+        if self.scope_unavailable || self.scope_open {
             return false;
         }
         self.scope_open = true;
@@ -289,7 +300,7 @@ impl Census {
         b: &'static AttrsObj,
         out: Word,
         bytes: u64,
-        file: Option<(usize, &'static [u8])>,
+        file: Option<(usize, &[u8])>,
     ) {
         let u = &mut self.upd;
         let (la, lb) = (a.len_unmarked(), b.len_unmarked());
@@ -328,12 +339,14 @@ impl Census {
             u.results.insert(o, (chain, 0, 0));
         }
         if let Some((key, name)) = file {
-            let f = u.by_file.entry(key).or_insert((name, 0, 0));
+            let f = u.by_file.entry(key).or_insert_with(|| (name.into(), 0, 0));
             f.1 += 1;
             f.2 += bytes;
         }
     }
 
+    /// Covers this arena only, and other workers may still be marking its
+    /// objects.
     pub(crate) fn report(&self, out: &mut String) {
         let _ = writeln!(out, "--- census (IETS_STATS=2) ---");
         let _ = writeln!(out, "envs by slot count (count, bytes):");
@@ -343,13 +356,13 @@ impl Census {
             }
         }
         // SAFETY: every pointer was allocated in the arena, which lives
-        // until exit; the read-bit lives in the low bit of `up`.
+        // until exit.
         let (mut env_unread, mut env_unread_bytes) = (0u64, 0u64);
         let mut env_unread_by: [u64; 11] = [0; 11];
         let mut env_uncaptured_by: [u64; 11] = [0; 11];
         let mut env_uncaptured_bytes = 0u64;
         for (e, n) in &self.envs {
-            let up = unsafe { (**e).up } as usize;
+            let up = unsafe { (**e).marks() };
             if up & 1 == 0 {
                 env_unread += 1;
                 env_unread_bytes += (8 + 8 * *n) as u64;
@@ -374,13 +387,38 @@ impl Census {
             env_unread_bytes,
             by_bucket(&env_unread_by)
         );
+        // Allocation-time upper bounds stay in `self.attrs_hist`.
+        let mut attrs_hist = [[0u64; 11]; 10];
+        let mut never: [u64; 10] = [0; 10];
+        let mut never_bytes: [u64; 10] = [0; 10];
+        let mut once: [u64; 10] = [0; 10];
+        let mut iterated: [u64; 10] = [0; 10];
+        let mut total_bytes: [u64; 10] = [0; 10];
+        for a in &self.attrs {
+            let a = unsafe { &**a };
+            let o = a.origin as usize;
+            attrs_hist[o][size_bucket(a.len_unmarked())] += 1;
+            let bytes = a.initialized_bytes() as u64;
+            total_bytes[o] += bytes;
+            let flags = a.flags.load(Ordering::Relaxed);
+            let sel = flags & 0x7f;
+            if flags & 0x80 != 0 {
+                iterated[o] += 1;
+            }
+            if sel == 0 && flags & 0x80 == 0 {
+                never[o] += 1;
+                never_bytes[o] += bytes;
+            } else if sel == 1 && flags & 0x80 == 0 {
+                once[o] += 1;
+            }
+        }
         let _ = writeln!(out, "attrsets by producer and size (counts):");
         let _ = write!(out, "  {:>12}", "");
         for b in SIZE_BUCKETS {
             let _ = write!(out, " {b:>8}");
         }
         let _ = writeln!(out, " {:>9}", "total");
-        for (o, row) in self.attrs_hist.iter().enumerate() {
+        for (o, row) in attrs_hist.iter().enumerate() {
             let total: u64 = row.iter().sum();
             if total == 0 {
                 continue;
@@ -391,30 +429,9 @@ impl Census {
             }
             let _ = writeln!(out, " {total:>9}");
         }
-        let mut never: [u64; 10] = [0; 10];
-        let mut never_bytes: [u64; 10] = [0; 10];
-        let mut once: [u64; 10] = [0; 10];
-        let mut iterated: [u64; 10] = [0; 10];
-        let mut total_bytes: [u64; 10] = [0; 10];
-        for a in &self.attrs {
-            let a = unsafe { &**a };
-            let o = a.origin as usize;
-            let bytes = (8 + 16 * a.len()) as u64;
-            total_bytes[o] += bytes;
-            let sel = a.flags & 0x7f;
-            if a.flags & 0x80 != 0 {
-                iterated[o] += 1;
-            }
-            if sel == 0 && a.flags & 0x80 == 0 {
-                never[o] += 1;
-                never_bytes[o] += bytes;
-            } else if sel == 1 && a.flags & 0x80 == 0 {
-                once[o] += 1;
-            }
-        }
         let _ = writeln!(
             out,
-            "attrsets use: producer: total bytes / never selected nor iterated (bytes) / selected once only / iterated"
+            "attrsets use: producer: initialized bytes (unused union tail excluded) / never selected nor iterated (bytes) / selected once only / iterated"
         );
         for o in 0..10 {
             if total_bytes[o] == 0 {
@@ -470,7 +487,7 @@ impl Census {
         let mut uses = [0u64; 7];
         for (r, (_, left, right)) in &u.results {
             // SAFETY: results are arena sets, alive until exit.
-            let flags = unsafe { (**r).flags };
+            let flags = unsafe { (**r).flags.load(Ordering::Relaxed) };
             let sel = (flags & 0x7f) as u32;
             let iter = (flags >> 7) as u32;
             uses[match (sel + iter + left + right, sel, iter, left) {
@@ -528,7 +545,7 @@ impl Census {
         }
         let mut str_unread = 0u64;
         for s in &self.strings {
-            if unsafe { (**s).flags } == 0 {
+            if unsafe { (**s).flags.load(Ordering::Relaxed) } == 0 {
                 str_unread += 1;
             }
         }
@@ -560,7 +577,7 @@ impl Census {
         let mut list_unread_bytes = 0u64;
         for l in &self.lists {
             let l = unsafe { &**l };
-            if l.flags == 0 {
+            if l.flags.load(Ordering::Relaxed) == 0 {
                 list_unread += 1;
                 list_unread_bytes += (8 + 8 * l.len as usize) as u64;
             }
@@ -578,18 +595,25 @@ impl Census {
             self.lambda_closed
         );
         let _ = writeln!(out, "unsafeGetAttrPos calls: {}", self.get_attr_pos_calls);
-        let t = &self.try_scopes;
-        let _ = writeln!(
-            out,
-            "tryEval scopes (outermost): calls={} failed={} bytes inside failed={} failed without escape={} ({} bytes)",
-            t[0], t[1], t[2], t[3], t[4]
-        );
-        let j = &self.job_scopes;
-        let _ = writeln!(
-            out,
-            "eval-jobs units: {} ({} bytes inside); without escape: {} ({} bytes)",
-            j[0], j[1], j[2], j[3]
-        );
+        if !self.scope_unavailable {
+            let t = &self.try_scopes;
+            let _ = writeln!(
+                out,
+                "tryEval scopes (outermost): calls={} failed={} bytes inside failed={} failed without escape={} ({} bytes)",
+                t[0], t[1], t[2], t[3], t[4]
+            );
+            let j = &self.job_scopes;
+            let _ = writeln!(
+                out,
+                "eval-jobs units: {} ({} bytes inside); without escape: {} ({} bytes)",
+                j[0], j[1], j[2], j[3]
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "scoped-release assessment: unavailable (parallel scope attempted)"
+            );
+        }
         let mut files: Vec<(u32, u64)> = self.ir_by_file.clone();
         files.sort_by_key(|f| Reverse(f.1));
         let total: u64 = files.iter().map(|f| f.1).sum();
@@ -602,5 +626,23 @@ impl Census {
         for (f, b) in files.iter().take(12) {
             let _ = writeln!(out, "  file{f} {b}");
         }
+    }
+}
+
+#[cfg(test)]
+mod scope_availability_tests {
+    use super::Census;
+
+    #[test]
+    fn parallel_scope_attempt_stays_unavailable() {
+        let mut c = Census::default();
+        assert!(c.scope_enter(0, false));
+        assert_eq!(c.scope_leave(7), (7, 0));
+        assert!(!c.scope_enter(7, true));
+        assert!(!c.scope_enter(7, false));
+        let mut out = String::new();
+        c.report(&mut out);
+        assert!(out.contains("scoped-release assessment: unavailable"));
+        assert!(!out.contains("tryEval scopes ("));
     }
 }

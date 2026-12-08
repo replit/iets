@@ -1,21 +1,22 @@
 //! A locked reference's tree: read from `/nix/store` when it is there, else
 //! from the user-level input store (`crate::treestore`), else substituted by
-//! a daemon if one is reachable, else downloaded into the input store by
-//! iets itself (`github`, `gitlab`, `sourcehut`, `tarball`, and `git` as a
-//! clone). Any other type is unsupported.
+//! a daemon if one is reachable, else fetched by iets itself (`github`,
+//! `gitlab`, `sourcehut`, `tarball`, `file`, and `git`).
 //!
 //! The `narHash` is known before the fetch, so the tree names itself and the
-//! input store refuses anything that does not hash to it.
+//! input store refuses anything that does not hash to it. A forge input with
+//! only a `rev` is hashed after the download instead (`by_rev`).
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use std::{result, slice};
 
 use super::scm::{Commit, Entry};
-use super::{AttrVal, Attrs, Tree, parse_nar_hash, str_attr, to_url};
+use super::{AttrVal, Attrs, Tree, parse_nar_hash, refs, revs, str_attr, to_url};
 use crate::builtins::{fetch_git, store_hooks};
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::fetch::http::{self, Limits};
@@ -37,6 +38,12 @@ use crate::{config, trace};
 /// prefetch-inputs` are the callers, and they must agree on the name.
 pub fn locked(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
     let Some(nar_hash) = str_attr(attrs, "narHash") else {
+        if is_forge_type(attrs) && str_attr(attrs, "rev").is_some_and(flakeref::is_rev) {
+            return by_rev(ev, attrs, pos);
+        }
+        if !ev.pure() && str_attr(attrs, "type") == Some("tarball") {
+            return unlocked_tarball(ev, attrs, pos);
+        }
         let msg = format!(
             "cannot fetch unlocked input '{}' (no narHash); run nix flake lock",
             to_url(attrs)
@@ -62,6 +69,183 @@ pub fn locked(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
         subdir: String::new(),
         counter: None,
     })
+}
+
+/// A forge input with a `rev` and no `narHash`: the archive is downloaded and
+/// its tree named by its own hash. `revs` keeps the hash for the next run.
+fn by_rev(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
+    let name = to_url(attrs);
+    let fail = |e: String| {
+        Error::boxed(
+            ErrorKind::Eval,
+            format!("iets: cannot fetch input '{name}': {e}"),
+            pos,
+        )
+    };
+    let (url, headers) = tarball_url(nix_conf(ev.session()), attrs).map_err(fail)?;
+    let dir = revs::dir(None);
+    let known = |dir: &Option<_>| dir.as_deref().and_then(|d| revs::get(d, &url, ev.trace()));
+    let (hash, last_modified) = match known(&dir) {
+        Some(known) => known,
+        None => {
+            let tag = format!("rev-{}", revs::file_name(&url));
+            let _fetching = treestore::fetch_lock(&tag, || {
+                log::evaluation_message(&format!(
+                    "iets: waiting for another process to fetch input '{name}'"
+                ))
+            });
+            match known(&dir) {
+                Some(known) => known,
+                None => {
+                    // This run had to acquire the mapping and publish the fetched tree.
+                    ev.trace().mark_uncacheable();
+                    log::evaluation_message(&format!("iets: fetching input '{name}'"));
+                    let (_, hash, date, _) =
+                        fetch_unnamed(ev, &url, &headers, &tag, "source").map_err(fail)?;
+                    if let Some(dir) = &dir {
+                        revs::put(dir, &url, &hash, date);
+                    }
+                    (hash, date)
+                }
+            }
+        }
+    };
+    named(ev, attrs, &hash, Some(last_modified), pos)
+}
+
+/// A `tarball` input without a `narHash`, in an impure evaluation: what the
+/// URL serves now. The evaluation is not cached, since the next download may
+/// differ. When the server names an immutable URL (the lockable tarball
+/// protocol), the tree is the input of that URL.
+fn unlocked_tarball(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
+    let name = to_url(attrs);
+    let fail = |e: String| {
+        Error::boxed(
+            ErrorKind::Eval,
+            format!("iets: cannot fetch input '{name}': {e}"),
+            pos,
+        )
+    };
+    ev.trace().mark_uncacheable();
+    let (url, headers) = tarball_url(nix_conf(ev.session()), attrs).map_err(fail)?;
+    fetchable(&url, pos)?;
+    log::evaluation_message(&format!("iets: fetching input '{name}'"));
+    let (_, hash, date, link) =
+        fetch_unnamed(ev, &url, &headers, &url_tag(&url), "source").map_err(fail)?;
+    let immutable = link
+        .map(|l| immutable_input(&l))
+        .transpose()
+        .map_err(fail)?;
+    // tarball.cc: an archive without a date has no `lastModified`
+    named(
+        ev,
+        immutable.as_ref().unwrap_or(attrs),
+        &hash,
+        Some(date).filter(|d| *d != 0),
+        pos,
+    )
+}
+
+/// tarball.cc:getAccessor: the input that the `Link: <URL>; rel="immutable"`
+/// header of a download names. Its `rev`, `revCount` and `lastModified`
+/// describe the tree; its `narHash` gives way to the hash of the download.
+fn immutable_input(link: &str) -> result::Result<Attrs, String> {
+    let mut input = flakeref::parse(link).map_err(|e| e.to_string())?.input;
+    if str_attr(&input, "type") != Some("tarball") {
+        return Err(
+            "tarball 'Link' headers that redirect to non-tarball URLs are not supported".into(),
+        );
+    }
+    if let Some(rev) = str_attr(&input, "rev").filter(|r| !flakeref::is_rev(r)) {
+        return Err(format!("'{rev}' in the 'Link' header is not a revision"));
+    }
+    input.remove("narHash");
+    Ok(input)
+}
+
+/// The tree of an input that was fetched without a `narHash`, now that the
+/// download gave one.
+fn named(
+    ev: &mut Evaluator,
+    attrs: &Attrs,
+    hash: &Hash,
+    last_modified: Option<u64>,
+    pos: Pos,
+) -> EvalResult<Tree> {
+    let mut attrs = attrs.clone();
+    attrs.insert("narHash".into(), AttrVal::Str(hash.to_sri()));
+    if let Some(at) = last_modified {
+        attrs
+            .entry("lastModified".into())
+            .or_insert(AttrVal::Int(at));
+    }
+    locked(ev, &attrs, pos)
+}
+
+/// An unhashed fetch of a URL that only Nix can fetch is unsupported, so
+/// that classic mode falls back.
+fn fetchable(url: &str, pos: Pos) -> EvalResult<()> {
+    let scheme = url.split_once(':').map_or("", |(s, _)| s);
+    if ["http", "https", "file"]
+        .iter()
+        .any(|s| scheme.eq_ignore_ascii_case(s))
+    {
+        return Ok(());
+    }
+    bail!(
+        ErrorKind::Unsupported,
+        pos,
+        "iets does not fetch '{scheme}' URLs without a hash"
+    )
+}
+
+/// The temporary directory of a download whose store path is not known yet.
+fn url_tag(url: &str) -> String {
+    format!("url-{}", revs::file_name(url))
+}
+
+/// `builtins.fetchTarball` without a `sha256`, in an impure evaluation: the
+/// tree the archive at `url` unpacks to, under `name`.
+pub fn fetch_tarball_unhashed(
+    ev: &mut Evaluator,
+    url: &str,
+    name: &str,
+    pos: Pos,
+) -> EvalResult<StorePath> {
+    ev.trace().mark_uncacheable();
+    fetchable(url, pos)?;
+    let shown = http::shown(url);
+    fetch_unnamed(ev, url, &[], &url_tag(url), name)
+        .map(|(sp, ..)| sp)
+        .map_err(|e| {
+            Error::boxed(
+                ErrorKind::Eval,
+                format!("unable to download '{shown}': {e}"),
+                pos,
+            )
+        })
+}
+
+/// Downloads the archive at `url` into the input store as the tree `name`.
+/// Returns its store path, its NAR hash, the newest member time, and the
+/// immutable URL the server named, if any. `tag` names the temporary
+/// directory.
+fn fetch_unnamed(
+    ev: &mut Evaluator,
+    url: &str,
+    headers: &[(String, String)],
+    tag: &str,
+    name: &str,
+) -> result::Result<(StorePath, Hash, u64, Option<String>), String> {
+    let staged = treestore::stage(tag).ok_or("no cache directory to hold it")?;
+    let mut spool = spool::Spool::create_in(staged.dir()).map_err(|e| e.to_string())?;
+    let limits = Limits::new(nix_conf(ev.session())).map_err(|e| e.to_string())?;
+    let (_, link) = http::get_or_read_linked(url, headers, limits, true, &mut spool)
+        .map_err(|e| e.to_string())?;
+    let (tree, last_modified) =
+        spool::Tree::index_dated(spool, limits.max_size).map_err(|e| e.to_string())?;
+    let (sp, hash) = store_tree(ev, name, tree)?;
+    Ok((sp, hash, last_modified, link))
 }
 
 /// The lock file's name for a locked input, else its attrs as a URL.
@@ -98,20 +282,12 @@ impl Clone for LazyStore {
 }
 
 impl LazyStore {
-    fn get(&mut self) -> Option<&mut Connection> {
+    fn get(&mut self, session: &Session) -> Option<&mut Connection> {
         if !self.tried {
             self.tried = true;
-            let session = Session::current();
-            match Transport::parse(&nix_conf(&session).store()) {
-                Some(Transport::Grpc(_)) | None => {}
-                // a missing daemon is not an error: the input store holds the
-                // fetched inputs and evaluation writes no store
-                Some(t) => {
-                    if let Ok(c) = Connection::open(&t, &mut |_| {}) {
-                        self.conn = Some(c);
-                    }
-                }
-            }
+            // A missing daemon is not an error: the input store holds the
+            // fetched inputs and evaluation writes no store.
+            self.conn = eval_store(session).and_then(|t| Connection::open(&t, &mut |_| {}).ok());
         }
         self.conn.as_mut()
     }
@@ -130,14 +306,19 @@ struct Validity {
 impl Validity {
     /// `None` when there is no local daemon to ask. The first query also asks
     /// about `more`, which the evaluation is likely to ask about next.
-    fn registered(&mut self, path: &str, more: impl FnOnce() -> Vec<String>) -> Option<bool> {
+    fn registered(
+        &mut self,
+        session: &Session,
+        path: &str,
+        more: impl FnOnce() -> Vec<String>,
+    ) -> Option<bool> {
         if self.valid.contains(path) {
             return Some(true);
         }
         let mut ask = vec![path.to_string()];
         if !self.tried {
             self.tried = true;
-            self.conn = local_daemon();
+            self.conn = local_daemon(session);
             if self.conn.is_some() {
                 ask.extend(more());
             }
@@ -155,8 +336,12 @@ impl Validity {
     }
 }
 
-pub(crate) fn local_daemon() -> Option<Connection> {
-    match Transport::parse(&nix_conf(&Session::current()).store())? {
+fn eval_store(session: &Session) -> Option<Transport> {
+    Transport::parse_worker(&nix_conf(session).store(), &session.env).ok()?
+}
+
+pub(crate) fn local_daemon(session: &Session) -> Option<Connection> {
+    match eval_store(session)? {
         t @ Transport::Unix(_) => Connection::open(&t, &mut |_| {}).ok(),
         _ => None,
     }
@@ -190,7 +375,7 @@ pub fn valid_in_store(
         validity
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .registered(&full, locked)
+            .registered(ev.session(), &full, locked)
     };
     match valid_kind(Path::new(&full), method, hash, registered) {
         Some(kind) => {
@@ -242,19 +427,20 @@ fn hashes_to(path: &Path, method: IngestionMethod, hash: &Hash) -> bool {
 /// `Store::substitutePaths` and answers with the paths it now has
 /// (daemon.cc:performOp, >= 1.27). Nothing is evaluated or built.
 fn substitute(ev: &mut Evaluator, store_path: &str) -> bool {
-    let Some(conn) = ev.store.get() else {
+    let session = ev.session().clone();
+    let Some(conn) = ev.store.get(&session) else {
         return false;
     };
     // the daemon's own lines, such as a substituter it retries
     let mut said = |e: event::Event| {
         if let event::Event::Log(l) = e {
-            log::line(&String::from_utf8_lossy(&l.line));
+            log::evaluation_message(&String::from_utf8_lossy(&l.line));
         }
     };
     match conn.substitute_paths(slice::from_ref(&store_path.to_string()), &mut said) {
         Ok(valid) => valid.iter().any(|p| p == store_path),
         Err(e) => {
-            log::line(&format!("iets: cannot substitute '{store_path}': {e}"));
+            log::evaluation_message(&format!("iets: cannot substitute '{store_path}': {e}"));
             false
         }
     }
@@ -262,10 +448,10 @@ fn substitute(ev: &mut Evaluator, store_path: &str) -> bool {
 
 /// A remote input's tree must be readable at its store path so `import` reads
 /// exactly what Nix reads. `/nix/store` is used when it has the tree, then the
-/// user-level input store; a tarball-shaped input in neither is downloaded into
+/// user-level input store; archives and files in neither are downloaded into
 /// that, and reads come out of the spool by offset (`crate::treestore`). A
 /// reachable daemon is asked to substitute first, since a local copy beats a
-/// download. A `git` input is cloned, and any other type is unsupported.
+/// download. Git inputs use their local checkout or a clone.
 /// Never called for the root tree or a `path` input.
 pub fn ensure_readable(
     ev: &mut Evaluator,
@@ -285,16 +471,21 @@ pub fn ensure_readable(
         return Ok(());
     }
     let name = input_name(ev, attrs);
-    log::line(&format!(
+    log::evaluation_message(&format!(
         "iets: input '{name}' is not in the store ({full}), fetching it"
     ));
+    let plain_file = str_attr(attrs, "type") == Some("file");
     if substitute(ev, &full) {
-        ev.trace()
-            .stat(full.as_bytes(), true, trace::Kind::Directory);
+        let kind = if plain_file {
+            trace::Kind::Regular
+        } else {
+            trace::Kind::Directory
+        };
+        ev.trace().stat(full.as_bytes(), true, kind);
         return Ok(());
     }
-    if is_tarball_type(attrs) {
-        let entry = fetch_tarball(ev, sp, attrs, pos)?;
+    if plain_file || is_tarball_type(attrs) {
+        let entry = fetch_locked_download(ev, sp, attrs, plain_file, pos)?;
         adopt(ev, sp, &entry);
         return Ok(());
     }
@@ -357,10 +548,8 @@ impl Building {
     }
 }
 
-/// The tree of a revision as the store path `name` gives it, readable there
-/// when this returns: `/nix/store` when it holds the tree, else the input
-/// store, which takes it in when it does not have it. The tree is hashed
-/// first, since nothing names it before.
+/// The tree of a revision, readable at the store path `name` and its NAR
+/// hash give when this returns (`store_tree`).
 pub fn store_commit(
     ev: &mut Evaluator,
     name: &str,
@@ -395,10 +584,21 @@ pub fn store_commit(
         root.dir(dirs).0.insert(last.to_vec(), Built::Leaf(node));
     }
     let tree = spool::Tree::spooled(file, root.node());
+    store_tree(ev, name, tree).map_err(fail)
+}
+
+/// Makes `tree` readable at the store path its NAR hash and `name` give:
+/// `/nix/store` when it holds the tree, else the input store, which takes it
+/// in when it does not have it.
+fn store_tree(
+    ev: &mut Evaluator,
+    name: &str,
+    tree: spool::Tree,
+) -> result::Result<(StorePath, Hash), String> {
     let mut h = Hasher::new(HashAlgo::Sha256);
-    tree.dump(&mut h).map_err(|e| fail(e.to_string()))?;
+    tree.dump(&mut h).map_err(|e| e.to_string())?;
     let hash = h.finish();
-    let sp = treestore::store_path(name, &hash).map_err(|e| fail(e.to_string()))?;
+    let sp = treestore::store_path(name, &hash).map_err(|e| e.to_string())?;
     ev.known.lock().entry(sp.clone()).or_default();
     if valid_in_store(ev, &sp, IngestionMethod::Recursive, &hash) {
         return Ok((sp, hash));
@@ -407,11 +607,11 @@ pub fn store_commit(
         Some(entry) => entry,
         None => {
             let staged = treestore::stage(sp.base_name())
-                .ok_or_else(|| fail("iets has no cache directory to hold a Git tree".into()))?;
+                .ok_or("iets has no cache directory to hold the tree")?;
             treestore::put(name, IngestionMethod::Recursive, &hash, staged, tree).map_err(|e| {
                 match e {
-                    Rejected::Io(e) => fail(e.to_string()),
-                    _ => fail("iets cannot keep a Git tree in the input store".into()),
+                    Rejected::Io(e) => e.to_string(),
+                    _ => "iets cannot keep the tree in the input store".into(),
                 }
             })?
         }
@@ -421,46 +621,69 @@ pub fn store_commit(
 }
 
 /// tarball.cc:downloadFile for `builtins.fetchurl`: the bytes `url` serves, as
-/// the flat fixed output `name` whose bytes hash to `expected`. The path is
-/// known before the download, so `/nix/store` or the input store may hold it
-/// already, as primops/fetchTree.cc:fetch checks first. Not substituted, as in
-/// Nix (NixOS/nix#4313).
+/// the flat fixed output `name` whose bytes hash to `expected`. With it the
+/// path is known before the download, so `/nix/store` or the input store may
+/// hold it already, as primops/fetchTree.cc:fetch checks first. Without it
+/// the download gives the hash. Not substituted, as in Nix (NixOS/nix#4313).
 pub fn fetch_file(
     ev: &mut Evaluator,
     url: &str,
     name: &str,
-    expected: Hash,
+    expected: Option<Hash>,
     pos: Pos,
 ) -> EvalResult<StorePath> {
     let fail = |e: String| Error::boxed(ErrorKind::Eval, e, pos);
     // before any cache answers, so that what is allowed does not depend on one
     let local = local_file(ev, url, pos)?;
-    let sp = treestore::file_path(name, &expected).map_err(|e| fail(e.to_string()))?;
-    ev.known.lock().entry(sp.clone()).or_default();
-    if valid_in_store(ev, &sp, IngestionMethod::Flat, &expected) {
-        return Ok(sp);
-    }
-    if let Some(entry) = treestore::get(sp.base_name()) {
-        adopt_file(ev, &sp, &entry, expected);
-        return Ok(sp);
-    }
     let shown = http::shown(url);
-    let _fetching = treestore::fetch_lock(sp.base_name(), || {
-        log::line(&format!(
+    let waiting = || {
+        log::evaluation_message(&format!(
             "iets: waiting for another process to download '{shown}'"
         ))
-    });
-    if let Some(entry) = treestore::reopen(sp.base_name()) {
-        adopt_file(ev, &sp, &entry, expected);
-        return Ok(sp);
-    }
+    };
+    let (tag, _fetching) = match &expected {
+        Some(expected) => {
+            let sp = treestore::file_path(name, expected).map_err(|e| fail(e.to_string()))?;
+            ev.known.lock().entry(sp.clone()).or_default();
+            if valid_in_store(ev, &sp, IngestionMethod::Flat, expected) {
+                return Ok(sp);
+            }
+            if let Some(entry) = treestore::get(sp.base_name()) {
+                adopt_file(ev, &sp, &entry, *expected);
+                return Ok(sp);
+            }
+            let fetching = treestore::fetch_lock(sp.base_name(), waiting);
+            if let Some(entry) = treestore::reopen(sp.base_name()) {
+                adopt_file(ev, &sp, &entry, *expected);
+                return Ok(sp);
+            }
+            (sp.base_name().to_string(), fetching)
+        }
+        // an impure fetch of what the URL serves now
+        None => {
+            ev.trace().mark_uncacheable();
+            fetchable(url, pos)?;
+            let tag = url_tag(url);
+            let fetching = treestore::fetch_lock(&tag, waiting);
+            (tag, fetching)
+        }
+    };
     let cannot = |e: String| fail(format!("unable to download '{shown}': {e}"));
-    let staged = treestore::stage(sp.base_name())
+    let staged = treestore::stage(&tag)
         .ok_or_else(|| cannot("iets has no cache directory to hold it".into()))?;
     let mut spool = spool::Spool::create_in(staged.dir()).map_err(|e| cannot(e.to_string()))?;
     let limits = Limits::new(nix_conf(ev.session())).map_err(|e| cannot(e.to_string()))?;
     download(ev, url, local, &[], limits, false, &mut spool).map_err(cannot)?;
     let tree = spool::Tree::file(spool).map_err(|e| cannot(e.to_string()))?;
+    let expected = match expected {
+        Some(expected) => expected,
+        None => tree
+            .file_hash(HashAlgo::Sha256)
+            .map_err(|e| cannot(e.to_string()))?
+            .ok_or_else(|| cannot("the download is not one file".into()))?,
+    };
+    let sp = treestore::file_path(name, &expected).map_err(|e| fail(e.to_string()))?;
+    ev.known.lock().entry(sp.clone()).or_default();
     let entry = treestore::put(name, IngestionMethod::Flat, &expected, staged, tree).map_err(
         |e| match e {
             Rejected::Mismatch(got) => {
@@ -487,7 +710,7 @@ pub fn fetch_file(
 /// through the accessor a `readFile` uses, which follows no link out of what
 /// the evaluation may read (docs/explanation/pure-eval-and-local-sources.md).
 /// `None` for any other URL and in impure evaluation, where
-/// [`http::get`] reads the file as libcurl does.
+/// [`http::get_or_read`] reads the file as libcurl does.
 fn local_file(ev: &Evaluator, url: &str, pos: Pos) -> EvalResult<Option<SrcPath>> {
     if !ev.pure() {
         return Ok(None);
@@ -499,7 +722,7 @@ fn local_file(ev: &Evaluator, url: &str, pos: Pos) -> EvalResult<Option<SrcPath>
     Ok(Some(at))
 }
 
-/// [`http::get`], or the read of the [`local_file`] the URL names.
+/// [`http::get_or_read`], or the read of the [`local_file`] the URL names.
 fn download(
     ev: &Evaluator,
     url: &str,
@@ -510,7 +733,8 @@ fn download(
     sink: &mut dyn Write,
 ) -> result::Result<u64, String> {
     let Some(at) = local else {
-        return http::get(url, headers, limits, decompress, sink).map_err(|e| e.to_string());
+        return http::get_or_read(url, headers, limits, decompress, sink)
+            .map_err(|e| e.to_string());
     };
     let bytes = at.read(ev, false).map_err(|(_, e)| {
         let path = http::local_path(url).unwrap_or_default();
@@ -530,12 +754,7 @@ fn check_local(ev: &Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<()> {
         return Ok(());
     };
     if str_attr(attrs, "type") == Some("git") {
-        let url = url.strip_prefix("git+").unwrap_or(url);
-        let dir = match url.strip_prefix('/') {
-            Some(_) => Some(url.to_string()),
-            None => flakeref::file_url_path(url),
-        };
-        if let Some(dir) = dir {
+        if let Some(dir) = fetch_git::local_git_path(url) {
             store_hooks::local_dir(ev, dir.as_bytes(), pos)?;
         }
         return Ok(());
@@ -562,19 +781,25 @@ fn adopt_file(ev: &mut Evaluator, sp: &StorePath, entry: &StoredTree, flat: Hash
 /// forge headers. The file cannot change under a running evaluation.
 pub fn nix_conf(s: &Session) -> &config::Config {
     s.nix_conf
-        .get_or_init(|| config::Config::read(&[]).unwrap_or_else(|_| config::Config::empty()))
+        .get_or_init(|| config::Config::read_in(&s.env, &[]).unwrap_or_default())
 }
 
 /// The types whose fetch is "download one archive and unpack it"
 /// (github.cc:GitArchiveInputScheme, tarball.cc:TarballInputScheme). `git` is
 /// not here: it needs a repository (`fetch_git_input`).
-/// `file` is not either: its store path is the flat hash of the bytes under the
-/// input's name, which the lock's `narHash` does not give, so iets cannot say
-/// where the file belongs before it has it.
+/// `file` is downloaded as-is, without unpacking.
 fn is_tarball_type(attrs: &Attrs) -> bool {
     matches!(
         str_attr(attrs, "type").unwrap_or(""),
         "github" | "gitlab" | "sourcehut" | "tarball"
+    )
+}
+
+/// The types that name a commit of a repository on a forge.
+fn is_forge_type(attrs: &Attrs) -> bool {
+    matches!(
+        str_attr(attrs, "type").unwrap_or(""),
+        "github" | "gitlab" | "sourcehut"
     )
 }
 
@@ -615,6 +840,105 @@ fn access_header(ty: &str, token: &str) -> (String, String) {
     }
 }
 
+struct Forge<'a> {
+    host: &'a str,
+    owner: &'a str,
+    repo: &'a str,
+    headers: Vec<(String, String)>,
+}
+
+fn forge<'a>(cfg: &config::Config, attrs: &'a Attrs) -> result::Result<Forge<'a>, String> {
+    let ty = str_attr(attrs, "type").unwrap_or("");
+    let owner = str_attr(attrs, "owner").ok_or("the lock has no 'owner'")?;
+    let repo = str_attr(attrs, "repo").ok_or("the lock has no 'repo'")?;
+    let default_host = match ty {
+        "gitlab" => "gitlab.com",
+        "sourcehut" => "git.sr.ht",
+        _ => "github.com",
+    };
+    let host = str_attr(attrs, "host").unwrap_or(default_host);
+    let headers = access_token(cfg, host, &format!("{host}/{owner}/{repo}"))
+        .map(|t| vec![access_header(ty, &t)])
+        .unwrap_or_default();
+    Ok(Forge {
+        host,
+        owner,
+        repo,
+        headers,
+    })
+}
+
+/// github.cc:getRevFromRef for `github` and `gitlab`: the request that asks
+/// the forge which commit `ref` names, `HEAD` without one.
+fn ref_url(
+    cfg: &config::Config,
+    attrs: &Attrs,
+) -> result::Result<(String, Vec<(String, String)>), String> {
+    let Forge {
+        host,
+        owner,
+        repo,
+        headers,
+    } = forge(cfg, attrs)?;
+    let r#ref = flakeref::encode(str_attr(attrs, "ref").unwrap_or("HEAD"), "/");
+    let url = match str_attr(attrs, "type").unwrap_or("") {
+        "gitlab" => format!(
+            "https://{host}/api/v4/projects/{owner}%2F{repo}/repository/commits?ref_name={ref}"
+        ),
+        "github" if host == "github.com" => {
+            format!("https://api.{host}/repos/{owner}/{repo}/commits/{ref}")
+        }
+        "github" => format!("https://{host}/api/v3/repos/{owner}/{repo}/commits/{ref}"),
+        ty => return Err(format!("iets cannot resolve the ref of a '{ty}' input")),
+    };
+    Ok((url, headers))
+}
+
+/// The `rev` in a forge's answer to [`ref_url`].
+fn rev_in(ty: &str, body: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let rev = match ty {
+        "gitlab" => v.get(0)?.get("id")?,
+        _ => v.get("sha")?,
+    };
+    rev.as_str()
+        .filter(|r| flakeref::is_rev(r))
+        .map(str::to_owned)
+}
+
+/// The commit an unlocked `github` or `gitlab` reference names now. The
+/// answer changes with time, so the run is not cached.
+pub fn resolve_ref(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<String> {
+    let name = to_url(attrs);
+    let fail = |e: String| {
+        Error::boxed(
+            ErrorKind::Eval,
+            format!("iets: cannot resolve the ref of input '{name}': {e}"),
+            pos,
+        )
+    };
+    let cfg = nix_conf(ev.session());
+    let (url, headers) = ref_url(cfg, attrs).map_err(fail)?;
+    let ttl = cfg.int("tarball-ttl").ok().flatten().unwrap_or(3600);
+    let limits = Limits::new(cfg).map_err(|e| fail(e.to_string()))?;
+    ev.trace().mark_uncacheable();
+    let dir = refs::dir(None);
+    if let Some(rev) = dir
+        .as_deref()
+        .and_then(|d| refs::get(d, &url, Duration::from_secs(ttl)))
+    {
+        return Ok(rev);
+    }
+    let mut body = Vec::new();
+    http::get(&url, &headers, limits, false, &mut body).map_err(|e| fail(e.to_string()))?;
+    let ty = str_attr(attrs, "type").unwrap_or("");
+    let rev = rev_in(ty, &body).ok_or_else(|| fail("the forge named no commit".into()))?;
+    if let Some(dir) = &dir {
+        refs::put(dir, &url, &rev);
+    }
+    Ok(rev)
+}
+
 /// github.cc:getDownloadUrl and tarball.cc: the URL and headers Nix downloads a
 /// locked archive input from. The `rev` is the 40 hex digits the lock holds.
 fn tarball_url(
@@ -626,18 +950,13 @@ fn tarball_url(
         let url = str_attr(attrs, "url").ok_or("the lock has no 'url'")?;
         return Ok((url.to_string(), Vec::new()));
     }
-    let owner = str_attr(attrs, "owner").ok_or("the lock has no 'owner'")?;
-    let repo = str_attr(attrs, "repo").ok_or("the lock has no 'repo'")?;
+    let Forge {
+        host,
+        owner,
+        repo,
+        headers,
+    } = forge(cfg, attrs)?;
     let rev = str_attr(attrs, "rev").ok_or("the lock has no 'rev'")?;
-    let default_host = match ty {
-        "gitlab" => "gitlab.com",
-        "sourcehut" => "git.sr.ht",
-        _ => "github.com",
-    };
-    let host = str_attr(attrs, "host").unwrap_or(default_host);
-    let headers: Vec<(String, String)> = access_token(cfg, host, &format!("{host}/{owner}/{repo}"))
-        .map(|t| vec![access_header(ty, &t)])
-        .unwrap_or_default();
     let url = match ty {
         "gitlab" => format!(
             "https://{host}/api/v4/projects/{owner}%2F{repo}/repository/archive.tar.gz?sha={rev}"
@@ -656,29 +975,33 @@ fn tarball_url(
     Ok((url, headers))
 }
 
-/// Downloads the input's archive into the input store, indexes it like Nix
-/// unpacks it, checks the NAR hash against the lock and keeps the spool. The
-/// archive is streamed: the only copy is the decompressed tar, which the NAR is
-/// written out of once to hash it. A tree whose hash is not the lock's is thrown
-/// away, so a wrong tree is never named, never read and never uploaded. Nothing
-/// is registered anywhere: `remote::plan` sends the NAR out of this spool when a
-/// build needs it, and evaluation needs no store at all.
-fn fetch_tarball(
+/// Downloads a file or archive into the input store and checks its NAR
+/// against the lock. Nix may download a file into a flat store path first,
+/// but fetchTree exposes the recursive store path of the single-file NAR.
+fn fetch_locked_download(
     ev: &mut Evaluator,
     sp: &StorePath,
     attrs: &Attrs,
+    plain_file: bool,
     pos: Pos,
 ) -> EvalResult<Arc<StoredTree>> {
     let name = input_name(ev, attrs);
     let fail = |e: String| Error::boxed(ErrorKind::Eval, e, pos);
-    let (url, headers) = tarball_url(nix_conf(ev.session()), attrs)
-        .map_err(|e| fail(format!("iets: cannot fetch input '{name}': {e}")))?;
+    let request = if plain_file {
+        str_attr(attrs, "url")
+            .map(|url| (url.to_string(), Vec::new()))
+            .ok_or_else(|| "the lock has no 'url'".to_string())
+    } else {
+        tarball_url(nix_conf(ev.session()), attrs)
+    };
+    let (url, headers) =
+        request.map_err(|e| fail(format!("iets: cannot fetch input '{name}': {e}")))?;
     let expected = str_attr(attrs, "narHash")
         .and_then(|h| parse_nar_hash(h).ok())
         .ok_or_else(|| fail(format!("iets: input '{name}' has no usable 'narHash'")))?;
 
     let _fetching = treestore::fetch_lock(sp.base_name(), || {
-        log::line(&format!(
+        log::evaluation_message(&format!(
             "iets: waiting for another process to fetch input '{name}'"
         ))
     });
@@ -695,10 +1018,15 @@ fn fetch_tarball(
     let limits = Limits::new(nix_conf(ev.session()))
         .map_err(|e| fail(format!("iets: cannot fetch input '{name}': {e}")))?;
     let local = local_file(ev, &url, pos)?;
-    download(ev, &url, local, &headers, limits, true, &mut spool)
+    download(ev, &url, local, &headers, limits, !plain_file, &mut spool)
         .map_err(|e| fail(format!("iets: cannot fetch input '{name}': {e}")))?;
-    let tree = spool::Tree::index(spool, limits.max_size)
-        .map_err(|e| fail(format!("iets: cannot unpack input '{name}': {e}")))?;
+    let tree = if plain_file {
+        spool::Tree::file(spool)
+            .map_err(|e| fail(format!("iets: cannot read input '{name}': {e}")))?
+    } else {
+        spool::Tree::index(spool, limits.max_size)
+            .map_err(|e| fail(format!("iets: cannot unpack input '{name}': {e}")))?
+    };
 
     // the store verifies the tree against the lock's hash and names it by
     // what it hashes to, so a wrong tree is never named, read or uploaded
@@ -731,8 +1059,7 @@ fn fetch_tarball(
     })
 }
 
-/// A locked `git` input, read by iets (`fetch_git::from_commit`). The tree
-/// must hash to what the lock says.
+/// A Git input must hash to the tree named by the lock.
 fn fetch_git_input(
     ev: &mut Evaluator,
     sp: &StorePath,
@@ -753,7 +1080,7 @@ fn fetch_git_input(
         }
         None => url.to_string(),
     };
-    let tree = fetch_git::from_commit(ev, attrs, &url, None, pos)?;
+    let tree = fetch_git::tree(ev, attrs, &url, name, pos)?;
     if tree.path != *sp {
         let got = str_attr(&tree.attrs, "narHash").unwrap_or("");
         let mut e = Error::new(
@@ -779,11 +1106,100 @@ fn fetch_git_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::env::Env;
+    use crate::eval::EvalConfig;
+    use crate::sys;
     use rstest::rstest;
     use tempfile::tempdir;
 
     use IngestionMethod::{Flat, Recursive};
     use trace::Kind::{Directory, Regular};
+
+    #[test]
+    fn nix_conf_reads_its_own_sessions_environment() {
+        let ambient = Session::with_env(Env::isolated());
+        let _entered = ambient.enter();
+        let owner = Session::with_env(Env::isolated().with([
+            ("NIX_CONFIG", "cores = 3"),
+            ("NIX_DAEMON_SOCKET_PATH", "/owner/socket"),
+        ]));
+        assert_eq!(
+            eval_store(&owner),
+            Some(Transport::Unix("/owner/socket".into()))
+        );
+        assert_eq!(nix_conf(&owner).str("cores"), Some("3"));
+        assert!(Arc::ptr_eq(&Session::current(), &ambient));
+    }
+
+    #[test]
+    fn an_archive_is_stored_under_the_hash_of_its_tree() {
+        let dir = tempdir().unwrap();
+        let session = Session::with_env(Env::isolated());
+        let _entered = session.enter();
+        session.set_cache_dir(dir.path().join("cache").to_str().unwrap());
+        let archive = dir.path().join("a.tar.gz");
+        let members = [
+            ("top/", tar::EntryType::Directory, 0o755, &b""[..]),
+            ("top/f", tar::EntryType::Regular, 0o644, b"x"),
+        ];
+        fs::write(&archive, spool::tests::tar_gz(&members)).unwrap();
+        let mut ev = EvalConfig::new().session(session.clone()).build();
+        let internal = sys::path_to_internal(&archive);
+        let url = format!("file://{}", String::from_utf8(internal).unwrap());
+
+        let (_, hash, ..) = fetch_unnamed(&mut ev, &url, &[], "r", "source").unwrap();
+        let sp = treestore::store_path("source", &hash).unwrap();
+        let entry = treestore::get(sp.base_name()).expect("the tree is stored");
+        assert_eq!(entry.nar_hash(), hash);
+        assert_eq!(entry.read(b"f").unwrap(), b"x");
+        assert_eq!(
+            fetch_unnamed(&mut ev, &url, &[], "r", "source").unwrap().1,
+            hash
+        );
+    }
+
+    #[test]
+    fn only_an_impure_evaluation_fetches_a_tarball_without_a_hash() {
+        let dir = tempdir().unwrap();
+        let session = Session::with_env(Env::isolated());
+        let _entered = session.enter();
+        session.set_cache_dir(dir.path().join("cache").to_str().unwrap());
+        let archive = dir.path().join("a.tar");
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(1);
+        header.set_mode(0o644);
+        header.set_mtime(1_700_000_000);
+        tar.append_data(&mut header, "top/f", &b"x"[..]).unwrap();
+        fs::write(&archive, tar.into_inner().unwrap()).unwrap();
+        let internal = sys::path_to_internal(&archive);
+        let url = format!("file://{}", String::from_utf8(internal).unwrap());
+        let input = attrs(&[("type", "tarball"), ("url", &url)]);
+
+        let mut pure = EvalConfig::new()
+            .session(session.clone())
+            .pure(true)
+            .build();
+        assert!(locked(&mut pure, &input, Pos::NONE).is_err());
+
+        let mut ev = EvalConfig::new()
+            .session(session.clone())
+            .pure(false)
+            .build();
+        let Ok(tree) = locked(&mut ev, &input, Pos::NONE) else {
+            panic!("the tarball was not fetched");
+        };
+        let entry = treestore::get(tree.path.base_name()).expect("the tree is stored");
+        assert_eq!(entry.read(b"f").unwrap(), b"x");
+        assert_eq!(
+            str_attr(&tree.attrs, "narHash"),
+            Some(entry.nar_hash().to_sri().as_str())
+        );
+        assert_eq!(
+            tree.attrs.get("lastModified"),
+            Some(&AttrVal::Int(1_700_000_000))
+        );
+    }
 
     fn attrs(pairs: &[(&str, &str)]) -> Attrs {
         pairs
@@ -876,6 +1292,52 @@ mod tests {
         assert!(tarball_url(&none, &attrs(&[("type", "github")])).is_err());
     }
 
+    #[test]
+    fn ref_urls_match_the_fetchers() {
+        let none = conf("");
+        let of = |pairs: &[(&str, &str)]| {
+            let mut a = attrs(&[("owner", "o"), ("repo", "r")]);
+            a.extend(attrs(pairs));
+            ref_url(&none, &a).map(|(url, _)| url)
+        };
+        assert_eq!(
+            of(&[("type", "github"), ("ref", "v1")]).unwrap(),
+            "https://api.github.com/repos/o/r/commits/v1"
+        );
+        assert_eq!(
+            of(&[("type", "github"), ("host", "ghe.example")]).unwrap(),
+            "https://ghe.example/api/v3/repos/o/r/commits/HEAD"
+        );
+        assert_eq!(
+            of(&[("type", "gitlab"), ("ref", "main")]).unwrap(),
+            "https://gitlab.com/api/v4/projects/o%2Fr/repository/commits?ref_name=main"
+        );
+        assert_eq!(
+            of(&[("type", "gitlab"), ("ref", "a/b&c")]).unwrap(),
+            "https://gitlab.com/api/v4/projects/o%2Fr/repository/commits?ref_name=a/b%26c"
+        );
+        assert_eq!(
+            of(&[("type", "github"), ("ref", "a/b%2Fc?d")]).unwrap(),
+            "https://api.github.com/repos/o/r/commits/a/b%252Fc%3Fd"
+        );
+        assert!(of(&[("type", "sourcehut")]).is_err());
+
+        let gh = attrs(&[("type", "github"), ("owner", "o"), ("repo", "r")]);
+        let (_, headers) = ref_url(&conf("access-tokens = github.com=T"), &gh).unwrap();
+        assert_eq!(headers, [("Authorization".into(), "token T".into())]);
+    }
+
+    #[test]
+    fn the_rev_is_read_from_each_forge_answer() {
+        let gh = format!(r#"{{"sha":"{REV}","commit":{{}}}}"#);
+        assert_eq!(rev_in("github", gh.as_bytes()).as_deref(), Some(REV));
+        let gl = format!(r#"[{{"id":"{REV}"}},{{"id":"x"}}]"#);
+        assert_eq!(rev_in("gitlab", gl.as_bytes()).as_deref(), Some(REV));
+        assert_eq!(rev_in("gitlab", b"[]"), None);
+        assert_eq!(rev_in("github", br#"{"sha":"main"}"#), None);
+        assert_eq!(rev_in("github", b"Not Found"), None);
+    }
+
     /// github.cc:getAccessToken: the longest key that is a prefix of
     /// `host/owner/repo` on a path boundary wins, else the host's own entry.
     #[test]
@@ -900,6 +1362,25 @@ mod tests {
             Some("host")
         );
         assert_eq!(access_token(&c, "gitlab.com", "gitlab.com/z/y"), None);
+    }
+
+    /// A `rev` that is no commit hash names no fixed tree.
+    #[test]
+    fn a_branch_name_as_rev_is_an_unlocked_input() {
+        let session = Session::with_env(Env::isolated());
+        let _entered = session.enter();
+        let mut ev = EvalConfig::new().session(session.clone()).build();
+        let input = attrs(&[
+            ("type", "github"),
+            ("owner", "o"),
+            ("repo", "r"),
+            ("rev", "main"),
+        ]);
+        let Err(e) = locked(&mut ev, &input, Pos::NONE) else {
+            panic!("a branch name was fetched");
+        };
+        assert_eq!(e.kind, ErrorKind::Unsupported);
+        assert!(e.msg.contains("cannot fetch unlocked input"), "{}", e.msg);
     }
 
     #[rstest]

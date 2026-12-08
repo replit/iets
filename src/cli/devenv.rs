@@ -6,7 +6,7 @@ use crate::api::installable::{self, drv_roots};
 use crate::api::{self, build};
 use crate::build::backend::{Backend, Batch, Job, Worker};
 use crate::build::upload::{PlanUpload, Uploader};
-use crate::builtins::derivation::{DrvInfo, load_drv_traced};
+use crate::builtins::derivation::{DrvInfo, load_drv, load_drv_traced};
 use crate::cli::help::{arg_error, each_arg};
 use crate::cli::{
     self, EvalArgs, Input, Run, abs_path, cwd, evaluate, parse_eval_args, render, report, run_for,
@@ -18,7 +18,6 @@ use crate::provenance::Provenance;
 use crate::remote::event::Event;
 use crate::remote::worker::{self, Connection, Transport, failed_event};
 use crate::session::Session;
-use crate::store::drv::Derivation;
 use crate::store::nar;
 use crate::store::path::{StorePath, store_dir};
 use crate::store::source::SourceOrigin;
@@ -69,7 +68,7 @@ impl GcRoot {
     ) -> error::Result<()> {
         match self {
             GcRoot::None => Ok(()),
-            GcRoot::Given(p) => ensure_gc_root(transport, p, out_path, conn),
+            GcRoot::Given(p) => ensure_gc_root(transport, p, out_path, conn, true),
             GcRoot::Store(p) => {
                 keep_root(transport, p, out_path, conn);
                 Ok(())
@@ -161,7 +160,7 @@ pub(crate) fn keep_root(
     {
         return;
     }
-    if ensure_gc_root(transport, link, out_path, conn).is_ok() {
+    if ensure_gc_root(transport, link, out_path, conn, false).is_ok() {
         cachefs::touch_link(link);
     }
 }
@@ -240,6 +239,8 @@ pub fn cmd_print_dev_env(argv: &[String]) -> i32 {
     // the environment runs here, so its inputs belong in the local store:
     // the `builder` setting does not apply
     let url = url.unwrap_or_else(|| cfg.store());
+    // imports build there too
+    a.builder = Some(url.clone());
     let Some(transport) = Transport::parse(&url) else {
         return CrateError::Usage(
             "print-dev-env needs a Nix daemon: --builder daemon, unix:///path or ssh-ng://host"
@@ -318,7 +319,7 @@ pub fn cmd_print_dev_env(argv: &[String]) -> i32 {
 }
 
 /// A cache hit is usable when the env output (and the files the script names) still exist;
-/// the GC root is refreshed when it does not point at the output.
+/// a requested GC root must also be registered with the daemon.
 fn dev_env_hit(d: &DevEnvArgs, hit: &CachedResult) -> error::Result<bool> {
     let present = match &d.transport {
         Transport::Unix(_) => Path::new(&hit.out_path).exists(),
@@ -337,38 +338,35 @@ fn dev_env_hit(d: &DevEnvArgs, hit: &CachedResult) -> error::Result<bool> {
 }
 
 /// indirect-root-store.cc:addPermRoot: a symlink at `root` to `out_path`, then
-/// `AddIndirectRoot`. Nothing happens when the link already points there.
+/// `AddIndirectRoot`. Caller-specified roots require registration even when
+/// the existing link points to the requested output.
 pub(crate) fn ensure_gc_root(
     transport: &Transport,
     root: &Path,
     out_path: &str,
     conn: Option<&mut Connection>,
+    register_existing: bool,
 ) -> error::Result<()> {
-    if fs::read_link(root).ok().as_deref() == Some(Path::new(out_path)) {
-        return Ok(());
-    }
     if root.starts_with(store_dir()) {
         return Err(CrateError::Usage(format!(
             "creating a garbage collector root ({}) in the Nix store is forbidden",
             root.display()
         )));
     }
-    if let Ok(m) = fs::symlink_metadata(root)
-        && (!m.file_type().is_symlink()
-            || !fs::read_link(root)
-                .map(|t| t.starts_with(store_dir()))
-                .unwrap_or(false))
-    {
-        return Err(CrateError::Usage(format!(
-            "cannot create symlink {}; already exists",
-            root.display()
-        )));
+    if fs::read_link(root).ok().as_deref() == Some(Path::new(out_path)) {
+        if !register_existing {
+            return Ok(());
+        }
+    } else {
+        if !worker::root_is_replaceable(root) {
+            return Err(CrateError::Usage(format!(
+                "cannot create symlink {}; already exists",
+                root.display()
+            )));
+        }
+        worker::replace_symlink(out_path, root)
+            .map_err(|e| CrateError::io(format!("cannot create {}", root.display()), e))?;
     }
-    worker::replace_symlink(out_path, root)
-        .map_err(|e| CrateError::io(format!("cannot create {}", root.display()), e))?;
-    let root_s = root
-        .to_str()
-        .ok_or_else(|| CrateError::Usage("gc root path is not UTF-8".into()))?;
     let mut opened;
     let conn = match conn {
         Some(c) => c,
@@ -377,7 +375,7 @@ pub(crate) fn ensure_gc_root(
             &mut opened
         }
     };
-    conn.add_indirect_root(root_s, &mut |_| {})
+    conn.add_indirect_root(root, &mut |_| {})
 }
 
 /// What the `-env` build produced: the environment `get-env.sh` dumped, the output that
@@ -557,18 +555,15 @@ fn dev_env_build(ev: &mut Evaluator, a: EvalArgs, d: &DevEnvArgs) -> Result<DevE
     let eval_time = t0.elapsed();
 
     let r = (|| -> error::Result<DevEnv> {
-        let shell = match ev.drv.drvs.get(&shell_path).and_then(|i| i.aterm) {
-            Some(aterm) => Derivation::parse(&aterm, Derivation::name_from_path(&shell_path)?),
-            None => load_drv_traced(ev.trace(), &shell_path),
-        }?;
+        let shell = load_drv(ev, &shell_path)?;
         let trace = ev.trace().clone();
         let mut loader = move |p: &StorePath| load_drv_traced(&trace, p);
         let env_drv =
             devenv::env_derivation(&shell, &mut ev.drv.hash_cache.lock().unwrap(), &mut loader)?;
         let text = env_drv.unparse()?;
         let env_path = env_drv.drv_path_for(&text)?;
-        let mut references = env_drv.input_srcs.clone();
-        references.extend(env_drv.input_drvs.keys().cloned());
+        let mut references = env_drv.input_srcs;
+        references.extend(env_drv.input_drvs.into_keys());
         ev.drv.drvs.insert(
             env_path.clone(),
             DrvInfo {
@@ -577,6 +572,7 @@ fn dev_env_build(ev: &mut Evaluator, a: EvalArgs, d: &DevEnvArgs) -> Result<DevE
                 aterm: Some(Arc::new(text)),
                 pos: None,
                 attr: None,
+                source: None,
             },
         );
         ev.known.add(

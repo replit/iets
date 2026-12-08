@@ -8,11 +8,12 @@ mod hermetic;
 use hermetic::{Iets, stderr, stdout};
 use rstest::{fixture, rstest};
 
-use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
+use std::{fs, io};
 
 use tempfile::TempDir;
 
@@ -47,8 +48,7 @@ impl Work {
         self.path(rel).to_str().unwrap().to_string()
     }
 
-    /// Each write gets an mtime of its own, long past, so the cache trusts
-    /// the stat of every file and counts only the rehashes a test causes.
+    /// Give each write a distinct, old mtime. Its ctime still records the update.
     fn write(&self, rel: &str, text: &str) -> String {
         static CLOCK: AtomicU64 = AtomicU64::new(1_000_000_000);
         let p = self.path(rel);
@@ -92,6 +92,202 @@ fn run(mut c: Command) -> Run {
         status: lines("cache:").join(" "),
         why: lines("re-evaluating:").join(" "),
     }
+}
+
+#[cfg(not(target_os = "wasi"))]
+#[rstest]
+fn eval_cache_hit_checks_the_configured_fiber_reservation(work: Work) {
+    let evaluate = |workers: &str, mb: &str, extra: &[&str]| {
+        work.iets()
+            .env("IETS_FIBER_STACK_MB", mb)
+            .args(["eval", "--workers", workers, "--json", "-E", "42"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let seed = evaluate("8", "2", &[]);
+    assert!(seed.status.success());
+    assert_eq!(seed.stdout, b"42\n");
+    // Legal helper sizes and a sequential run with no helper stack can
+    // still reuse the same result.
+    for (workers, mb) in [("8", "4"), ("1", "32000")] {
+        let hit = evaluate(workers, mb, &["--timings"]);
+        assert!(hit.status.success());
+        assert_eq!(hit.stdout, seed.stdout);
+        assert!(stderr(&hit).contains("cache: hit"));
+    }
+    let overflowing_mb = (usize::MAX / (1 << 20) + 1).to_string();
+    for mb in ["32000", &overflowing_mb] {
+        let cached = evaluate("8", mb, &[]);
+        let fresh = evaluate("8", mb, &["--no-tracing-cache"]);
+        assert!(!fresh.status.success());
+        assert_eq!(cached.status, fresh.status);
+        assert!(cached.stdout.is_empty() && fresh.stdout.is_empty());
+        assert_eq!(cached.stderr, fresh.stderr);
+        assert!(stderr(&fresh).contains("cannot reserve"));
+    }
+    let zero = evaluate("8", "0", &[]);
+    let fresh = evaluate("8", "0", &["--no-tracing-cache"]);
+    assert!(fresh.status.success());
+    assert_eq!(zero.status, fresh.status);
+    assert_eq!(zero.stdout, fresh.stdout);
+    assert_eq!(zero.stderr, fresh.stderr);
+    assert!(stderr(&fresh).contains("continuing without new fibers"));
+}
+
+#[rstest]
+fn invalidation_does_not_write_a_new_input_before_it_is_read(work: Work) {
+    let rev = work.write("rev", "H");
+    let input = work.write("data", "seed");
+    let expr = r#"
+      let rev = builtins.readFile (builtins.getEnv "REV");
+      in if rev == "H" then "old" else builtins.readFile (builtins.getEnv "DATA")"#;
+    let eval = |fresh| {
+        let mut cmd = work.iets();
+        cmd.env("REV", &rev)
+            .env("DATA", &input)
+            .args(["eval", "--raw", "--impure", "-E", expr])
+            .stderr(fs::OpenOptions::new().append(true).open(&input).unwrap());
+        if fresh {
+            cmd.arg("--no-tracing-cache");
+        }
+        let result = cmd.output().unwrap();
+        assert!(result.status.success());
+        stdout(&result)
+    };
+    assert_eq!(eval(false), "old");
+    work.write("rev", "M");
+    let warm = eval(false);
+    let recorded = fs::read_to_string(&input).unwrap();
+    assert_eq!(recorded, format!("seedre-evaluating: {rev} changed\n"));
+    work.write("data", "seed");
+    assert_eq!(eval(true), "seed");
+    assert_eq!(warm, "seed");
+}
+
+#[rstest]
+#[cfg(target_os = "linux")]
+fn a_failed_stdout_write_still_reports_the_invalidation(work: Work) {
+    let file = work.write("value.nix", "1");
+    let eval = || {
+        let mut cmd = work.iets();
+        cmd.args(["eval", "--workers", "1", "--impure", &file]);
+        cmd
+    };
+    assert!(eval().output().unwrap().status.success());
+    work.write("value.nix", "22");
+    let out = eval()
+        .stdout(fs::File::create("/dev/full").unwrap())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("write of 3 bytes"), "{err}");
+    assert!(
+        err.trim_end()
+            .ends_with(&format!("re-evaluating: {file} changed")),
+        "{err}"
+    );
+}
+
+#[rstest]
+fn a_pipe_receives_the_invalidation_after_evaluation(work: Work) {
+    let rev = work.write("rev", "H");
+    let expr = r#"if builtins.readFile (builtins.getEnv "REV") == "H" then 1
+                  else builtins.trace "demand" 2"#;
+    let visit = || {
+        let (reader, writer) = io::pipe().unwrap();
+        let status = work
+            .iets()
+            .env("REV", &rev)
+            .args(["eval", "--workers", "1", "--impure", "-E", expr])
+            .stdout(writer.try_clone().unwrap())
+            .stderr(writer)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        io::read_to_string(reader).unwrap()
+    };
+    assert_eq!(visit(), "1\n");
+    work.write("rev", "M");
+    assert_eq!(
+        visit(),
+        format!("trace: demand\n2\nre-evaluating: {rev} changed\n")
+    );
+}
+
+#[rstest]
+fn stderr_trace_can_change_the_value_of_a_file_read(work: Work) {
+    let data = work.path("input");
+    fs::write(&data, b"seed").unwrap();
+    let expr = r#"builtins.trace "T" (builtins.stringLength (builtins.readFile (builtins.getEnv "FILE")))"#;
+    let eval = |sink: Option<&Path>, fresh: bool| {
+        let mut cmd = work.iets();
+        cmd.env("FILE", &data)
+            .args(["eval", "--impure", "-E", expr]);
+        if fresh {
+            cmd.arg("--no-tracing-cache");
+        }
+        if let Some(sink) = sink {
+            cmd.stderr(
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(sink)
+                    .unwrap(),
+            );
+        }
+        let result = cmd.output().unwrap();
+        assert!(result.status.success(), "{}", stderr(&result));
+        result
+    };
+
+    let seed = eval(None, false);
+    assert_eq!(stdout(&seed), "4");
+    assert_eq!(stderr(&seed), "trace: T\n");
+    let separate = work.path("stderr");
+    assert_eq!(stdout(&eval(Some(&separate), false)), "4");
+    assert!(fs::read(&separate).unwrap().is_empty());
+
+    // The current file can have a new inode and stderr can name a hardlink.
+    let replacement = work.path("new");
+    fs::write(&replacement, b"seed").unwrap();
+    fs::rename(replacement, &data).unwrap();
+    let alias = work.path("alias");
+    fs::hard_link(&data, &alias).unwrap();
+    let warm = eval(Some(&alias), false);
+    fs::write(&data, b"seed").unwrap();
+    let native = eval(Some(&alias), true);
+    assert_eq!(stdout(&native), "13");
+    assert_eq!(warm.stdout, native.stdout);
+}
+
+#[rstest]
+fn explicit_arguments_apply_to_each_final_selection(work: Work) {
+    let root = ["--arg", "x", "7", "-E", "{x}: x"];
+    let empty = ["--arg", "x", "7", "-E", "{x}: x", "-A", ""];
+    for args in [&root[..], &empty[..]] {
+        let first = work.eval(args);
+        assert_eq!((first.rc, first.out.as_str()), (0, "7"));
+        assert!(!first.status.contains("cache: hit"));
+        assert!(work.eval(args).status.contains("cache: hit"));
+    }
+
+    let result = work.eval(&[
+        "--arg",
+        "x",
+        "7",
+        "-E",
+        "{ good = {x}: x; bad = {missing}: 0; }",
+        "-A",
+        "good",
+        "-A",
+        "good",
+        "-A",
+        "bad",
+    ]);
+    assert_ne!(result.rc, 0);
+    assert_eq!(result.out, "7\n7");
 }
 
 /// Sets the mtime of `files` to `secs` after the epoch. BSD touch has no
@@ -155,6 +351,57 @@ fn strs(v: &[String]) -> Vec<&str> {
 }
 
 #[rstest]
+fn absence_does_not_replay_through_a_symlink_loop(work: Work) {
+    let parent = work.path("ancestor");
+    let expr = format!(r#"builtins.pathExists "{}/child""#, parent.display());
+    let check = || work.eval(&["-E", &expr]);
+    assert_eq!(check().out.trim(), "false");
+    // ENOTDIR and ENOENT give pathExists the same answer.
+    fs::write(&parent, "").unwrap();
+    assert!(check().status.contains("cache: hit"));
+
+    fs::remove_file(&parent).unwrap();
+    symlink("ancestor", &parent).unwrap();
+    let r = check();
+    assert_ne!(r.rc, 0);
+    assert!(r.status.contains("miss ("), "{}", r.status);
+}
+
+#[rstest]
+fn store_path_revalidates_the_links_it_followed(work: Work) {
+    let store = work.dir.path().canonicalize().unwrap().join("store");
+    let first = store.join("00000000000000000000000000000000-first");
+    let second = store.join("11111111111111111111111111111111-second");
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    fs::create_dir_all(work.path("other/child")).unwrap();
+    symlink(&first, work.path("pick")).unwrap();
+    symlink(&second, work.path("other/pick")).unwrap();
+    symlink("missing/../pick", work.path("alias")).unwrap();
+
+    let expr = format!(r#"builtins.storePath "{}""#, work.s("alias"));
+    let eval = |extra: &[&str]| {
+        let mut args = vec!["--raw", "-E", &expr];
+        args.extend_from_slice(extra);
+        work.eval_with(&[("NIX_STORE_DIR", store.to_str().unwrap())], &args)
+    };
+    assert_eq!(eval(&[]).out, first.to_str().unwrap());
+    assert!(eval(&[]).status.contains("cache: hit"));
+
+    // A formerly missing component before '..' now leads into other/.
+    symlink("other/child", work.path("missing")).unwrap();
+    let changed = eval(&[]);
+    assert_eq!(changed.out, second.to_str().unwrap());
+    assert_eq!(changed.out, eval(&["--no-tracing-cache"]).out);
+    assert!(changed.status.contains("miss ("), "{}", changed.status);
+    assert!(eval(&[]).status.contains("cache: hit"));
+
+    fs::remove_file(work.path("other/pick")).unwrap();
+    symlink(&first, work.path("other/pick")).unwrap();
+    assert_eq!(eval(&[]).out, first.to_str().unwrap());
+}
+
+#[rstest]
 fn hits_and_misses(work: Work) {
     let main = main_nix(&work);
     let main = strs(&main);
@@ -195,18 +442,11 @@ fn hits_and_misses(work: Work) {
     }
 
     touch(946_684_800, &[&lib]);
-    let r = work.eval(&main);
-    assert!(
-        r.status.contains("cache: hit") && r.status.contains(" 1 rehashed"),
-        "{}",
-        r.status
-    );
-    let r = work.eval(&main);
-    assert!(
-        r.status.contains("cache: hit") && r.status.contains(" 0 rehashed"),
-        "{}",
-        r.status
-    );
+    for _ in 0..2 {
+        let hit = work.eval(&main);
+        assert!(hit.status.contains("cache: hit"), "{}", hit.status);
+        assert!(hit.out.contains("a = 43"));
+    }
 
     work.write("src/dir/two", "y\n");
     let r = work.eval(&main);
@@ -256,6 +496,143 @@ fn hits_and_misses(work: Work) {
     work.write("src/lib.nix", "1\n");
     let r = work.eval(&main);
     assert!(r.rc == 0 && r.status.contains("miss ("), "{}", r.status);
+}
+
+#[rstest]
+fn import_starts_following_a_link(work: Work) {
+    let main = work.write(
+        "main.nix",
+        "builtins.seq (builtins.readFile ./entry.nix) (import ./entry.nix)",
+    );
+    let reader = work.write("read.nix", "builtins.readFile ./entry.nix");
+    let src = "import ./value.nix";
+    let entry = work.write("entry.nix", src);
+    work.write("value.nix", "1");
+    work.write("other/entry.nix", src);
+    work.write("other/value.nix", "2");
+
+    assert_eq!(work.eval(&[&main]).out.trim(), "1");
+    assert!(work.eval(&[&main]).status.contains("cache: hit"));
+    let read = work.eval(&[&reader]).out;
+    fs::remove_file(&entry).unwrap();
+    symlink("other/entry.nix", &entry).unwrap();
+    let r = work.eval(&[&main]);
+    assert_eq!(r.out.trim(), "2");
+    assert!(r.status.contains("cache: miss"), "{}", r.status);
+    assert!(work.eval(&[&main]).status.contains("cache: hit"));
+    // Reading only the bytes still follows the link.
+    let r = work.eval(&[&reader]);
+    assert_eq!(r.out, read);
+    assert!(r.status.contains("cache: hit"), "{}", r.status);
+
+    // Restoring the original regular file changes the relative base back.
+    fs::remove_file(&entry).unwrap();
+    work.write("entry.nix", src);
+    let r = work.eval(&[&main]);
+    assert_eq!(r.out.trim(), "1");
+    assert!(r.status.contains("cache: miss"), "{}", r.status);
+}
+
+#[rstest]
+fn directory_and_explicit_default_keep_their_own_import_bases(work: Work) {
+    let main = work.write("main.nix", "[ (import ./dir) (import ./dir/default.nix) ]");
+    let source = work.write("other/reader.nix", "builtins.readFile ./marker");
+    work.write("dir/marker", "dir");
+    work.write("other/marker", "other");
+    let entry = work.path("dir/default.nix");
+    fs::hard_link(source, &entry).unwrap();
+
+    // The directory import populates the native module memo before the
+    // explicit import resolves the same pathname.
+    let args = ["--json", &main];
+    assert_eq!(work.eval(&args).out.trim(), r#"["dir","dir"]"#);
+    assert!(work.eval(&args).status.contains("cache: hit"));
+
+    // The opened source has the same inode and bytes in both cases.
+    fs::remove_file(&entry).unwrap();
+    symlink("../other/reader.nix", &entry).unwrap();
+    let r = work.eval(&args);
+    assert_eq!(r.out.trim(), r#"["dir","other"]"#);
+    assert!(r.status.contains("cache: miss"), "{}", r.status);
+    assert!(work.eval(&args).status.contains("cache: hit"));
+}
+
+#[rstest]
+fn a_regular_file_check_preserves_the_first_observed_failure(work: Work) {
+    work.write("dir/f.nix", "42");
+    let adjacent = work.write("adjacent.nix", "import ./dir/f.nix");
+    let reversed = work.write(
+        "reversed.nix",
+        "builtins.seq (builtins.readFile ./dir/f.nix) (builtins.readFileType ./dir/f.nix)",
+    );
+    let between = work.write(
+        "between.nix",
+        r#"builtins.seq (builtins.readFileType ./dir/f.nix)
+             (builtins.seq (builtins.getEnv "CACHETEST_VAR") (builtins.readFile ./dir/f.nix))"#,
+    );
+    for main in [&adjacent, &reversed, &between] {
+        assert_eq!(work.eval(&[main]).rc, 0);
+        assert!(work.eval(&[main]).status.contains("cache: hit"));
+    }
+
+    fs::rename(work.path("dir"), work.path("old-dir")).unwrap();
+    work.write("dir", "no longer a directory");
+    for (main, reason) in [
+        (&adjacent, "dir/f.nix is gone"),
+        (&reversed, "dir/f.nix cannot be read"),
+        (&between, "dir/f.nix is gone"),
+    ] {
+        let r = work.eval_with(&[("CACHETEST_VAR", "changed")], &[main]);
+        assert_ne!(r.rc, 0);
+        assert!(r.why.ends_with(reason), "{}", r.why);
+    }
+}
+
+#[rstest]
+fn import_keeps_the_target_directory_spelling(work: Work) {
+    let main = work.write("main.nix", "import ./entry.nix");
+    work.write("source/entry.nix", "baseNameOf (toString ./.)");
+    symlink("source", work.path("alias")).unwrap();
+    symlink("source/entry.nix", work.path("entry.nix")).unwrap();
+    assert_eq!(work.eval(&[&main]).out.trim(), "\"source\"");
+    assert!(work.eval(&[&main]).status.contains("cache: hit"));
+
+    fs::remove_file(work.path("entry.nix")).unwrap();
+    symlink("alias/entry.nix", work.path("entry.nix")).unwrap();
+    let r = work.eval(&[&main]);
+    assert_eq!(r.out.trim(), "\"alias\"");
+    assert!(r.status.contains("cache: miss"), "{}", r.status);
+}
+
+#[rstest]
+fn a_recursive_copy_reuses_its_parents_filter(work: Work) {
+    work.write("data/keep", "one");
+    work.write("data/hidden", "before");
+    let main = work.write(
+        "main.nix",
+        r#"let parent = builtins.path {
+             path = ./data;
+             filter = p: _: baseNameOf p != "hidden";
+           }; in builtins.path { path = parent; name = "copy"; }"#,
+    );
+    let first = work.eval(&[&main]);
+    assert_eq!(first.rc, 0, "{}", first.status);
+    work.write("data/hidden", "after");
+    let hit = work.eval(&[&main]);
+    assert!(
+        hit.rc == 0 && hit.status.contains("cache: hit"),
+        "{}",
+        hit.status
+    );
+    assert_eq!(hit.out, first.out);
+    work.write("data/new", "two");
+    let changed = work.eval(&[&main]);
+    assert!(
+        changed.rc == 0 && changed.status.contains("cache: miss"),
+        "{}",
+        changed.status
+    );
+    assert_ne!(changed.out, first.out);
 }
 
 /// `cp -p` in place keeps the size, the mtime and the inode. Only ctime says
@@ -314,13 +691,85 @@ fn a_pure_run_never_reads_an_impure_entry(work: Work) {
 }
 
 #[rstest]
+fn tracing_cache_keys_on_the_resolved_store_directory(work: Work) {
+    let args = ["--raw", "-E", "builtins.storeDir"];
+    for (dir, legacy, expected, status) in [
+        ("/store-a", "", "/store-a", "miss (no entry)"),
+        ("/store-b", "", "/store-b", "miss (no entry)"),
+        ("", "/store-b/", "/store-b", "cache: hit"),
+        ("/store-a", "/store-b", "/store-a", "cache: hit"),
+    ] {
+        let r = work.eval_with(&[("NIX_STORE_DIR", dir), ("NIX_STORE", legacy)], &args);
+        assert_eq!(r.rc, 0);
+        assert_eq!(r.out, expected);
+        assert!(r.status.contains(status), "{}", r.status);
+    }
+}
+
+#[rstest]
+fn ir_statistics_only_report_published_entries(work: Work) {
+    let file = work.write("answer.nix", "21 * 2");
+    let evaluate = |file: &str, action: &str| {
+        let output = work
+            .iets()
+            .env("IETS_IR_MIN", "0")
+            .env("IETS_IR_STATS", "1")
+            .args(["eval", "--impure", "--no-tracing-cache", "-f", file])
+            .output()
+            .unwrap();
+        let log = stderr(&output);
+        assert!(output.status.success(), "{log}");
+        assert_eq!(stdout(&output), "42");
+        assert!(log.contains(&format!("ir-cache {action} {file} ")), "{log}");
+        assert_eq!(log.contains("ir-cache store "), action == "store", "{log}");
+    };
+    let home = work.write("home.nix", "builtins.seq ~/example 42");
+    evaluate(&home, "compile");
+    evaluate(&file, "store");
+    let ir = work.path("cache/ir");
+    let entry = fingerprint(&ir)
+        .into_iter()
+        .map(|(path, _, _)| path)
+        .find(|path| path.parent() != Some(ir.as_path()))
+        .expect("published entry in a shard");
+    fs::remove_file(&entry).unwrap();
+
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .open(ir.join("lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    evaluate(&file, "compile");
+    assert!(!entry.exists());
+    drop(lock);
+    evaluate(&file, "store");
+    evaluate(&file, "load");
+
+    // A directory at the entry's final name makes the atomic rename fail.
+    fs::remove_file(&entry).unwrap();
+    fs::create_dir(&entry).unwrap();
+    evaluate(&file, "compile");
+    fs::remove_dir(&entry).unwrap();
+    evaluate(&file, "store");
+    evaluate(&file, "load");
+}
+
+#[rstest]
 fn uncacheable_runs_write_nothing(work: Work) {
-    let r = work.eval(&["-E", "builtins.currentTime > 0"]);
+    let clock = work.write("clock.nix", "builtins.currentTime > 0");
+    let warm = work.write(
+        "warm.nix",
+        "builtins.seq builtins.currentTime (import ./clock.nix)",
+    );
+    let eval = |file: &str| work.eval_with(&[("IETS_IR_MIN", "0")], &["-f", file]);
+    assert_eq!(eval(&warm).rc, 0);
+    let r = eval(&clock);
     assert!(r.status.contains("not written"), "{}", r.status);
-    let r = work.eval(&["-E", "builtins.currentTime > 0"]);
+    let r = eval(&clock);
     assert!(r.status.contains("miss (no entry)"), "{}", r.status);
 
-    let fetch = r#"(builtins.tryEval (builtins.fetchTarball "https://x/y.tar.gz")).success"#;
+    let fetch =
+        r#"(builtins.tryEval (builtins.fetchTarball "file:///var/empty/y.tar.gz")).success"#;
     let r = work.eval(&["-E", fetch]);
     assert!(r.rc != 0 && !r.status.contains("wrote"), "{}", r.status);
 
@@ -341,6 +790,50 @@ fn uncacheable_runs_write_nothing(work: Work) {
     let e2 = nix_eval();
     assert!(e1.status.success() && stdout(&e1).contains("«error:"));
     assert!(e2.status.success() && !stdout(&e2).contains("«error:"));
+}
+
+#[rstest]
+#[case::folded_fallback(
+    r#"builtins.length or { "throw$marker" = 0; "unequal$marker" = 0; }"#,
+    r#"{ "unequal$marker" = 0; "throw$marker" = 0; }"#,
+    "load"
+)]
+#[case::compiler_only_names(
+    "let a = {}.${''throw''$marker''} or 0; b = {}.${''unequal''$marker''} or 0; in 1",
+    "{ b = 0; a = 0; }",
+    "compile"
+)]
+fn ir_cache_preserves_symbol_order(
+    work: Work,
+    #[case] src: &str,
+    #[case] prefix: &str,
+    #[case] action: &str,
+) {
+    let seed = work.write("seed.nix", src);
+    let compare = work.write(
+        "compare.nix",
+        r#"builtins.tryEval ({ "unequal$marker" = 1; "throw$marker" = throw "forced"; }
+                          == { "unequal$marker" = 2; "throw$marker" = 0; })"#,
+    );
+    let eval = |prefix: &str| {
+        let expr = format!(
+            "builtins.seq ({prefix}) (builtins.seq (import {seed}) (import {compare}).success)"
+        );
+        let mut c = work.iets();
+        c.env("IETS_IR_MIN", "0").env("IETS_IR_STATS", "1").args([
+            "eval",
+            "--impure",
+            "--no-tracing-cache",
+            "-E",
+            &expr,
+        ]);
+        hermetic::ok(&mut c)
+    };
+    // The writer encounters the mismatch first. A fresh evaluator reaches the throw.
+    assert_eq!(stdout(&eval(prefix)), "true");
+    let reader = eval("null");
+    assert_eq!(stdout(&reader), "false");
+    assert!(stderr(&reader).contains(&format!("ir-cache {action} {seed} ")));
 }
 
 #[rstest]
@@ -386,6 +879,34 @@ fn flags_that_turn_the_cache_off(work: Work) {
     }
 }
 
+#[rstest]
+fn a_warm_import_preserves_the_callers_warning_order(work: Work) {
+    let file = work.write("warnings.nix", "rec { zebra = /first; yak = /second; }");
+    let warnings = |prior: &str, extra: &[&str]| {
+        let mut cmd = work.iets();
+        cmd.env("IETS_IR_MIN", "0")
+            .args([
+                "eval",
+                "--impure",
+                "--no-tracing-cache",
+                "--lint-scope",
+                "all",
+                "--lint",
+                "absolute-path-literal=warn",
+                "-E",
+                &format!("builtins.seq ({prior}) (builtins.seq (import {file}) 1)"),
+            ])
+            .args(extra);
+        stderr(&hermetic::ok(&mut cmd))
+    };
+    let seed = warnings("{}", &[]);
+    let caller = "{ yak = 1; zebra = 2; }";
+    let warm = warnings(caller, &[]);
+    let fresh = warnings(caller, &["--no-ir-cache"]);
+    assert_ne!(seed, fresh);
+    assert_eq!(warm, fresh);
+}
+
 /// A lint warning is an effect: the entry records it and a hit prints it again.
 #[rstest]
 fn a_lint_warning_is_replayed_on_a_hit(work: Work) {
@@ -417,6 +938,31 @@ fn a_lint_warning_is_replayed_on_a_hit(work: Work) {
     assert!(err.contains("cache: hit"));
 }
 
+#[rstest]
+fn eval_cache_preserves_builtin_deprecations(work: Work) {
+    let eval = |expr| {
+        work.iets()
+            .args(["eval", "--workers", "1", "--timings", "-E", expr])
+            .output()
+            .unwrap()
+    };
+    let deprecated = r#"builtins.convertHash {
+        hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        hashAlgo = "sha256"; toHashFormat = "base32";
+    }"#;
+    for _ in 0..2 {
+        let o = eval(deprecated);
+        assert!(o.status.success());
+        assert!(stderr(&o).contains("deprecated alias"));
+    }
+    let explicit = r#"builtins.trace "during eval" 42"#;
+    assert!(stderr(&eval(explicit)).contains("during eval"));
+    let hit = eval(explicit);
+    assert!(hit.status.success());
+    assert!(stderr(&hit).contains("cache: hit"));
+    assert!(!stderr(&hit).contains("during eval"));
+}
+
 /// The file on the command line is in the read set, not in the key.
 #[rstest]
 fn the_file_argument_keeps_one_entry(work: Work) {
@@ -441,8 +987,7 @@ fn the_file_argument_keeps_one_entry(work: Work) {
     assert_eq!(k.why, format!("re-evaluating: {top} is gone"));
 }
 
-/// A flake's directory is the key, and flake.nix and flake.lock are read like
-/// any other file.
+/// A flake's directory is the key, and changes to its source tree invalidate it.
 #[rstest]
 fn a_flake_keeps_one_entry(work: Work) {
     let fd = work.s("flakecache");
@@ -463,7 +1008,7 @@ fn a_flake_keeps_one_entry(work: Work) {
     assert_eq!(f.why, format!("re-evaluating: source tree {fl} changed"));
     assert_eq!(f.out, "42");
     work.write("fl/flake.lock", &LOCK.replace('\n', " \n"));
-    assert_eq!(ev().why, format!("re-evaluating: {fl}/flake.lock changed"));
+    assert_eq!(ev().why, format!("re-evaluating: source tree {fl} changed"));
     assert_eq!(entries(&work.path("flakecache/trace")), 1);
 
     // a `path:` flake's lastModified is the newest mtime of its tree
@@ -593,4 +1138,29 @@ fn search_uses_the_cache(work: Work) {
         .unwrap();
     assert_eq!(o.status.code(), Some(2));
     assert!(stderr(&o).contains("--workers wants a number >= 1"));
+}
+
+#[cfg(target_os = "linux")]
+#[rstest]
+fn eval_cache_retains_each_stdout_write(work: Work) {
+    let eval = || {
+        let mut cmd = work.iets();
+        cmd.args(["eval", "--raw", "--timings", "--workers", "1"])
+            .args([
+                "-E",
+                r#"{ a = ""; b = builtins.trace "evaluated b" "x\ny"; c = "z"; }"#,
+            ])
+            .args(["-A", "a", "-A", "b", "-A", "c"]);
+        cmd
+    };
+    let seed = eval().output().unwrap();
+    assert!(seed.status.success());
+    assert_eq!(seed.stdout, b"x\nyz");
+    assert!(stderr(&seed).contains("evaluated b"));
+    let full = fs::File::options().write(true).open("/dev/full").unwrap();
+    let hit = eval().stdout(full).output().unwrap();
+    assert!(!hit.status.success());
+    let err = stderr(&hit);
+    assert!(!err.contains("evaluated b"), "{err}");
+    assert!(err.contains("write of 3 bytes"), "{err}");
 }

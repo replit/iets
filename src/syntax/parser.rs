@@ -16,7 +16,7 @@ use super::lexer::{IndPart, Lexer, PathPart, StrEnd, Tok, Token};
 use super::symbol::{FxHashMap, Interner, Sym};
 use super::{ParseError, line_col};
 
-use std::{ops, str};
+use std::{mem, ops, str};
 
 use crate::lint::allow;
 
@@ -80,12 +80,17 @@ fn starts_simple(kind: Tok) -> bool {
 
 /// Move `stack[mark..]` to the end of `table` and describe where it went.
 fn commit<T: Copy>(table: &mut Vec<T>, stack: &mut Vec<T>, mark: usize) -> Range {
-    let start = table.len() as u32;
-    table.extend_from_slice(&stack[mark..]);
+    let range = append(table, &stack[mark..]);
     stack.truncate(mark);
+    range
+}
+
+fn append<T: Copy>(table: &mut Vec<T>, items: &[T]) -> Range {
+    let start = table.len() as u32;
+    table.extend_from_slice(items);
     Range {
         start,
-        len: table.len() as u32 - start,
+        len: items.len() as u32,
     }
 }
 
@@ -110,6 +115,9 @@ pub struct Parser<'a> {
     /// as the parser adds nodes.
     ind_strs: Vec<(ExprId, bool)>,
     depth: u32,
+    /// The highest `depth` since the start of the subtree that `measure`
+    /// started. It gives the height of a finished subtree.
+    peak: u32,
 }
 
 /// Nix has no limit and reports a stack overflow from its SIGSEGV handler.
@@ -117,7 +125,13 @@ pub struct Parser<'a> {
 /// is a third of the deepest nesting the 4 GiB evaluator stack survived
 /// (150,000 nested attribute sets), so the parse ends before any stage of
 /// the pipeline runs out of stack.
+#[cfg(not(target_os = "wasi"))]
 const MAX_PARSE_DEPTH: u32 = 50_000;
+/// A browser's stack is small, and an `import` can start the parser at the
+/// bottom of a deep evaluation. With `MAX_CALL_DEPTH`, this value holds in the
+/// web workers of Firefox 158 and Chromium 156.
+#[cfg(target_os = "wasi")]
+const MAX_PARSE_DEPTH: u32 = 500;
 
 impl<'a> Parser<'a> {
     pub fn new(src: &'a [u8], interner: &'a mut Interner) -> Self {
@@ -145,6 +159,7 @@ impl<'a> Parser<'a> {
             sym_body,
             ind_strs: Vec::new(),
             depth: 0,
+            peak: 0,
         }
     }
 
@@ -152,15 +167,82 @@ impl<'a> Parser<'a> {
     #[inline]
     fn deeper(&mut self) -> R<()> {
         self.depth += 1;
+        self.peak = self.peak.max(self.depth);
         if self.depth > MAX_PARSE_DEPTH {
-            let t = self.peek();
-            return Err(self.error_at(
-                t.start,
-                t.end,
-                "stack overflow (possible infinite recursion)".into(),
-            ));
+            return Err(self.overflow());
         }
         Ok(())
+    }
+
+    #[inline]
+    fn nested(&mut self, parse: impl FnOnce(&mut Self) -> R<ExprId>) -> R<ExprId> {
+        self.deeper()?;
+        let result = parse(self);
+        self.depth -= 1;
+        result
+    }
+
+    fn overflow(&mut self) -> Box<ParseError> {
+        let t = self.peek();
+        self.error_at(
+            t.start,
+            t.end,
+            "stack overflow (possible infinite recursion)".into(),
+        )
+    }
+
+    /// One more level of nesting that a loop parses with no recursion, such
+    /// as `a.b.c = x;`. Each stage after the parser recurses through it. Most
+    /// targets have the stack for that, and do not count it.
+    #[inline]
+    fn chained(&mut self, links: &mut u32) -> R<()> {
+        if cfg!(target_os = "wasi") {
+            self.deeper()?;
+            *links += 1;
+        }
+        Ok(())
+    }
+
+    /// Start to measure the height of the next subtree. Returns the peak of
+    /// the enclosing subtree, which the caller sets again when it is done.
+    #[inline]
+    fn measure(&mut self) -> u32 {
+        mem::replace(&mut self.peak, self.depth)
+    }
+
+    /// The height of the subtree since `measure`, at the same `depth`.
+    #[inline]
+    fn height(&self) -> u32 {
+        self.peak - self.depth
+    }
+
+    /// A chain, such as `a + b + c`, parses in a loop. But its tree is as
+    /// high as the chain is long, above the operands that are parsed before
+    /// the links that hold them. `h` is the height of the chain at `depth`.
+    /// On WASI, the tree must be in the limit. Most targets have the stack
+    /// for that, and do not count it.
+    #[inline]
+    fn tall(&mut self, h: u32) -> R<()> {
+        if cfg!(target_os = "wasi") && self.depth + h > MAX_PARSE_DEPTH {
+            return Err(self.overflow());
+        }
+        Ok(())
+    }
+
+    /// An operand of a chain, one level below the chain, and its height
+    /// from the level of the chain.
+    #[inline]
+    fn operand(&mut self, min_bp: u8, recursive: bool) -> R<(ExprId, u32)> {
+        let base = self.depth;
+        let outer = self.measure();
+        if cfg!(target_os = "wasi") || recursive {
+            self.deeper()?;
+        }
+        let e = self.parse_op(min_bp)?;
+        self.depth = base;
+        let h = self.height();
+        self.peak = outer;
+        Ok((e, h))
     }
 
     pub fn parse_file(mut self, file: FileId) -> R<Ast> {
@@ -183,12 +265,7 @@ impl<'a> Parser<'a> {
             let (mask, bad) = allow::parse_comment(text);
             self.ast.allows.add(a.line.start, a.line.end, mask);
             for (off, msg) in bad {
-                let start = self.ast.bytes.len() as u32;
-                self.ast.bytes.extend_from_slice(msg.as_bytes());
-                let msg = Range {
-                    start,
-                    len: msg.len() as u32,
-                };
+                let msg = append(&mut self.ast.bytes, msg.as_bytes());
                 self.ast.notes.push(Note::UnknownAllow {
                     at: a.text.start + off,
                     msg,
@@ -282,20 +359,13 @@ impl<'a> Parser<'a> {
 
     /// Store `b` in the bytes table.
     fn lit(&mut self, b: &[u8]) -> StrPart {
-        let start = self.ast.bytes.len() as u32;
-        self.ast.bytes.extend_from_slice(b);
-        StrPart::Lit(Range {
-            start,
-            len: b.len() as u32,
-        })
+        StrPart::Lit(append(&mut self.ast.bytes, b))
     }
 
     /// One-part string over `b`.
     fn single_str(&mut self, b: &[u8]) -> Range {
-        let mark = self.sc_parts.len();
-        let p = self.lit(b);
-        self.sc_parts.push(p);
-        commit(&mut self.ast.parts, &mut self.sc_parts, mark)
+        let part = self.lit(b);
+        append(&mut self.ast.parts, &[part])
     }
 
     pub fn parse_expr(&mut self) -> R<ExprId> {
@@ -303,10 +373,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_function(&mut self) -> R<ExprId> {
-        self.deeper()?;
-        let r = self.parse_function_inner();
-        self.depth -= 1;
-        r
+        self.nested(Self::parse_function_inner)
     }
 
     fn parse_function_inner(&mut self) -> R<ExprId> {
@@ -533,31 +600,45 @@ impl<'a> Parser<'a> {
     /// duplicate formals of a lambda) and fails where the enclosing rule
     /// meets the operator, which is where iets's caller does too.
     fn parse_pipe(&mut self) -> R<ExprId> {
+        let base = self.depth;
+        let outer = self.measure();
         let lhs = self.parse_op(0)?;
-        match self.peek().kind {
+        let mut h = self.height();
+        let r = match self.peek().kind {
             Tok::PipeInto => {
                 let mut acc = lhs;
                 while self.peek().kind == Tok::PipeInto {
                     self.bump();
-                    let f = self.parse_op(0)?;
+                    let (f, hf) = self.operand(0, false)?;
+                    h = (h + 1).max(hf);
+                    self.tall(h)?;
                     acc = self.make_call(f, acc);
                 }
-                Ok(acc)
+                acc
             }
             Tok::PipeFrom => {
+                // the last operand is the deepest: the height of the tallest
+                // operand plus the length of the chain is a bound
+                let (mut top, mut links) = (h, 0);
                 let mut chain = vec![lhs];
                 while self.peek().kind == Tok::PipeFrom {
                     self.bump();
-                    chain.push(self.parse_op(0)?);
+                    let (f, hf) = self.operand(0, false)?;
+                    (top, links) = (top.max(hf), links + 1);
+                    h = top + links;
+                    self.tall(h)?;
+                    chain.push(f);
                 }
                 let mut acc = chain.pop().unwrap();
                 while let Some(f) = chain.pop() {
                     acc = self.make_call(f, acc);
                 }
-                Ok(acc)
+                acc
             }
-            _ => Ok(lhs),
-        }
+            _ => lhs,
+        };
+        self.peak = outer.max(base + h);
+        Ok(r)
     }
 
     /// `f a` becomes one `Apply`; applying an `Apply` again extends it,
@@ -576,7 +657,7 @@ impl<'a> Parser<'a> {
             *a = args;
             let s = &mut self.ast.spans[func.0 as usize];
             s.start = s.start.min(arg_span.start);
-            s.end = s.end.max(arg_span.end);
+            s.end = self.last_end;
             return func;
         }
         let fs = self.ast.spans[func.0 as usize];
@@ -586,18 +667,18 @@ impl<'a> Parser<'a> {
         self.add(
             Expr::Apply { func, args },
             fs.start.min(arg_span.start),
-            fs.end.max(arg_span.end),
+            self.last_end,
         )
     }
 
     fn parse_op(&mut self, min_bp: u8) -> R<ExprId> {
+        let base = self.depth;
+        let outer = self.measure();
         let t = self.peek();
         let mut lhs = match t.kind {
             Tok::Bang => {
                 self.bump();
-                self.deeper()?;
-                let e = self.parse_op(BP_NOT + 1)?;
-                self.depth -= 1;
+                let e = self.nested(|p| p.parse_op(BP_NOT + 1))?;
                 self.add(
                     Expr::Unary {
                         op: UnOp::Not,
@@ -609,9 +690,7 @@ impl<'a> Parser<'a> {
             }
             Tok::Minus => {
                 self.bump();
-                self.deeper()?;
-                let e = self.parse_op(BP_NEG + 1)?;
-                self.depth -= 1;
+                let e = self.nested(|p| p.parse_op(BP_NEG + 1))?;
                 self.add(
                     Expr::Unary {
                         op: UnOp::Neg,
@@ -623,6 +702,7 @@ impl<'a> Parser<'a> {
             }
             _ => self.parse_app()?,
         };
+        let mut h = self.height();
         loop {
             let op = self.peek();
             let Some((bp, assoc, bin)) = binop(op.kind) else {
@@ -635,14 +715,21 @@ impl<'a> Parser<'a> {
             let start = self.ast.spans[lhs.0 as usize].start;
             lhs = match bin {
                 None => {
+                    // the `${...}` elements of the path are subtrees too
+                    let subject = self.measure();
                     let path = self.parse_attrpath()?;
+                    h = h.max(self.height()) + 1;
+                    self.peak = subject;
                     self.add(Expr::HasAttr { subject: lhs, path }, start, self.last_end)
                 }
                 Some(op) => {
-                    let rhs = self.parse_op(if assoc == Assoc::Right { bp } else { bp + 1 })?;
+                    let rbp = if assoc == Assoc::Right { bp } else { bp + 1 };
+                    let (rhs, hr) = self.operand(rbp, assoc == Assoc::Right)?;
+                    h = (h + 1).max(hr);
                     self.add(Expr::Binary { op, lhs, rhs }, start, self.last_end)
                 }
             };
+            self.tall(h)?;
             if assoc == Assoc::None {
                 let n = self.peek();
                 if let Some((bp2, _, _)) = binop(n.kind)
@@ -652,6 +739,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        self.peak = outer.max(base + h);
         Ok(lhs)
     }
 
@@ -678,19 +766,17 @@ impl<'a> Parser<'a> {
             self.sc_ids.push(a);
         }
         let args = commit(&mut self.ast.ids, &mut self.sc_ids, mark);
-        let last = self.ast.ids(args).last().copied().unwrap();
-        let end = self.ast.spans[last.0 as usize].end;
         if existing {
             let Expr::Apply { args: a, .. } = &mut self.ast.exprs[f.0 as usize] else {
                 unreachable!()
             };
             *a = args;
             let s = &mut self.ast.spans[f.0 as usize];
-            s.end = s.end.max(end);
+            s.end = self.last_end;
             return Ok(f);
         }
         let fs = self.ast.spans[f.0 as usize];
-        Ok(self.add(Expr::Apply { func: f, args }, fs.start, fs.end.max(end)))
+        Ok(self.add(Expr::Apply { func: f, args }, fs.start, self.last_end))
     }
 
     fn parse_select(&mut self) -> R<ExprId> {
@@ -703,7 +789,7 @@ impl<'a> Parser<'a> {
                 let mut default = None;
                 if self.peek().kind == Tok::Or {
                     self.bump();
-                    default = Some(self.parse_select()?);
+                    default = Some(self.nested(Self::parse_select)?);
                 }
                 Ok(self.add(
                     Expr::Select {
@@ -735,10 +821,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_simple(&mut self) -> R<ExprId> {
-        self.deeper()?;
-        let r = self.parse_simple_inner();
-        self.depth -= 1;
-        r
+        self.nested(Self::parse_simple_inner)
     }
 
     fn parse_simple_inner(&mut self) -> R<ExprId> {
@@ -892,10 +975,13 @@ impl<'a> Parser<'a> {
             let empty = self.ast.bytes.len() == start;
             match end {
                 StrEnd::Close => {
-                    if !empty || self.sc_parts.len() == mark {
+                    self.last_end = self.lx.pos() as u32;
+                    if self.sc_parts.len() == mark {
+                        return Ok(append(&mut self.ast.parts, &[lit]));
+                    }
+                    if !empty {
                         self.sc_parts.push(lit);
                     }
-                    self.last_end = self.lx.pos() as u32;
                     return Ok(commit(&mut self.ast.parts, &mut self.sc_parts, mark));
                 }
                 StrEnd::Interp => {
@@ -927,17 +1013,12 @@ impl<'a> Parser<'a> {
             }
         }
         self.last_end = self.lx.pos() as u32;
-        let mark = self.sc_parts.len();
-        let pieces = strip_indentation(
+        Ok(strip_indentation(
             self.src,
             &parts,
             &interps,
             &mut self.ast.bytes,
-            &mut self.sc_parts,
-        );
-        Ok((
-            commit(&mut self.ast.parts, &mut self.sc_parts, mark),
-            pieces,
+            &mut self.ast.parts,
         ))
     }
 
@@ -1176,7 +1257,13 @@ impl<'a> Parser<'a> {
             }
             let path = self.parse_attrpath()?;
             self.expect(Tok::Assign, "expecting '.' or '='")?;
+            // `a.b.c = x;` is `a = { b = { c = x; }; };`
+            let mut links = 0;
+            for _ in 1..path.len {
+                self.chained(&mut links)?;
+            }
             let value = self.parse_expr()?;
+            self.depth -= links;
             self.expect(Tok::Semi, "expecting ';'")?;
             self.sc_binds.push(Bind {
                 span: Span {
@@ -1212,23 +1299,16 @@ fn parse_int(text: &[u8]) -> Option<i64> {
 /// Port of `ParserState::stripIndentation` from Nix. Token boundaries
 /// matter: only the last token loses a trailing whitespace-only line.
 /// Output text goes to `bytes`, the parts to `out`. Returns how many
-/// pieces Nix keeps: the tokens whose text is not empty, and the
-/// interpolations.
+/// pieces Nix keeps (nonempty tokens and interpolations), along with the
+/// range of parts appended.
 fn strip_indentation(
     src: &[u8],
     parts: &[IndPart],
     interps: &[ExprId],
     bytes: &mut Vec<u8>,
     out: &mut Vec<StrPart>,
-) -> usize {
+) -> (Range, usize) {
     let out_mark = out.len();
-    if parts.is_empty() {
-        out.push(StrPart::Lit(Range {
-            start: bytes.len() as u32,
-            len: 0,
-        }));
-        return 0;
-    }
     let mut at_start = true;
     let mut min_indent = usize::MAX;
     let mut cur_indent = 0usize;
@@ -1332,7 +1412,11 @@ fn strip_indentation(
             len: 0,
         }));
     }
-    pieces
+    let range = Range {
+        start: out_mark as u32,
+        len: (out.len() - out_mark) as u32,
+    };
+    (range, pieces)
 }
 
 fn trim_into(
@@ -1620,4 +1704,18 @@ fn check_dup_attrs(src: &[u8], ast: &Ast, interner: &Interner, binds: Range) -> 
     let mut map = SymMap::default();
     let mut prefix = Vec::new();
     cx.add_binds(&mut map, binds, &mut prefix)
+}
+
+#[test]
+fn recursive_operands_consume_depth() {
+    for op in ["a.b or ", "1 -> ", "1 // ", "1 ++ ", "1 + "] {
+        let src = op.repeat(8) + "1";
+        let mut interner = Interner::new();
+        let mut parser = Parser::new(src.as_bytes(), &mut interner);
+        parser.depth = MAX_PARSE_DEPTH - 2;
+        let err = parser.parse_file(FileId(0)).err().map(|e| e.msg);
+        let overflow = (op != "1 + " || cfg!(target_os = "wasi"))
+            .then_some("stack overflow (possible infinite recursion)");
+        assert_eq!(err.as_deref(), overflow, "{op}");
+    }
 }

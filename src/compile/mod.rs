@@ -9,7 +9,8 @@ use crate::eval::{Error, ErrorKind, Pos};
 use crate::lint::{self, Level, LintId};
 use crate::runtime::{Arena, AttrsObj, Word};
 use crate::syntax::ast::{
-    Ast, AttrElem, BinOp, Bind, BindKind, Expr, ExprId, Note, Param, PathKind, Range, StrPart, UnOp,
+    Ast, AttrElem, BinOp, Bind, BindKind, Expr, ExprId, Note, Param, PathKind, Range, Span,
+    StrPart, UnOp,
 };
 use crate::syntax::symbol::{FxHashMap, Interner, Sym};
 use crate::sys;
@@ -58,8 +59,9 @@ pub struct Compiler<'a> {
     /// Open lambdas, innermost last: the index in `scopes` of the param
     /// frame and whether the body has read a variable from outside it.
     lambdas: Vec<(usize, Cell<bool>)>,
-    /// Sorted start offsets of each symbol's `Var`s and `inherit` names,
-    /// built on the file's first `x: e`.
+    /// Scan directly for the first identifier parameter and build an index on the second.
+    scanned_param: bool,
+    /// Sorted start offsets of each symbol's variable references and inherited names.
     var_uses: Option<FxHashMap<Sym, Vec<u32>>>,
     /// Directory of the file being compiled, for relative paths.
     base_dir: Vec<u8>,
@@ -85,7 +87,7 @@ fn err<T>(kind: ErrorKind, msg: String, pos: Pos) -> CResult<T> {
 }
 
 /// Every variable reference is a `Var` or an `inherit` name.
-fn var_uses(ast: &Ast) -> FxHashMap<Sym, Vec<u32>> {
+fn var_refs(ast: &Ast) -> impl Iterator<Item = (Sym, &Span)> {
     let vars = ast
         .exprs
         .iter()
@@ -95,8 +97,12 @@ fn var_uses(ast: &Ast) -> FxHashMap<Sym, Vec<u32>> {
             _ => None,
         });
     let inherits = ast.names.iter().map(|(v, s)| (*v, s));
+    vars.chain(inherits)
+}
+
+fn var_uses(ast: &Ast) -> FxHashMap<Sym, Vec<u32>> {
     let mut m: FxHashMap<Sym, Vec<u32>> = FxHashMap::default();
-    for (v, s) in vars.chain(inherits) {
+    for (v, s) in var_refs(ast) {
         m.entry(v).or_default().push(s.start);
     }
     for v in m.values_mut() {
@@ -118,8 +124,8 @@ struct Merged {
 enum Def {
     Expr(ExprId),
     Nested(Box<Merged>),
-    Inherit(Sym),
-    InheritFrom(usize, Sym),
+    Inherit,
+    InheritFrom(usize),
 }
 
 impl Merged {
@@ -144,14 +150,6 @@ impl Merged {
     }
 }
 
-/// The name of an attrpath element: a symbol when it is known at compile
-/// time (a literal, or a string with no interpolation), otherwise the
-/// expression that computes it.
-enum Name {
-    Static(Sym),
-    Dynamic(ExprId),
-}
-
 impl<'a> Compiler<'a> {
     pub fn new(
         ast: &'a Ast,
@@ -173,10 +171,11 @@ impl<'a> Compiler<'a> {
             globals,
             scopes: Vec::new(),
             lambdas: Vec::new(),
+            scanned_param: false,
             var_uses: None,
             base_dir: base_dir.to_vec(),
             base,
-            home: env::var_os("HOME").map(|h| h.into_encoded_bytes()),
+            home: env::var_os("HOME").map(|h| sys::from_native(h.as_encoded_bytes()).into_owned()),
             used_home: Cell::new(false),
             lints,
             diags: Vec::new(),
@@ -197,11 +196,10 @@ impl<'a> Compiler<'a> {
             }
             self.scopes.push(Scope::frame(m));
         }
-        self.parser_notes()?;
-        let root = self.ast.root;
-        let ir = self.expr(root)?;
+        let ir = self.parser_notes().and_then(|()| self.expr(self.ast.root));
         self.scopes.clear();
-        Ok(ir)
+        self.lambdas.clear();
+        ir
     }
 
     #[inline]
@@ -302,7 +300,11 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn resolve(&mut self, sym: Sym) -> Option<Ir> {
+    fn var_ir(&mut self, sym: Sym, pos: Pos) -> CResult<IrRef> {
+        // parser.y makes every __curPos an ExprPos, even when shadowed.
+        if sym == self.sym_cur_pos {
+            return Ok(self.alloc(Ir::CurPos(pos)));
+        }
         let mut withs: Vec<u32> = Vec::new();
         let mut outermost_with = None;
         let mut depth = 0;
@@ -312,7 +314,7 @@ impl<'a> Compiler<'a> {
                 Scope::Lexical { names, shares } => {
                     if let Some(&idx) = names.get(&sym) {
                         self.note_capture(n - 1 - d);
-                        return Some(Ir::Local { depth, idx });
+                        return Ok(self.alloc(Ir::Local { depth, idx }));
                     }
                     if !shares {
                         depth += 1;
@@ -325,82 +327,67 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        if let Some(s) = outermost_with {
-            self.note_capture(s);
-        }
         // Globals live in Nix's static base env, a lexical scope, so they
         // beat any enclosing `with` (`with { true = 1; }; true` is `true`).
-        if let Some(w) = self.globals.table.get(&sym) {
-            return Some(Ir::Const(*w));
-        }
-        if withs.is_empty() {
-            return None;
-        }
-        Some(
-            Ir::WithVar {
+        if let Some(&w) = self.globals.table.get(&sym) {
+            self.global_ref(self.interner.name(sym), pos)?;
+            if !w.is_thunk() {
+                return Ok(self.alloc(Ir::Const(w)));
+            }
+            // A lazy global such as __currentTime is forced only on demand.
+            return Ok(self.alloc(Ir::WithVar {
                 sym,
                 withs: &[],
-                pos: Pos::NONE,
-            }
-            .with_withs(self.arena.alloc_slice(&withs)),
+                pos,
+            }));
+        }
+        if let Some(scope) = outermost_with {
+            self.note_capture(scope);
+            let withs = self.arena.alloc_slice(&withs);
+            return Ok(self.alloc(Ir::WithVar { sym, withs, pos }));
+        }
+        err(
+            ErrorKind::UndefinedVar,
+            format!("undefined variable '{}'", self.interner.name_str(sym)),
+            pos,
         )
     }
 
     fn expr(&mut self, id: ExprId) -> CResult<IrRef> {
-        let ir = self.expr_inner(id)?;
-        Ok(self.alloc(ir))
-    }
-
-    fn expr_inner(&mut self, id: ExprId) -> CResult<Ir> {
         let pos = self.pos(id);
         let ast: &'a Ast = self.ast;
-        Ok(match ast.expr(id) {
+        let ir = match ast.expr(id) {
             Expr::Int(i) => Ir::Const(self.arena.mk_int(*i)),
             Expr::Float(f) => Ir::Const(self.arena.mk_float(*f)),
             Expr::Str(parts) => self.string(ast.parts(*parts), pos)?,
             Expr::Path(p) => self.path(p.kind, ast.parts(p.parts), pos)?,
-            Expr::Var(sym) => {
-                let sym = *sym;
-                // parser.y makes every `__curPos` an ExprPos, so a binding
-                // of that name has no effect
-                if sym == self.sym_cur_pos {
-                    return Ok(Ir::CurPos(pos));
-                }
-                match self.resolve(sym) {
-                    Some(Ir::WithVar { sym, withs, .. }) => Ir::WithVar { sym, withs, pos },
-                    Some(ir) => {
-                        if matches!(ir, Ir::Const(_)) {
-                            self.global_ref(self.interner.name(sym), pos)?;
-                        }
-                        ir
-                    }
-                    None => {
-                        return err(
-                            ErrorKind::UndefinedVar,
-                            format!("undefined variable '{}'", self.interner.name_str(sym)),
-                            pos,
-                        );
-                    }
-                }
-            }
+            Expr::Var(sym) => return self.var_ir(*sym, pos),
             Expr::Select {
                 subject,
                 path,
                 default,
             } => {
                 let path = ast.elems(*path);
-                if let Expr::Var(s) = ast.expr(*subject)
-                    && *s == self.sym_builtins
-                    && self.lexical_lookup(*s).is_none()
-                    && let Some(AttrElem::Static(first)) = path.first()
+                let (subject, path) = if let Some(word) =
+                    self.builtin_select_head(*subject, path, default.is_none(), pos)?
                 {
-                    self.global_ref(self.interner.name(*first), pos)?;
-                }
-                if let Some(folded) = self.fold_builtins_select(*subject, path, default.is_none()) {
-                    return Ok(folded);
-                }
-                let subject = self.expr(*subject)?;
-                let path = self.attr_path(path)?;
+                    if path.len() == 1 {
+                        if let Some(d) = default {
+                            // Bind the fallback for diagnostics only. Its reads are absent from the emitted IR.
+                            let enclosing = mem::take(&mut self.lambdas);
+                            let used_home = self.used_home.get();
+                            let result = self.expr(*d);
+                            self.lambdas = enclosing;
+                            self.used_home.set(used_home);
+                            result?;
+                        }
+                        return Ok(self.alloc(Ir::Const(word)));
+                    }
+                    let rest = self.attr_path(&path[1..])?;
+                    (self.alloc(Ir::Const(word)), rest)
+                } else {
+                    (self.expr(*subject)?, self.attr_path(path)?)
+                };
                 let default = match default {
                     Some(d) => Some(self.expr(*d)?),
                     None => None,
@@ -416,7 +403,8 @@ impl<'a> Compiler<'a> {
                 let merged = self.merge_binds(*rec, ast.binds(*binds), pos)?;
                 // `{ }` too is a value already
                 if merged.statics.is_empty() && merged.dynamics.is_empty() {
-                    return Ok(Ir::Const(self.arena.mk_attrs_sorted(&[])));
+                    let word = self.arena.mk_attrs_sorted(&[]);
+                    return Ok(self.alloc(Ir::Const(word)));
                 }
                 let a = self.lower_attrs(merged)?;
                 Ir::Attrs(a)
@@ -425,7 +413,8 @@ impl<'a> Compiler<'a> {
                 let items = ast.ids(*items);
                 // `[ ]` is a value already: no thunk and no list per evaluation
                 if items.is_empty() {
-                    return Ok(Ir::Const(self.arena.mk_list(&[])));
+                    let word = self.arena.mk_list(&[]);
+                    return Ok(self.alloc(Ir::Const(word)));
                 }
                 let mut v = Vec::with_capacity(items.len());
                 for i in items {
@@ -443,11 +432,7 @@ impl<'a> Compiler<'a> {
                 for a in args {
                     v.push(self.expr(*a)?);
                 }
-                Ir::Apply {
-                    func,
-                    args: self.alloc_refs(v),
-                    pos,
-                }
+                Ir::apply(func, self.alloc_refs(v), pos)
             }
             Expr::Let { binds, body } => self.let_in(*binds, *body, pos, None)?,
             Expr::With { scope, body } => {
@@ -504,7 +489,7 @@ impl<'a> Compiler<'a> {
                     _ => None,
                 };
                 if let Some(call) = rebound {
-                    return Ok(call);
+                    return Ok(self.alloc(call));
                 }
                 match op {
                     BinOp::Eq => Ir::Eq(l, r, pos),
@@ -531,70 +516,61 @@ impl<'a> Compiler<'a> {
                     BinOp::Div => Ir::Div(l, r, pos),
                 }
             }
-        })
+        };
+        Ok(self.alloc(ir))
     }
 
     /// parser.y desugars `-`, `*`, `/` and the comparisons to calls of
     /// `__sub` and co., which a `let` or a lambda can rebind.
     fn rebound(&mut self, name: &[u8], args: [IrRef; 2], pos: Pos) -> CResult<Option<Ir>> {
         let sym = self.interner.intern(name);
-        if self.lexical_lookup(sym).is_none() {
+        if !self.lexically_bound(sym) {
             return Ok(None);
         }
         let func = self.var_ir(sym, pos)?;
-        Ok(Some(Ir::Apply {
-            func,
-            args: self.alloc_refs(args.to_vec()),
-            pos,
-        }))
+        Ok(Some(Ir::apply(func, self.alloc_refs(args.to_vec()), pos)))
     }
 
-    fn lexical_lookup(&self, sym: Sym) -> Option<(u32, u32)> {
-        for (d, scope) in self.scopes.iter().rev().enumerate() {
-            if let Scope::Lexical { names, .. } = scope
-                && let Some(&idx) = names.get(&sym)
-            {
-                return Some((d as u32, idx));
-            }
-        }
-        None
+    fn lexically_bound(&self, sym: Sym) -> bool {
+        self.scopes
+            .iter()
+            .rev()
+            .any(|scope| matches!(scope, Scope::Lexical { names, .. } if names.contains_key(&sym)))
     }
 
-    /// `builtins.x` where `builtins` is the global: fold to the constant.
-    fn fold_builtins_select(
+    /// The first field of an unshadowed global `builtins` selection.
+    fn builtin_select_head(
         &mut self,
         subject: ExprId,
         path: &[AttrElem],
         strict: bool,
-    ) -> Option<Ir> {
-        let Expr::Var(s) = self.ast.expr(subject) else {
-            return None;
+        pos: Pos,
+    ) -> CResult<Option<Word>> {
+        let Expr::Var(sym) = self.ast.expr(subject) else {
+            return Ok(None);
         };
-        if *s != self.sym_builtins || self.lexical_lookup(*s).is_some() {
-            return None;
-        }
-        if self.scopes.iter().any(|s| matches!(s, Scope::With)) {
-            return None;
-        }
-        let b = self.globals.builtins?;
-        let AttrElem::Static(first) = path.first()? else {
-            return None;
+        let Some(AttrElem::Static(first)) = path.first() else {
+            return Ok(None);
         };
-        let attr = b.get(*first)?;
-        let w = attr.cell.get();
-        if w.is_thunk() {
-            return None;
+        if *sym != self.sym_builtins || self.lexically_bound(*sym) {
+            return Ok(None);
         }
-        if path.len() == 1 {
-            return Some(Ir::Const(w));
+        let name = self.interner.name(*first);
+        self.global_ref(name, pos)?;
+        // Selecting currentTime can replace its builtin cell with this
+        // process's integer. Keep the selection in the IR across processes.
+        if name == b"currentTime" {
+            return Ok(None);
         }
-        if !strict {
-            return None;
+        if (!strict && path.len() != 1) || self.scopes.iter().any(|s| matches!(s, Scope::With)) {
+            return Ok(None);
         }
-        let rest = self.attr_path(&path[1..]).ok()?;
-        let subject = self.alloc(Ir::Const(w));
-        let pos = self.pos(subject_pos_hack(path));
-        Some(self.mk_select(subject, rest, None, pos))
+        Ok(self
+            .globals
+            .builtins
+            .and_then(|b| b.get(*first))
+            .map(|attr| attr.cell.get())
+            .filter(|word| !word.is_thunk()))
     }
 
     /// One static element stays inline as `Select1`; anything else is boxed.
@@ -711,13 +687,11 @@ impl<'a> Compiler<'a> {
                 p.extend_from_slice(text);
                 canon_path(&p)
             }
-            // parser.y's HPATH rule joins `$HOME` and the text and does not
-            // call absPath, so `~/a/../b` keeps its `..`
             PathKind::Home => {
                 self.used_home.set(true);
                 let mut p = self.home.clone().unwrap_or_else(|| b"/".to_vec());
                 p.extend_from_slice(text);
-                p
+                canon_path(&p)
             }
             // `<x>` is a lookup, not a literal: `path` returns before this.
             PathKind::Search => unreachable!("a search path has no literal to resolve"),
@@ -746,8 +720,8 @@ impl<'a> Compiler<'a> {
             // or `__findFile` takes part like in Nix
             let ff = self.interner.intern(b"__findFile");
             let np = self.interner.intern(b"__nixPath");
-            if self.lexical_lookup(ff).is_some()
-                || self.lexical_lookup(np).is_some()
+            if self.lexically_bound(ff)
+                || self.lexically_bound(np)
                 || self.scopes.iter().any(|s| matches!(s, Scope::With))
             {
                 let func = self.var_ir(ff, pos)?;
@@ -761,13 +735,13 @@ impl<'a> Compiler<'a> {
             return Ok(Ir::SearchPath { name, pos });
         }
         let all_lit = parts.iter().all(|p| matches!(p, StrPart::Lit(_)));
-        let first_lit: Vec<u8> = match parts.first() {
-            Some(StrPart::Lit(l)) => ast.bytes(*l).to_vec(),
-            _ => Vec::new(),
+        let (first_lit, rest) = match parts {
+            [StrPart::Lit(l), rest @ ..] => (ast.bytes(*l), rest),
+            _ => (&[][..], parts),
         };
-        self.lint_path_literal(kind, &first_lit, pos)?;
+        self.lint_path_literal(kind, first_lit, pos)?;
         let trailing_slash = first_lit.ends_with(b"/") && !all_lit;
-        let mut resolved = self.resolve_path_literal(kind, &first_lit);
+        let mut resolved = self.resolve_path_literal(kind, first_lit);
         if trailing_slash && !resolved.ends_with(b"/") {
             resolved.push(b'/');
         }
@@ -777,11 +751,6 @@ impl<'a> Compiler<'a> {
         }
         let mut v = Vec::with_capacity(parts.len());
         v.push(self.alloc(Ir::Const(first)));
-        let rest = if matches!(parts.first(), Some(StrPart::Lit(_))) {
-            &parts[1..]
-        } else {
-            parts
-        };
         for p in rest {
             v.push(self.str_part(p)?);
         }
@@ -814,7 +783,7 @@ impl<'a> Compiler<'a> {
             BindKind::Inherit { from: None, names } => {
                 for (name, span) in ast.names(*names) {
                     let p = Pos(self.base + span.start);
-                    self.add_static(m, *name, Def::Inherit(*name), p)?;
+                    self.add_static(m, *name, Def::Inherit, p)?;
                 }
                 Ok(())
             }
@@ -826,7 +795,7 @@ impl<'a> Compiler<'a> {
                 m.from_exprs.push(*e);
                 for (name, span) in ast.names(*names) {
                     let p = Pos(self.base + span.start);
-                    self.add_static(m, *name, Def::InheritFrom(idx, *name), p)?;
+                    self.add_static(m, *name, Def::InheritFrom(idx), p)?;
                 }
                 Ok(())
             }
@@ -837,8 +806,8 @@ impl<'a> Compiler<'a> {
         let (last, prefix) = path.split_last().expect("attrpath has an element");
         let mut cur = m;
         for elem in prefix {
-            match self.attr_name(elem) {
-                Name::Static(sym) => {
+            match *elem {
+                AttrElem::Static(sym) => {
                     let idx = match cur.index.get(&sym) {
                         Some(&i) => {
                             self.open_nested(cur, i, pos)?;
@@ -857,7 +826,7 @@ impl<'a> Compiler<'a> {
                     };
                     cur = cur.nested_at(idx);
                 }
-                Name::Dynamic(e) => {
+                AttrElem::Dynamic(e) => {
                     cur.dynamics
                         .push((e, Def::Nested(Box::new(Merged::new(false, pos))), pos));
                     let last = cur.dynamics.last_mut().expect("just pushed");
@@ -868,27 +837,11 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        match self.attr_name(last) {
-            Name::Static(sym) => self.add_static(cur, sym, def, pos),
-            Name::Dynamic(e) => {
+        match *last {
+            AttrElem::Static(sym) => self.add_static(cur, sym, def, pos),
+            AttrElem::Dynamic(e) => {
                 cur.dynamics.push((e, def, pos));
                 Ok(())
-            }
-        }
-    }
-
-    fn attr_name(&mut self, e: &AttrElem) -> Name {
-        let ast: &'a Ast = self.ast;
-        match e {
-            AttrElem::Static(s) => Name::Static(*s),
-            AttrElem::Dynamic(id) => {
-                if let Expr::Str(parts) = ast.expr(*id)
-                    && let Some(lit) = ast.single_lit(*parts)
-                {
-                    Name::Static(self.interner.intern(lit))
-                } else {
-                    Name::Dynamic(*id)
-                }
             }
         }
     }
@@ -927,31 +880,17 @@ impl<'a> Compiler<'a> {
         if let Some(&i) = m.index.get(&sym) {
             // Both sides attrs literals: merge (Nix discards the inner `rec`).
             let ast: &'a Ast = self.ast;
-            let new_binds: Option<&'a [Bind]> = match &def {
-                Def::Expr(e) => match ast.expr(*e) {
-                    Expr::Attrs { binds, .. } => Some(ast.binds(*binds)),
-                    _ => None,
-                },
-                Def::Nested(_) => Some(&[]),
-                _ => None,
-            };
-            let Some(new_binds) = new_binds else {
-                return self.dup_attr(sym, pos, m.statics[i].2);
-            };
-            self.open_nested(m, i, pos)?;
-            let target = m.nested_at(i);
-            if let Def::Nested(src) = def {
-                let src = *src;
-                for (s, d, p) in src.statics {
-                    self.add_static(target, s, d, p)?;
-                }
-                target.dynamics.extend(src.dynamics);
-            } else {
-                for b in new_binds {
+            if let Def::Expr(e) = def
+                && let Expr::Attrs { binds, .. } = ast.expr(e)
+            {
+                self.open_nested(m, i, pos)?;
+                let target = m.nested_at(i);
+                for b in ast.binds(*binds) {
                     self.add_bind(target, b)?;
                 }
+                return Ok(());
             }
-            return Ok(());
+            return self.dup_attr(sym, pos, m.statics[i].2);
         }
         let i = m.statics.len();
         m.statics.push((sym, def, pos));
@@ -991,64 +930,32 @@ impl<'a> Compiler<'a> {
             ..
         } = m;
         let mut binds: Vec<BindIr> = Vec::with_capacity(statics.len());
-        let mut deferred_from: Vec<(usize, Sym, Pos, usize)> = Vec::new();
         for (sym, def, bpos) in statics {
-            match def {
-                Def::Expr(e) => {
-                    let value = self.value_expr(e, Some(sym))?;
-                    binds.push(BindIr {
-                        sym,
-                        value,
-                        pos: bpos,
-                        scope: BindScope::Own,
-                    });
-                }
+            let (value, scope) = match def {
+                Def::Expr(e) => (self.value_expr(e, Some(sym))?, BindScope::Own),
                 Def::Nested(n) => {
                     let a = self.lower_attrs(*n)?;
-                    let value = self.alloc(Ir::Attrs(a));
-                    binds.push(BindIr {
-                        sym,
-                        value,
-                        pos: bpos,
-                        scope: BindScope::Own,
-                    });
+                    (self.alloc(Ir::Attrs(a)), BindScope::Own)
                 }
-                Def::Inherit(var) => {
-                    let value = self.var_ir(var, bpos)?;
-                    binds.push(BindIr {
-                        sym,
-                        value,
-                        pos: bpos,
-                        scope: BindScope::Own,
+                Def::Inherit => (self.var_ir(sym, bpos)?, BindScope::Own),
+                Def::InheritFrom(fi) => {
+                    let subject = self.alloc(Ir::Local {
+                        depth: 0,
+                        idx: fi as u32,
                     });
+                    (self.inherit_from(subject, sym, bpos), BindScope::From)
                 }
-                Def::InheritFrom(fi, name) => {
-                    deferred_from.push((fi, name, bpos, binds.len()));
-                    // placeholder, patched below
-                    binds.push(BindIr {
-                        sym,
-                        value: self.alloc(Ir::Const(Word::NULL)),
-                        pos: bpos,
-                        scope: BindScope::From,
-                    });
-                }
-            }
+            };
+            binds.push(BindIr {
+                sym,
+                value,
+                pos: bpos,
+                scope,
+            });
         }
         let mut from: Vec<IrRef> = Vec::with_capacity(from_exprs.len());
         for e in &from_exprs {
             from.push(self.expr(*e)?);
-        }
-        if !deferred_from.is_empty() {
-            self.scopes.push(Scope::frame(FxHashMap::default()));
-            // the from-env has `from.len()` anonymous slots at depth 0
-            for (fi, name, bpos, bi) in deferred_from {
-                let subject = self.alloc(Ir::Local {
-                    depth: 0,
-                    idx: fi as u32,
-                });
-                binds[bi].value = self.inherit_from(subject, name, bpos);
-            }
-            self.scopes.pop();
         }
         let dynamic = self.lower_dynamics(dynamics)?;
         binds.sort_by_key(|b| b.sym);
@@ -1127,38 +1034,39 @@ impl<'a> Compiler<'a> {
         statics.sort_by_key(|s| s.0);
         // `inherit x` values resolve in the enclosing scope, so compile them
         // before pushing the new frame.
-        let mut outer_vals: Vec<Option<IrRef>> = Vec::with_capacity(statics.len());
-        for (_, def, bpos) in &statics {
-            outer_vals.push(match def {
-                Def::Inherit(var) => Some(self.var_ir(*var, *bpos)?),
-                _ => None,
-            });
-        }
         let at = base.unwrap_or(0);
         let mut names = FxHashMap::with_capacity_and_hasher(statics.len(), Default::default());
-        for (i, (sym, _, _)) in statics.iter().enumerate() {
+        let mut outer_vals = Vec::new();
+        for (i, (sym, def, bpos)) in statics.iter().enumerate() {
             names.insert(*sym, at + i as u32);
+            if let Def::Inherit = def {
+                outer_vals.push(self.var_ir(*sym, *bpos)?);
+            }
         }
+        let mut outer_vals = outer_vals.into_iter();
         self.scopes.push(Scope::Lexical {
             names,
             shares: base.is_some(),
         });
         let nbinds = statics.len();
         let mut binds = Vec::with_capacity(nbinds);
-        for (i, (sym, def, bpos)) in statics.into_iter().enumerate() {
+        for (sym, def, bpos) in statics {
             let (value, scope) = match def {
                 Def::Expr(e) => (self.value_expr(e, Some(sym))?, BindScope::Own),
                 Def::Nested(n) => {
                     let a = self.lower_attrs(*n)?;
                     (self.alloc(Ir::Attrs(a)), BindScope::Own)
                 }
-                Def::Inherit(_) => (outer_vals[i].unwrap(), BindScope::Outer),
-                Def::InheritFrom(fi, name) => {
+                Def::Inherit => (
+                    outer_vals.next().expect("resolved outer inherit"),
+                    BindScope::Outer,
+                ),
+                Def::InheritFrom(fi) => {
                     let subject = self.alloc(Ir::Local {
                         depth: 0,
                         idx: at + (nbinds + fi) as u32,
                     });
-                    (self.inherit_from(subject, name, bpos), BindScope::Own)
+                    (self.inherit_from(subject, sym, bpos), BindScope::Own)
                 }
             };
             binds.push(BindIr {
@@ -1173,26 +1081,6 @@ impl<'a> Compiler<'a> {
             from.push(self.expr(e)?);
         }
         Ok((self.arena.alloc_vec(binds), self.alloc_refs(from)))
-    }
-
-    fn var_ir(&mut self, var: Sym, pos: Pos) -> CResult<IrRef> {
-        if var == self.sym_cur_pos {
-            return Ok(self.alloc(Ir::CurPos(pos)));
-        }
-        match self.resolve(var) {
-            Some(Ir::WithVar { sym, withs, .. }) => Ok(self.alloc(Ir::WithVar { sym, withs, pos })),
-            Some(ir) => {
-                if matches!(ir, Ir::Const(_)) {
-                    self.global_ref(self.interner.name(var), pos)?;
-                }
-                Ok(self.alloc(ir))
-            }
-            None => err(
-                ErrorKind::UndefinedVar,
-                format!("undefined variable '{}'", self.interner.name_str(var)),
-                pos,
-            ),
-        }
     }
 
     /// A binding's value; names lambdas after their binding.
@@ -1215,6 +1103,11 @@ impl<'a> Compiler<'a> {
         }
         let ast: &'a Ast = self.ast;
         let span = ast.span(body);
+        if !self.scanned_param {
+            self.scanned_param = true;
+            return var_refs(ast)
+                .any(|(v, s)| v == sym && span.start <= s.start && s.start < span.end);
+        }
         let uses = self.var_uses.get_or_insert_with(|| var_uses(ast));
         uses.get(&sym).is_some_and(|v| {
             let i = v.partition_point(|&p| p < span.start);
@@ -1371,19 +1264,6 @@ fn frame_end(body: IrRef, end: u32) -> u32 {
     }
 }
 
-fn subject_pos_hack(_path: &[AttrElem]) -> ExprId {
-    ExprId(0)
-}
-
-impl Ir {
-    fn with_withs(self, withs: &'static [u32]) -> Ir {
-        match self {
-            Ir::WithVar { sym, pos, .. } => Ir::WithVar { sym, withs, pos },
-            other => other,
-        }
-    }
-}
-
 /// Lexical path canonicalisation like Nix's `CanonPath`: collapse `//`,
 /// drop `.`, resolve `..`, strip a trailing slash (except root).
 pub fn canon_path(p: &[u8]) -> Vec<u8> {
@@ -1410,4 +1290,32 @@ pub fn canon_path(p: &[u8]) -> Vec<u8> {
         out.extend_from_slice(c);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Compiler;
+    use crate::eval::Evaluator;
+    use crate::syntax::{ast::FileId, parse};
+
+    #[test]
+    fn a_failed_compile_does_not_supply_the_next_roots_bindings() {
+        let mut ev = Evaluator::new();
+        let ast = parse(b"a: [ x y ]", FileId(0), &mut ev.interner).unwrap();
+        let x = ev.interner.intern(b"x");
+        let y = ev.interner.intern(b"y");
+        let mut c = Compiler::new(
+            &ast,
+            &mut ev.arena,
+            &mut ev.interner,
+            &ev.globals,
+            0,
+            b"/",
+            None,
+        );
+        assert!(c.compile_root(Some(&[x])).is_err());
+        assert!(c.lambdas.is_empty());
+        assert!(c.compile_root(Some(&[y])).is_err());
+        assert!(c.compile_root(Some(&[x, y])).is_ok());
+    }
 }

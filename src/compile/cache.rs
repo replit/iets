@@ -28,9 +28,9 @@ use crate::lint::{Diag, LintId};
 use crate::runtime::word::{TAG_IMM, TAG_INT};
 use crate::runtime::{self, Kind, Word};
 use crate::session::Session;
-use crate::syntax::symbol::{FxHashMap, Sym};
+use crate::syntax::symbol::{FileSymbols, FxHashMap, Sym};
 use crate::trace::key::BUILD_ID;
-use std::io::Read;
+use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 use std::{fs, slice};
@@ -207,8 +207,9 @@ impl IrCache {
             lint_key.as_bytes(),
             &[u8::from(pure)][..],
         ] {
+            // Public byte/string inputs may contain NUL; delimiters are ambiguous.
+            h.update(&(part.len() as u64).to_le_bytes());
             h.update(part);
-            h.update(b"\0");
         }
         h.update(src);
         h.finalize().to_hex().to_string()
@@ -224,24 +225,27 @@ impl IrCache {
     /// entry that fails it is poisoned like one that does not decode.
     pub fn read(&self, key: &str) -> Option<Vec<u8>> {
         let (f, md) = cachefs::open_entry(&self.entry(key)).file()?;
-        let mut bytes = Vec::with_capacity(md.len() as usize + 1);
-        let mut r = &f;
-        if r.read_to_end(&mut bytes).is_err() {
-            self.discard(key);
-            return None;
-        }
-        let Some(n) = bytes.len().checked_sub(cachefs::SUM) else {
-            self.discard(key);
+        let Ok(Some(bytes)) = Self::read_checked(key, &f, md.len()) else {
+            drop(f);
+            self.discard_rejected(key, None);
             return None;
         };
-        if bytes[n..] != cachefs::checksum(key, &[&bytes[..n]]) {
-            self.discard(key);
-            return None;
-        }
-        bytes.truncate(n);
         cachefs::touch_open(&f, md.modified().ok());
         self.hits.fetch_add(1, Ordering::Relaxed);
         Some(bytes)
+    }
+
+    fn read_checked(key: &str, mut file: &fs::File, len: u64) -> io::Result<Option<Vec<u8>>> {
+        let mut bytes = Vec::with_capacity(len as usize + 1);
+        file.read_to_end(&mut bytes)?;
+        let Some(n) = bytes.len().checked_sub(cachefs::SUM) else {
+            return Ok(None);
+        };
+        if bytes[n..] != cachefs::checksum(key, &[&bytes[..n]]) {
+            return Ok(None);
+        }
+        bytes.truncate(n);
+        Ok(Some(bytes))
     }
 
     /// How many entries this run read, the `ir-cache load` lines of
@@ -253,22 +257,49 @@ impl IrCache {
     /// Skips the write when a sibling process holds the store lock: the file
     /// is compiled again next run, which is cheaper than waiting here.
     pub fn write(&self, key: &str, bytes: &[u8]) {
+        self.store(key, bytes);
+    }
+
+    pub(crate) fn store(&self, key: &str, bytes: &[u8]) -> bool {
         let path = self.entry(key);
         let dir = path.parent().expect("entry has a parent");
         let _ = cachefs::create_dir(dir);
         let name = &key[2..];
-        if let Some(_lock) = cachefs::write_lock(&self.root) {
+        let stored = if let Some(_lock) = cachefs::write_lock(&self.root) {
             let sum = cachefs::checksum(key, &[bytes]);
-            let _ = cachefs::write_atomic(dir, name, &[bytes, &sum]);
-        } else if self.stats {
-            errln!("ir-cache skip {name} (a sibling holds the store lock)");
-        }
+            cachefs::write_atomic(dir, name, &[bytes, &sum]).is_ok()
+        } else {
+            if self.stats {
+                errln!("ir-cache skip {name} (could not acquire the store lock)");
+            }
+            false
+        };
         if !self.swept.swap(true, Ordering::Relaxed) {
             cachefs::maybe_sweep(&self.root, Shape::ShardedFiles, self.stats);
         }
+        stored
     }
 
-    /// Poison and wipe, never repair: an entry that does not decode goes.
+    /// Recheck under the writer lock. Preserve any valid replacement whose
+    /// bytes differ from the payload that failed to decode.
+    pub(crate) fn discard_rejected(&self, key: &str, rejected: Option<&[u8]>) {
+        let Some(_lock) = cachefs::write_lock(&self.root) else {
+            return;
+        };
+        let path = self.entry(key);
+        let Some((file, md)) = cachefs::open_entry(&path).file() else {
+            return;
+        };
+        let Ok(current) = Self::read_checked(key, &file, md.len()) else {
+            return;
+        };
+        drop(file);
+        if current.is_none() || current.as_deref() == rejected {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    /// Remove the entry currently at this key.
     pub fn discard(&self, key: &str) {
         let _ = fs::remove_file(self.entry(key));
     }
@@ -297,8 +328,7 @@ fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
 
 struct Ser {
     out: Vec<u8>,
-    syms: FxHashMap<Sym, u32>,
-    names: Vec<Sym>,
+    symbols: FileSymbols,
     base: u32,
     /// Heap constant word -> (is a global, its name); built from the live tables.
     rev: FxHashMap<u64, (bool, Sym)>,
@@ -314,6 +344,19 @@ pub fn serialize(
     diags: &[Diag],
     allows: &Allows,
 ) -> Option<Vec<u8>> {
+    serialize_file(ev, ir, base, diags, allows, FileSymbols::default())
+}
+
+/// Include names the parser or compiler saw even when folding removed
+/// their IR. Interning the name table then replays the source order on load.
+pub(crate) fn serialize_file(
+    ev: &Evaluator,
+    ir: IrRef,
+    base: u32,
+    diags: &[Diag],
+    allows: &Allows,
+    symbols: FileSymbols,
+) -> Option<Vec<u8>> {
     let mut rev = FxHashMap::default();
     if let Some(b) = ev.globals.builtins {
         for a in b.iter() {
@@ -325,8 +368,7 @@ pub fn serialize(
     }
     let mut s = Ser {
         out: Vec::with_capacity(1 << 16),
-        syms: FxHashMap::default(),
-        names: Vec::new(),
+        symbols,
         base,
         rev,
         ok: true,
@@ -347,10 +389,10 @@ pub fn serialize(
         put_u32(&mut s.out, l.end);
         put_u64(&mut s.out, l.mask);
     }
-    let mut file = Vec::with_capacity(s.out.len() + 16 * s.names.len() + 16);
+    let mut file = Vec::with_capacity(s.out.len() + 16 * s.symbols.len() + 16);
     file.extend_from_slice(MAGIC);
-    put_u32(&mut file, s.names.len() as u32);
-    for sym in &s.names {
+    put_u32(&mut file, s.symbols.len() as u32);
+    for sym in &s.symbols {
         put_bytes(&mut file, ev.interner.name(*sym));
     }
     file.extend_from_slice(&s.out);
@@ -359,12 +401,8 @@ pub fn serialize(
 
 impl Ser {
     fn sym(&mut self, s: Sym) {
-        let n = self.names.len() as u32;
-        let id = *self.syms.entry(s).or_insert_with(|| {
-            self.names.push(s);
-            n
-        });
-        put_u32(&mut self.out, id);
+        let (id, _) = self.symbols.insert_full(s);
+        put_u32(&mut self.out, id as u32);
     }
 
     fn pos(&mut self, p: Pos) {
@@ -450,7 +488,10 @@ impl Ser {
                     return;
                 }
                 // the compiler's `[ ]` and `{ }`
-                Some(Kind::List) if w.as_list().is_some_and(|l| l.len == 0) => {
+                Some(Kind::List)
+                    if w.as_list().is_some_and(|l| l.len == 0)
+                        && !self.rev.contains_key(&w.bits()) =>
+                {
                     self.tag(ConstTag::EmptyList);
                     return;
                 }
@@ -625,7 +666,7 @@ impl Ser {
                 self.opt_sym(l.arg);
                 self.out.push(l.closed as u8);
             }
-            Ir::Apply { func, args, pos } => {
+            Ir::Apply { func, args, pos } | Ir::ApplyConditionalSet { func, args, pos } => {
                 self.tag(IrTag::Apply);
                 self.node(func);
                 self.nodes(args);
@@ -712,7 +753,6 @@ const MAX_NEST: u32 = 10_000;
 struct De<'a, 'e> {
     ev: &'e mut Evaluator,
     data: &'a [u8],
-    at: usize,
     syms: Vec<Sym>,
     base: u32,
     /// Byte length of the file this entry belongs to: every stored position
@@ -749,8 +789,7 @@ pub fn deserialize(
     }
     let mut d = De {
         ev,
-        data,
-        at: MAGIC.len(),
+        data: &data[MAGIC.len()..],
         syms: Vec::new(),
         base,
         span,
@@ -763,13 +802,8 @@ pub fn deserialize(
     let n = d.count();
     d.syms.reserve(n);
     for _ in 0..n {
-        let len = d.u32() as usize;
-        let end = d.at.saturating_add(len);
-        if end > data.len() {
-            return None;
-        }
-        let s = d.ev.interner.intern(&data[d.at..end]);
-        d.at = end;
+        let name = d.bytes()?;
+        let s = d.ev.interner.intern(name);
         d.syms.push(s);
     }
     let t1 = t0.elapsed();
@@ -782,7 +816,7 @@ pub fn deserialize(
         }
         let id = LintId::from_u8(d.u8());
         let pos = d.pos();
-        let msg = String::from_utf8_lossy(d.bytes()).into_owned();
+        let msg = String::from_utf8_lossy(d.bytes()?).into_owned();
         match id {
             Some(id) => diags.push(Diag { id, pos, msg }),
             None => d.ok = false,
@@ -814,7 +848,7 @@ pub fn deserialize(
             (t0.elapsed() - t1).as_micros()
         );
     }
-    if d.ok && d.at == data.len() {
+    if d.ok && d.data.is_empty() {
         Some((ir, diags, allows))
     } else {
         None
@@ -847,45 +881,46 @@ impl Frame {
 
 impl<'a> De<'a, '_> {
     fn u8(&mut self) -> u8 {
-        match self.data.get(self.at) {
-            Some(b) => {
-                self.at += 1;
-                *b
-            }
-            None => {
-                self.ok = false;
-                0
-            }
-        }
+        self.data.split_off_first().copied().unwrap_or_else(|| {
+            self.ok = false;
+            0
+        })
     }
 
     fn u64(&mut self) -> u64 {
-        let mut v = 0u64;
-        let mut shift = 0;
-        loop {
+        let mut value = 0;
+        for shift in (0..63).step_by(7) {
             let b = self.u8();
-            v |= u64::from(b & 0x7f) << shift;
-            if b < 0x80 || !self.ok || shift >= 63 {
-                return v;
+            value |= u64::from(b & 0x7f) << shift;
+            if b < 0x80 {
+                return value;
             }
-            shift += 7;
         }
+        let last = self.u8();
+        if last > 1 {
+            self.ok = false;
+            return 0;
+        }
+        value | u64::from(last) << 63
     }
 
     fn u32(&mut self) -> u32 {
-        self.u64() as u32
+        if let Some((&b @ 0..=127, rest)) = self.data.split_first() {
+            self.data = rest;
+            return u32::from(b);
+        }
+        u32::try_from(self.u64()).unwrap_or_else(|_| {
+            self.ok = false;
+            0
+        })
     }
 
-    fn bytes(&mut self) -> &[u8] {
+    fn bytes(&mut self) -> Option<&'a [u8]> {
         let n = self.u32() as usize;
-        let end = self.at.saturating_add(n);
-        if end > self.data.len() {
+        self.data.split_off(..n).or_else(|| {
             self.ok = false;
-            return &[];
-        }
-        let b = &self.data[self.at..end];
-        self.at = end;
-        b
+            None
+        })
     }
 
     fn sym(&mut self) -> Sym {
@@ -931,8 +966,8 @@ impl<'a> De<'a, '_> {
     /// budget, so a corrupt count cannot reserve gigabytes and a chain of
     /// them cannot do it one level at a time.
     fn count(&mut self) -> usize {
-        let n = (self.u32() as usize).min(self.data.len() - self.at.min(self.data.len()));
-        if n > self.budget {
+        let n = self.u32() as usize;
+        if n > self.budget || n > self.data.len() {
             self.ok = false;
             return 0;
         }
@@ -942,9 +977,9 @@ impl<'a> De<'a, '_> {
 
     /// The arena slice is reserved first and filled as the items decode,
     /// so a list costs no scratch vector.
-    fn fill<T>(&mut self, n: usize, mut item: impl FnMut(&mut Self) -> T) -> &'static [T] {
+    fn fill<T>(&mut self, n: usize, mut item: impl FnMut(&mut Self) -> T) -> &'static mut [T] {
         if n == 0 {
-            return &[];
+            return &mut [];
         }
         let p = self.ev.arena.alloc_raw(n * size_of::<T>(), align_of::<T>()) as *mut T;
         // SAFETY: fresh allocation of n elements; every slot is written
@@ -954,7 +989,7 @@ impl<'a> De<'a, '_> {
             for i in 0..n {
                 p.add(i).write(item(self));
             }
-            slice::from_raw_parts(p, n)
+            slice::from_raw_parts_mut(p, n)
         }
     }
 
@@ -975,21 +1010,6 @@ impl<'a> De<'a, '_> {
         })
     }
 
-    /// The bytes of a stored string or path, borrowed from the entry rather
-    /// than from `self`, so the arena can be written while they are held.
-    fn stored_bytes(&mut self) -> Option<&'a [u8]> {
-        let data = self.data;
-        let n = self.u32() as usize;
-        let end = self.at.saturating_add(n);
-        if end > data.len() {
-            self.ok = false;
-            return None;
-        }
-        let b = &data[self.at..end];
-        self.at = end;
-        Some(b)
-    }
-
     fn word(&mut self) -> Word {
         match ConstTag::from_u8(self.u8()) {
             Some(ConstTag::Imm) => match Word::imm_from_bits(self.u64()) {
@@ -999,11 +1019,11 @@ impl<'a> De<'a, '_> {
                     Word::NULL
                 }
             },
-            Some(ConstTag::Str) => match self.stored_bytes() {
+            Some(ConstTag::Str) => match self.bytes() {
                 Some(b) => self.ev.arena.mk_string(b),
                 None => Word::NULL,
             },
-            Some(ConstTag::Path) => match self.stored_bytes() {
+            Some(ConstTag::Path) => match self.bytes() {
                 Some(b) => self.ev.arena.mk_path(b),
                 None => Word::NULL,
             },
@@ -1063,20 +1083,29 @@ impl<'a> De<'a, '_> {
 
     /// The permutation that moves entries from their stored order to
     /// `Sym` order: `perm[old] = new`. `extra` identity slots follow.
-    fn perm(syms: &[Sym], extra: usize) -> Option<Vec<u32>> {
-        if syms.windows(2).all(|w| w[0] < w[1]) {
+    fn perm<T>(items: &[T], sym: impl Fn(&T) -> Sym, extra: usize) -> Option<Vec<u32>> {
+        if items.windows(2).all(|w| sym(&w[0]) < sym(&w[1])) {
             return None;
         }
-        let mut order: Vec<u32> = (0..syms.len() as u32).collect();
-        order.sort_by_key(|&i| syms[i as usize]);
-        let mut perm = vec![0u32; syms.len() + extra];
+        let mut order: Vec<u32> = (0..items.len() as u32).collect();
+        order.sort_by_key(|&i| sym(&items[i as usize]));
+        let mut perm = vec![0u32; items.len() + extra];
         for (new, old) in order.iter().enumerate() {
             perm[*old as usize] = new as u32;
         }
-        for (i, p) in perm.iter_mut().enumerate().skip(syms.len()) {
+        for (i, p) in perm.iter_mut().enumerate().skip(items.len()) {
             *p = i as u32;
         }
         Some(perm)
+    }
+
+    fn reorder<T: Clone>(items: &mut [T], perm: Option<Vec<u32>>) {
+        if let Some(perm) = perm {
+            let stored = items.to_vec();
+            for (slot, item) in perm.into_iter().zip(stored) {
+                items[slot as usize] = item;
+            }
+        }
     }
 
     /// A frame of `n` slots, or `n` more slots of the innermost one when
@@ -1124,48 +1153,37 @@ impl<'a> De<'a, '_> {
         extend: bool,
     ) -> (&'static [BindIr], &'static [IrRef], usize) {
         let n = self.count();
-        let mut syms = Vec::with_capacity(n);
-        let mut poss = Vec::with_capacity(n);
-        let mut scopes = Vec::with_capacity(n);
-        for _ in 0..n {
-            syms.push(self.sym());
-            poss.push(self.pos());
-            scopes.push(match ScopeTag::from_u8(self.u8()) {
+        let out = self.fill(n, |d| BindIr {
+            sym: d.sym(),
+            pos: d.pos(),
+            scope: match ScopeTag::from_u8(d.u8()) {
                 Some(ScopeTag::Own) => BindScope::Own,
                 Some(ScopeTag::Outer) => BindScope::Outer,
                 Some(ScopeTag::From) => BindScope::From,
                 None => {
-                    self.ok = false;
+                    d.ok = false;
                     BindScope::Own
                 }
-            });
-        }
+            },
+            value: &Ir::Const(Word::NULL),
+        });
         let nfrom = self.count();
         // a `From` bind is evaluated in the env of the `from` thunks, which
         // `eval::inherit_env` does not make for an empty `from` list
-        if nfrom == 0 && scopes.contains(&BindScope::From) {
+        if nfrom == 0 && out.iter().any(|b| b.scope == BindScope::From) {
             self.ok = false;
         }
-        let perm = Self::perm(&syms, if sorted { nfrom } else { 0 });
+        let perm = Self::perm(out, |b| b.sym, if sorted { nfrom } else { 0 });
         let at = if sorted {
             self.open_frame(extend, n + nfrom, perm.clone())
         } else {
             0
         };
-        let out = self.fill(n, |_| BindIr {
-            sym: Sym(0),
-            value: &Ir::Const(Word::NULL),
-            pos: Pos::NONE,
-            scope: BindScope::Own,
-        });
-        // SAFETY: `fill` handed out a fresh arena slice that nothing else
-        // holds yet; the entries are rewritten in place below.
-        let out_mut = unsafe { slice::from_raw_parts_mut(out.as_ptr() as *mut BindIr, n) };
-        for i in 0..n {
+        for bind in out.iter_mut() {
             if !self.ok {
                 break;
             }
-            let value = match scopes[i] {
+            bind.value = match bind.scope {
                 // `inherit x` reads the scope outside the binds
                 BindScope::Outer if sorted => {
                     let f = if extend {
@@ -1189,14 +1207,8 @@ impl<'a> De<'a, '_> {
                 }
                 _ => self.node(),
             };
-            let new = perm.as_ref().map_or(i, |p| p[i] as usize);
-            out_mut[new] = BindIr {
-                sym: syms[i],
-                value,
-                pos: poss[i],
-                scope: scopes[i],
-            };
         }
+        Self::reorder(out, perm);
         let from = self.fill(nfrom, |d| d.node());
         (out, from, at)
     }
@@ -1353,13 +1365,12 @@ impl<'a> De<'a, '_> {
                     let has_bind = self.u8() != 0;
                     let ellipsis = self.u8() != 0;
                     let n = self.count();
-                    let mut syms = Vec::with_capacity(n);
-                    let mut poss = Vec::with_capacity(n);
-                    for _ in 0..n {
-                        syms.push(self.sym());
-                        poss.push(self.pos());
-                    }
-                    let fperm = Self::perm(&syms, 0);
+                    let formals = self.fill(n, |d| FormalIr {
+                        sym: d.sym(),
+                        pos: d.pos(),
+                        default: None,
+                    });
+                    let fperm = Self::perm(formals, |f| f.sym, 0);
                     let off = u32::from(has_bind);
                     let perm = fperm.as_ref().map(|fp| {
                         let mut perm = Vec::with_capacity(n + off as usize);
@@ -1371,23 +1382,10 @@ impl<'a> De<'a, '_> {
                     });
                     at = self.open_frame(extend, n + off as usize, perm);
                     end = at + n + off as usize;
-                    let formals = self.fill(n, |_| FormalIr {
-                        sym: Sym(0),
-                        default: None,
-                        pos: Pos::NONE,
-                    });
-                    // SAFETY: as in `binds`: a fresh slice, rewritten in place.
-                    let fm =
-                        unsafe { slice::from_raw_parts_mut(formals.as_ptr() as *mut FormalIr, n) };
-                    for i in 0..n {
-                        let default = self.opt_node();
-                        let new = fperm.as_ref().map_or(i, |p| p[i] as usize);
-                        fm[new] = FormalIr {
-                            sym: syms[i],
-                            default,
-                            pos: poss[i],
-                        };
+                    for f in formals.iter_mut() {
+                        f.default = self.opt_node();
                     }
+                    Self::reorder(formals, fperm);
                     ParamIr::Formals {
                         has_bind,
                         formals,
@@ -1427,7 +1425,7 @@ impl<'a> De<'a, '_> {
                 let func = self.node();
                 let args = self.nodes();
                 let pos = self.pos();
-                Ir::Apply { func, args, pos }
+                Ir::apply(func, args, pos)
             }
             IrTag::Let => {
                 let extend = body_of.is_some_and(|n| n > 0);
@@ -1519,8 +1517,10 @@ mod tests {
 
     use std::collections::HashSet;
     use std::iter;
+    use std::sync::Arc;
     use std::thread::Builder;
 
+    use crate::eval::EvalConfig;
     use crate::print;
 
     const SRC: &str = "let f = a: with { x = a; }; [ x 1 true null \"s\" ./p 2.5 ]; in f 3\n";
@@ -1553,6 +1553,51 @@ mod tests {
         }
     }
 
+    #[test]
+    fn last_runs_empty_search_path_and_literal_empty_lists_are_distinct() {
+        let dir = tempdir().unwrap();
+        let mut cache = IrCache::locate(Some(dir.path().to_str().unwrap()), false).unwrap();
+        cache.min_size = 0;
+        let cache = Arc::new(cache);
+        let src = b"[ (builtins.length __nixPath) (builtins.length builtins.nixPath) (builtins.length []) ]";
+        let eval = |search_path| {
+            let mut ev = EvalConfig::new()
+                .search_path(search_path)
+                .ir_cache(Some(cache.clone()))
+                .build();
+            let ir = ev.compile_file(PATH, src.to_vec(), b"/t").unwrap();
+            strict_print(&mut ev, ir)
+        };
+        assert_eq!(eval(vec![]), "[ 0 0 0 ]");
+        assert_eq!(eval(vec![(vec![], b"/a".to_vec())]), "[ 1 1 0 ]");
+        assert_eq!(eval(vec![]), "[ 0 0 0 ]");
+        assert_eq!(cache.hits(), 2);
+    }
+
+    #[test]
+    fn compile_file_cache_respects_an_explicit_relative_path_base() {
+        let dir = tempdir().unwrap();
+        let mut cache = IrCache::locate(Some(dir.path().to_str().unwrap()), false).unwrap();
+        cache.min_size = 0;
+        cache.stats = false;
+        let cache = Arc::new(cache);
+        let mut ev = EvalConfig::new().ir_cache(Some(cache.clone())).build();
+        let source = b"./payload";
+        let read = |ev: &mut Evaluator, base: &[u8]| {
+            let ir = ev.compile_file(PATH, source.to_vec(), base).unwrap();
+            let value = ev.eval(ev.root_env, ir).unwrap();
+            let runtime::Value::Path(path) = value.view() else {
+                panic!("path")
+            };
+            path.path.to_vec()
+        };
+        assert_eq!(read(&mut ev, b"/other"), b"/other/payload");
+        assert_eq!(read(&mut ev, b"/t"), b"/t/payload");
+        assert_eq!(read(&mut ev, b"/other"), b"/other/payload");
+        assert_eq!(read(&mut ev, b"/t"), b"/t/payload");
+        assert_eq!(cache.hits(), 1);
+    }
+
     /// Every case runs against one evaluator: building one and compiling
     /// `SRC` costs far more than a decode.
     #[test]
@@ -1560,6 +1605,24 @@ mod tests {
         let (mut ev, bytes, base, span) = entry();
         let mut loads = |b: &[u8]| deserialize(&mut ev, b, base, span, false).is_some();
         assert!(loads(&bytes), "the entry it made loads");
+
+        // An overlong zero name count is valid. Overflowing the u32 count
+        // or continuing an integer past byte ten makes the entry a miss.
+        let body = &[0, 0, 1, 0, 0];
+        for (count, expected) in [
+            (&[0x80, 0][..], true),
+            (&[0x80, 0x80, 0x80, 0x80, 0x10][..], false),
+            (
+                &[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 2][..],
+                false,
+            ),
+            (&[0x80; 10][..], false),
+        ] {
+            assert_eq!(loads(&[MAGIC.as_slice(), count, body].concat()), expected);
+        }
+
+        // The final allow-line count declares one item, but no bytes follow.
+        assert!(!loads(&[MAGIC.as_slice(), &[0, 0, 0, 1, 0, 1]].concat()));
 
         for n in 0..bytes.len() {
             assert!(!loads(&bytes[..n]), "{n} bytes of {} load", bytes.len());
@@ -1662,6 +1725,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rejecting_ir_preserves_a_siblings_replacement() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_str().expect("utf-8 path");
+        let reader = IrCache::locate(Some(root), false).unwrap();
+        let writer = IrCache::locate(Some(root), false).unwrap();
+        let key = "ab".repeat(32);
+        let (mut ev, valid, base, span) = entry();
+
+        writer.write(&key, b"not IR");
+        let rejected = reader.read(&key).unwrap();
+        writer.write(&key, &valid);
+        reader.discard_rejected(&key, Some(&rejected));
+        reader.discard_rejected(&key, None);
+        let saved = reader.read(&key).expect("preserve the replacement");
+        assert!(deserialize(&mut ev, &saved, base, span, false).is_some());
+
+        writer.write(&key, &rejected);
+        reader.discard_rejected(&key, Some(&rejected));
+        assert!(!reader.entry(&key).exists());
+    }
+
     /// The same flips through the store, where the integrity check makes each
     /// one a miss before anything is decoded, and the entry is poisoned.
     #[test]
@@ -1696,6 +1781,26 @@ mod tests {
         cache.write(&other, &stored);
         fs::copy(&file, dir.path().join("ir").join("ab").join(&other[2..])).expect("copy");
         assert!(cache.read(&other).is_none(), "an entry under another key");
+    }
+
+    #[test]
+    fn key_distinguishes_nul_in_the_path_from_nul_in_the_system() {
+        let dir = tempdir().unwrap();
+        let cache = IrCache::locate(Some(dir.path().to_str().unwrap()), false).unwrap();
+        let key = |path: &[u8], system: &str| {
+            cache.key(
+                path,
+                b"builtins.currentSystem",
+                system,
+                b"/nix/store",
+                "",
+                false,
+            )
+        };
+        assert_ne!(
+            key(b"/t/f.nix\0left", "right"),
+            key(b"/t/f.nix", "left\0right")
+        );
     }
 
     /// The nesting cap is sized for the evaluator's stack, not a test

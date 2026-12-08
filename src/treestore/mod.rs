@@ -36,7 +36,7 @@ pub mod pack;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use std::{fs, io, result, str, thread};
@@ -76,10 +76,10 @@ pub struct StoredTree {
     tree: Tree,
     nar_hash: Hash,
     nar_size: u64,
-    /// Whether this run's read set already names the entry. One observation
-    /// covers every read of it, so the flag turns a nixpkgs-sized input's
-    /// thousands of reads into a single record and one atomic per read.
-    recorded: AtomicBool,
+    /// The read set that last recorded this tree. Independent evaluators can
+    /// share the tree through a session. Interleaved recorders may each see a
+    /// tree more than once, and `Trace::take` deduplicates those observations.
+    recorded_by: AtomicU64,
 }
 
 impl StoredTree {
@@ -88,7 +88,7 @@ impl StoredTree {
             tree,
             nar_hash,
             nar_size,
-            recorded: AtomicBool::new(false),
+            recorded_by: AtomicU64::new(0),
         }
     }
 
@@ -210,26 +210,21 @@ pub fn report_timings() {
     }
 }
 
-/// `None` when the entry does not open now (`cachefs::Found::Missing`), and
-/// `Some(None)` when it opens and is not one.
-fn read_entry(path: &Path) -> Option<Option<(Node, Hash, u64)>> {
-    let f = match cachefs::open_entry(path) {
-        cachefs::Found::File(f, _) => f,
-        cachefs::Found::Missing => return None,
-        cachefs::Found::Foreign => return Some(None),
+/// A readable but invalid entry is `Ok(None)`.
+fn read_entry(path: &Path) -> io::Result<Option<(Node, Hash, u64)>> {
+    let Some((f, _)) = cachefs::try_open_entry(path)? else {
+        return Ok(None);
     };
     let mut bytes = Vec::new();
-    if io::Read::read_to_end(&mut &f, &mut bytes).is_err() {
-        return Some(None);
-    }
-    Some(spool::decode_index(&bytes))
+    io::Read::read_to_end(&mut &f, &mut bytes)?;
+    Ok(spool::decode_index(&bytes))
 }
 
 /// The entry `name` of the store at `root`. One whose index does not decode is
 /// wiped: the next evaluation fetches it again.
 fn open(root: &Path, packs: Arc<pack::Packs>, name: &str) -> Option<StoredTree> {
     let path = root.join(name);
-    match read_entry(&path)? {
+    match read_entry(&path).ok()? {
         Some((tree, nar_hash, nar_size)) => {
             cachefs::touch(&path);
             Some(StoredTree::new(
@@ -490,16 +485,14 @@ fn store(
     // made while the NAR is hashed: a mismatch drops the pack unnamed
     let (nar, objects) = thread::scope(|s| {
         let nar = s.spawn(|| -> io::Result<(u64, Hash, Option<Hash>)> {
-            let flat = match method {
-                IngestionMethod::Flat => {
-                    Some(tree.file_hash(expect.algo)?.ok_or_else(|| {
-                        io::Error::other("a flat fixed output is one regular file")
-                    })?)
-                }
-                _ => None,
-            };
             let mut h = Hasher::new(nar_algo);
-            tree.dump(&mut h)?;
+            let flat = match method {
+                IngestionMethod::Flat => Some(tree.dump_file(&mut h, expect.algo)?),
+                _ => {
+                    tree.dump(&mut h)?;
+                    None
+                }
+            };
             Ok((h.bytes_written(), h.finish(), flat))
         });
         let objects = objects(&tree, &packs, &mut writer);
@@ -523,7 +516,7 @@ fn store(
         // `collect` holds the lock for as long as a compaction takes, so this
         // waits rather than drop a whole download; under it, a pack this tree
         // relied on may have gone, and its objects come from the spool instead
-        let _lock = cachefs::store_lock(root).ok_or(Rejected::Unstorable)?;
+        let _lock = cachefs::store_lock(root).map_err(Rejected::Io)?;
         let now = packs.refresh();
         for (id, at) in &elsewhere {
             if now.find(id).is_none() {
@@ -537,8 +530,9 @@ fn store(
         if !path.exists() {
             cachefs::write_atomic(root, name, &[&index]).map_err(Rejected::Io)?;
         }
+        // the tree is stored; a merge that fails leaves the packs as they are
+        let _ = packs.merge();
     }
-    packs.refresh();
     let tree = Tree::stored(stored_root, packs);
     Ok((name.to_string(), StoredTree::new(tree, nar_hash, nar_size)))
 }
@@ -548,34 +542,58 @@ fn store(
 /// does not decode goes too. Runs under the store's lock, so no `put` publishes
 /// an entry between the marking and the sweeping.
 pub fn collect(root: &Path, dry_run: bool) -> pack::Collected {
-    let Some(_lock) = cachefs::store_lock(root) else {
-        return pack::Collected::default();
+    let skip = |path: &Path, e: io::Error| {
+        errln!("cache: skipping input pack sweep: {}: {e}", path.display());
+        pack::Collected::default()
     };
     let mut live = HashSet::new();
-    let Ok(rd) = fs::read_dir(root) else {
-        return pack::Collected::default();
+    let _lock = match cachefs::store_lock(root) {
+        Ok(lock) => lock,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && matches!(root.try_exists(), Ok(false)) => {
+            return pack::Collected::default();
+        }
+        Err(e) => return skip(root, e),
     };
-    for e in rd.flatten() {
+    let rd = match fs::read_dir(root) {
+        Ok(rd) => rd,
+        Err(e) => return skip(root, e),
+    };
+    for entry in rd {
+        let e = match entry {
+            Ok(e) => e,
+            Err(e) => return skip(root, e),
+        };
         let path = e.path();
         let is_entry = e
             .file_name()
             .to_str()
             .is_some_and(|n| StorePath::from_base_name(n).is_ok());
-        if !is_entry || !e.file_type().is_ok_and(|t| t.is_file()) {
+        if !is_entry {
             continue;
         }
+        match e.file_type() {
+            Ok(kind) if kind.is_file() => {}
+            Ok(_) => continue,
+            Err(e) => return skip(&path, e),
+        }
         match read_entry(&path) {
-            Some(Some((tree, _, _))) => spool::object_ids(&tree, &mut live),
-            Some(None) if !dry_run => {
+            Ok(Some((tree, _, _))) => spool::object_ids(&tree, &mut live),
+            Ok(None) if !dry_run => {
                 let _ = fs::remove_file(&path);
             }
-            Some(None) => {}
+            Ok(None) => {}
             // its objects are unknown, so no pack can be proved dead
-            None if path.exists() => return pack::Collected::default(),
-            None => {}
+            Err(e) => return skip(&path, e),
         }
     }
-    pack::collect(&root.join(pack::PACKS), &live, dry_run).unwrap_or_default()
+    let dir = root.join(pack::PACKS);
+    pack::collect(&dir, &live, dry_run).unwrap_or_else(|e| {
+        errln!(
+            "cache: input pack collection failed at {}: {e}",
+            dir.display()
+        );
+        pack::Collected::default()
+    })
 }
 
 /// The one observation a read of the tree store leaves in the read set. The
@@ -583,11 +601,14 @@ pub fn collect(root: &Path, dry_run: bool) -> pack::Collected {
 /// version that says the entry can still be read, is the whole check: there is
 /// nothing per file to stat and nothing to rehash (docs/explanation/caching.md).
 pub fn record(ev: &Evaluator, tree: &StoredTree, name: &str) {
-    if ev.trace().is_on() && !tree.recorded.swap(true, Ordering::Relaxed) {
+    if let Some(id) = ev.trace().readset_id()
+        && tree.recorded_by.load(Relaxed) != id
+    {
         ev.trace().record(Obs::Input {
             entry: name.as_bytes().to_vec(),
             version: spool::INDEX_VERSION,
         });
+        tree.recorded_by.store(id, Relaxed);
     }
 }
 
@@ -597,8 +618,11 @@ mod tests {
     use rstest::rstest;
     use tempfile::tempdir;
 
+    use crate::env::Env;
+    use crate::eval::EvalConfig;
     use crate::store::hash::{HashAlgo, hash_bytes};
     use crate::store::nar::dump_string;
+    use crate::store::source::SrcPath;
 
     #[test]
     fn a_staged_directory_goes_when_it_is_dropped() {
@@ -727,6 +751,7 @@ mod tests {
     /// before the collection still reads it.
     #[test]
     fn collect_keeps_what_an_entry_names() {
+        let _held = pack::OPEN_IN_TESTS.read().unwrap();
         let root = tempdir().unwrap();
         let big = vec![b'x'; 50_000];
         let a = put_in(root.path(), &[("shared", b"shared bytes"), ("big", &big)]);
@@ -779,8 +804,37 @@ mod tests {
         Tree::file(spool).unwrap()
     }
 
+    #[test]
+    fn evaluators_sharing_a_session_each_record_the_stored_input() {
+        let dir = tempdir().unwrap();
+        let session = Session::with_env(Env::isolated());
+        let _entered = session.enter();
+        session.set_cache_dir(dir.path().to_str().unwrap());
+        let root = root().unwrap();
+        let name = put_in(&root, &[("a", b"one")]);
+        let source = SrcPath::spool(&name, b"a");
+        let expected = [Obs::Input {
+            entry: name.as_bytes().to_vec(),
+            version: spool::INDEX_VERSION,
+        }];
+        let evaluator = || {
+            EvalConfig::new()
+                .session(session.clone())
+                .trace(true)
+                .build()
+        };
+        let (a, b) = (evaluator(), evaluator());
+        source.read(&a, true).unwrap();
+        source.read(&b, true).unwrap();
+        for ev in [&b, &a] {
+            assert_eq!(ev.trace().take(), expected);
+        }
+        source.read(&b, true).unwrap();
+        assert_eq!(b.trace().take(), expected);
+    }
+
     /// A download is named by the hash of its bytes, as `nix eval` names
-    /// `builtins.fetchurl` of the same file (Nix 2.34.8), and reads back
+    /// `builtins.fetchurl` of the same file (Nix 2.36.0), and reads back
     /// whole; any other hash is refused with the one the bytes have.
     #[test]
     fn a_flat_file_is_named_by_the_hash_of_its_bytes() {

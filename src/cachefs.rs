@@ -25,7 +25,7 @@ use std::path::{Component, Path, PathBuf};
 use std::str::from_utf8;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use std::{env, fs, io, thread};
+use std::{fs, io, thread};
 
 use crate::compile::cache::IrCache;
 use crate::session::Session;
@@ -60,6 +60,7 @@ const GC_INTERVAL: Duration = Duration::from_secs(DAY);
 const TMP_TTL: Duration = Duration::from_secs(DAY);
 const LOCK_TIMEOUT: Duration = Duration::from_millis(50);
 const LOCK_POLL: Duration = Duration::from_millis(2);
+const DELETE_PENDING_TIMEOUT: Duration = Duration::from_secs(1);
 
 const VERSION: &str = "version";
 const LOCK: &str = "lock";
@@ -102,9 +103,9 @@ pub fn root(override_dir: Option<&str>) -> Option<PathBuf> {
     if let Some(d) = &session.settings().cache_dir {
         return Some(d.clone());
     }
-    let base = match env::var_os("XDG_CACHE_HOME") {
+    let base = match session.env.var_os("XDG_CACHE_HOME") {
         Some(x) if !x.is_empty() => PathBuf::from(x),
-        _ => PathBuf::from(env::var_os("HOME")?).join(".cache"),
+        _ => PathBuf::from(session.env.var_os("HOME")?).join(".cache"),
     };
     Some(base.join("iets"))
 }
@@ -312,17 +313,21 @@ impl Found {
 /// what it names must be a regular file, and its length must be one an entry
 /// can have. `O_NONBLOCK` keeps the open of a FIFO from waiting for a writer.
 pub fn open_entry(path: &Path) -> Found {
-    let Ok(f) = sysfs::no_follow_no_block(fs::OpenOptions::new().read(true)).open(path) else {
-        return match path.symlink_metadata() {
-            Ok(md) if !md.is_file() => Found::Foreign,
-            _ => Found::Missing,
-        };
-    };
-    match f.metadata() {
-        Ok(md) if md.is_file() && md.len() <= MAX_ENTRY => Found::File(f, md),
-        Ok(_) => Found::Foreign,
+    match try_open_entry(path) {
+        Ok(Some((f, md))) => Found::File(f, md),
+        Ok(None) => Found::Foreign,
         Err(_) => Found::Missing,
     }
+}
+
+pub(crate) fn try_open_entry(path: &Path) -> io::Result<Option<(fs::File, fs::Metadata)>> {
+    let f = match sysfs::no_follow_no_block(fs::OpenOptions::new().read(true)).open(path) {
+        Ok(f) => f,
+        Err(_) if path.symlink_metadata().is_ok_and(|md| !md.is_file()) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let md = f.metadata()?;
+    Ok((md.is_file() && md.len() <= MAX_ENTRY).then_some((f, md)))
 }
 
 /// Whose directory a store root is, before iets writes to it.
@@ -354,20 +359,24 @@ fn belongs(name: &OsStr, shape: Shape) -> bool {
                 .is_some_and(|k| is_key(OsStr::from_bytes(k), shape)))
 }
 
-/// True when every name in `root` is one this store's own layout makes. An
-/// unreadable directory or entry counts as foreign: iets removes only what
-/// it can prove it put there.
-fn all_ours(root: &Path, shape: Shape) -> bool {
+/// Until the first version is published, several initializers can have
+/// temporary files in an otherwise empty root.
+fn unversioned(root: &Path, shape: Shape) -> Owner {
     let Ok(rd) = fs::read_dir(root) else {
-        return false;
+        return Owner::Foreign;
     };
+    let mut state = Owner::Ready;
     for e in rd {
-        match e {
-            Ok(e) if belongs(&e.file_name(), shape) => {}
-            _ => return false,
+        let Ok(e) = e else { return Owner::Foreign };
+        let name = e.file_name();
+        if !belongs(&name, shape) {
+            return Owner::Foreign;
+        }
+        if !is_tmp(&name) {
+            state = Owner::Stale("no format version");
         }
     }
-    true
+    state
 }
 
 fn owner(root: &Path, shape: Shape) -> Owner {
@@ -383,12 +392,21 @@ fn owner(root: &Path, shape: Shape) -> Owner {
     if !fs::symlink_metadata(root).is_ok_and(|m| sysfs::private_to_me(&m)) {
         return Owner::Untrusted("is open to other users");
     }
-    match fs::read(root.join(VERSION)) {
-        Ok(v) if v.trim_ascii() == format(shape) => {}
-        Ok(_) => return Owner::Stale("format version mismatch"),
-        Err(_) if empty(root) => {}
-        Err(_) if all_ours(root, shape) => return Owner::Stale("no format version"),
-        Err(_) => return Owner::Foreign,
+    let version = root.join(VERSION);
+    let v = match fs::read(&version) {
+        Ok(v) => v,
+        Err(_) => {
+            let state = unversioned(root, shape);
+            // A sibling can publish both the version and entries between
+            // the first read and the directory scan.
+            match fs::read(version) {
+                Ok(v) => v,
+                Err(_) => return state,
+            }
+        }
+    };
+    if v.trim_ascii() != format(shape) {
+        return Owner::Stale("format version mismatch");
     }
     if root.join(LOCK).is_dir() {
         return Owner::Stale("lock is not a file");
@@ -472,16 +490,23 @@ pub fn prepare(root: &Path, shape: Shape, timings: bool) -> bool {
             return false;
         }
     }
-    if create_dir(root).is_ok() && fs::read(root.join(VERSION)).is_err() {
+    let created = create_dir(root);
+    if created.is_ok() && fs::read(root.join(VERSION)).is_err() {
         let _ = write_atomic(root, VERSION, &[format(shape)]);
     }
     tighten(root);
     // after tightening, so only a root iets cannot make private is refused
     if !fs::symlink_metadata(root).is_ok_and(|m| m.is_dir() && sysfs::private_to_me(&m)) {
-        errln!(
-            "error: the cache {} is not a directory only this user can open, so iets will not use it",
-            root.display()
-        );
+        match created {
+            Err(e) => errln!(
+                "error: cannot create cache directory {}: {e}",
+                root.display()
+            ),
+            Ok(()) => errln!(
+                "error: the cache {} is not a directory only this user can open, so iets will not use it",
+                root.display()
+            ),
+        }
         return false;
     }
     true
@@ -523,10 +548,6 @@ pub fn env_key() -> &'static [u8; 32] {
 
 static ENV_SECRET: OnceLock<[u8; 32]> = OnceLock::new();
 
-fn empty(root: &Path) -> bool {
-    fs::read_dir(root).is_ok_and(|mut d| d.next().is_none())
-}
-
 /// The store's single-writer lock, released when this value drops.
 pub struct WriteLock(fs::File);
 
@@ -554,6 +575,25 @@ fn open_lock(path: &Path) -> io::Result<fs::File> {
     .open(path)
 }
 
+/// `open_lock` for a lock that a sweep removes: on Windows the open is
+/// "Access is denied" until the waiters have closed the removed file.
+fn open_swept_lock(path: &Path) -> io::Result<fs::File> {
+    let mut waited = Duration::ZERO;
+    loop {
+        match open_lock(path) {
+            Err(e)
+                if cfg!(windows)
+                    && e.kind() == io::ErrorKind::PermissionDenied
+                    && waited < DELETE_PENDING_TIMEOUT =>
+            {
+                thread::sleep(LOCK_POLL);
+                waited += LOCK_POLL;
+            }
+            r => return r,
+        }
+    }
+}
+
 /// [`write_lock`] with the two failures apart: `Err` when the lock file
 /// cannot be opened at all, which is a store this run cannot write, and
 /// `Ok(None)` when a sibling held the lock past `LOCK_TIMEOUT`, which is a
@@ -575,8 +615,8 @@ pub fn try_write_lock(root: &Path) -> io::Result<Option<WriteLock>> {
 
 /// The store's writer lock, waited for: for a writer that must not drop its
 /// write, and for work that holds the lock longer than `LOCK_TIMEOUT`.
-pub fn store_lock(root: &Path) -> Option<WriteLock> {
-    wait_lock(&root.join(LOCK), || {})
+pub fn store_lock(root: &Path) -> io::Result<WriteLock> {
+    try_wait_lock(&root.join(LOCK), || {})
 }
 
 /// An exclusive `flock` on the file `path`, taken without a timeout: the one
@@ -586,20 +626,23 @@ pub fn store_lock(root: &Path) -> Option<WriteLock> {
 /// remove the file while a waiter queues on it, and the waiter then holds a
 /// lock nobody else can see, so it locks the file at `path` again.
 pub fn wait_lock(path: &Path, on_wait: impl FnOnce()) -> Option<WriteLock> {
+    try_wait_lock(path, on_wait).ok()
+}
+
+/// [`wait_lock`] that says why there is no lock.
+pub fn try_wait_lock(path: &Path, on_wait: impl FnOnce()) -> io::Result<WriteLock> {
     let mut on_wait = Some(on_wait);
     loop {
-        let f = open_lock(path).ok()?;
+        let f = open_swept_lock(path)?;
         if !sysfs::try_lock(&f) {
             if let Some(w) = on_wait.take() {
                 w();
             }
-            if !sysfs::lock(&f) {
-                return None;
-            }
+            sysfs::lock(&f)?;
         }
         if sysfs::same_file(&f, path) {
             sysfs::touch_open(&f);
-            return Some(WriteLock(f));
+            return Ok(WriteLock(f));
         }
     }
 }
@@ -615,13 +658,15 @@ pub fn touch(path: &Path) {
 
 /// `touch` for a file already open, with `modified` from its own `fstat`.
 pub fn touch_open(f: &fs::File, modified: Option<SystemTime>) {
-    if modified
-        .and_then(|m| m.elapsed().ok())
-        .is_some_and(|a| a < TOUCH_INTERVAL)
-    {
-        return;
+    if touch_due(modified) {
+        sysfs::touch_open(f);
     }
-    sysfs::touch_open(f);
+}
+
+pub(crate) fn touch_due(modified: Option<SystemTime>) -> bool {
+    modified
+        .and_then(|m| m.elapsed().ok())
+        .is_none_or(|a| a >= TOUCH_INTERVAL)
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -676,14 +721,25 @@ fn drop_clone(path: &Path, ttl: Duration) -> bool {
     let Ok(f) = open_lock(&lock) else {
         return false;
     };
-    if !sysfs::try_lock(&f) || entry_age(path, Shape::Clones).is_some_and(|a| a < ttl) {
+    drop_locked_clone(path, &lock, &f, ttl)
+}
+
+/// `drop_clone` with the lock file `f` open. The lock must be the file at
+/// `lock` still: another sweep may have removed the clone and its lock file
+/// since `f` was opened, and a fetch made both again, so a lock on the
+/// removed file holds nothing (as in `wait_lock`).
+fn drop_locked_clone(path: &Path, lock: &Path, f: &fs::File, ttl: Duration) -> bool {
+    if !sysfs::try_lock(f)
+        || !sysfs::same_file(f, lock)
+        || entry_age(path, Shape::Clones).is_some_and(|a| a < ttl)
+    {
         return false;
     }
     if fs::remove_dir_all(path).is_err() {
         return false;
     }
     // under the lock, so a waiter sees the file gone and locks a new one
-    let _ = fs::remove_file(&lock);
+    let _ = fs::remove_file(lock);
     true
 }
 
@@ -816,8 +872,12 @@ pub fn stores(cache_dir: Option<&str>) -> Vec<(PathBuf, Shape)> {
         v.push((r, Shape::Links));
     }
     if let Some(r) = root(cache_dir) {
+        // `crate::build::outputs`
+        v.push((r.join("outputs"), Shape::Dirs));
         v.push((r.join("git"), Shape::Clones));
         v.push((r.join("lfs"), Shape::Objects));
+        v.push((r.join("refs"), Shape::Objects));
+        v.push((r.join("revs"), Shape::Objects));
     }
     v
 }
@@ -831,11 +891,15 @@ mod tests {
     use crate::sys::fs::symlink;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::OpenOptionsExt;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     use crate::fetch::spool;
     use crate::store::hash::{HashAlgo, hash_bytes};
+    #[cfg(windows)]
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE};
 
     fn back_date(path: &Path, secs: u64) {
         sysfs::set_times(path, (now_secs() - secs) as i64, true).expect("utimensat");
@@ -1061,8 +1125,31 @@ mod tests {
         }
     }
 
-    /// A waiter that queued on a lock file the sweep then removed must not
-    /// take it alongside one that locked the new file at the same path.
+    /// Sweep B opened the lock file, sweep A then removed the clone and the
+    /// file, and a fetch made both again and holds the new lock: B's lock on
+    /// the removed file must not let it take the clone.
+    #[test]
+    fn a_sweep_keeps_a_clone_whose_lock_file_was_replaced() {
+        let d = tempdir().unwrap();
+        let r = d.path().to_path_buf();
+        assert!(prepare(&r, Shape::Clones, false));
+        let clone = r.join(nix32(1, 52));
+        let lock = clone_lock(&clone);
+        fs::create_dir_all(clone.join("objects")).unwrap();
+        let stale = open_lock(&lock).unwrap();
+        fs::remove_file(&lock).unwrap();
+        let _held = wait_lock(&lock, || {}).unwrap();
+        // old enough that the age check alone would not keep it
+        back_date(&lock, 40 * DAY);
+        assert!(!drop_locked_clone(
+            &clone,
+            &lock,
+            &stale,
+            Duration::from_secs(DAY)
+        ));
+        assert!(clone.join("objects").is_dir() && lock.is_file());
+    }
+
     #[test]
     fn a_clone_lock_excludes_across_a_sweep() {
         let d = tempdir().unwrap();
@@ -1076,7 +1163,7 @@ mod tests {
                 let (clone, inside) = (clone.clone(), inside.clone());
                 thread::spawn(move || {
                     for _ in 0..100 {
-                        let _l = wait_lock(&clone_lock(&clone), || {}).unwrap();
+                        let _l = try_wait_lock(&clone_lock(&clone), || {}).unwrap();
                         assert_eq!(inside.fetch_add(1, Ordering::SeqCst), 0, "two holders");
                         let _ = fs::create_dir_all(clone.join("objects"));
                         // old enough for the sweep to want it the moment it is free
@@ -1102,6 +1189,33 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         sweeper.join().unwrap();
         assert!(!failed, "a lock holder shared the clone");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_wait_lock_outlasts_a_pending_delete() {
+        let d = tempdir().unwrap();
+        let lock = d.path().join("clone.lock");
+        let waiter = open_lock(&lock).unwrap();
+        // pending deletion while `waiter` is open
+        drop(
+            fs::OpenOptions::new()
+                .access_mode(DELETE)
+                .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+                .open(&lock)
+                .unwrap(),
+        );
+        assert_eq!(
+            open_lock(&lock).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied,
+            "the delete is pending"
+        );
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            drop(waiter);
+        });
+        try_wait_lock(&lock, || {}).unwrap();
+        t.join().unwrap();
     }
 
     #[test]
@@ -1132,6 +1246,20 @@ mod tests {
         assert!(prepare(d.path(), Shape::StoreEntries, false));
         assert!(!entry.exists());
         assert_eq!(fs::read(d.path().join(VERSION)).expect("version"), b"2");
+    }
+
+    #[test]
+    fn preparing_a_fresh_store_preserves_a_siblings_version_write() {
+        let d = tempdir().unwrap();
+        let version = d.path().join(VERSION);
+        tmp::replace(&version, |f| {
+            f.write_all(FORMAT)?;
+            // The sibling has written its temporary and has yet to rename it.
+            ready(d.path());
+            Ok(())
+        })
+        .expect("publish the first writer's version");
+        assert_eq!(fs::read(version).unwrap(), FORMAT);
     }
 
     #[test]

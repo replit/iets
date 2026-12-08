@@ -2,8 +2,9 @@
 //! make, the lookup, and the entry it writes.
 
 use std::collections::HashMap;
+use std::mem;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Instant;
 
@@ -11,15 +12,43 @@ use crate::builtins::derivation::DrvInfo;
 use crate::cachefs::{self, Shape};
 use crate::eval::Evaluator;
 use crate::ignored;
+use crate::lint::Lints;
 use crate::log;
+use crate::remote::plan::Inputs;
 use crate::session::Session;
 use crate::store::narinfo::Fetched;
 use crate::store::path::StorePath;
 use crate::store::source::SourceOrigin;
 use crate::syntax::symbol::FxHashMap;
+use crate::sys;
 use crate::trace::key::Key;
 use crate::trace::store::{self, Entry, Opened, Part};
-use crate::trace::{validate, wire};
+use crate::trace::{Kind, Obs, Trace, validate, wire};
+
+/// Combine adjacent witnesses so a different observation cannot move ahead
+/// of the first failure. Other targets need independent pathname lookups
+/// for stamp fields that Unix can refresh from the open descriptor.
+fn combine_regular_files(mut obs: Vec<Obs>) -> Vec<Obs> {
+    if cfg!(unix) {
+        obs.dedup_by(|next, prev| {
+            if let Obs::File { path, follow, .. } = next
+                && let Obs::Stat {
+                    path: checked,
+                    follow: false,
+                    kind: Kind::Regular,
+                } = prev
+                && path == checked
+            {
+                *follow = false;
+                // dedup_by retains prev. Keep the byte receipt in that slot.
+                mem::swap(prev, next);
+                return true;
+            }
+            false
+        });
+    }
+    obs
+}
 
 /// What a `build` entry holds besides its read set.
 pub struct BuildTables {
@@ -27,6 +56,33 @@ pub struct BuildTables {
     pub drvs: FxHashMap<StorePath, DrvInfo>,
     pub sources: HashMap<StorePath, SourceOrigin>,
     pub fetched: HashMap<StorePath, Arc<Fetched>>,
+}
+
+/// Report a delayed miss in the session that performed the lookup.
+pub(crate) struct Invalidation {
+    session: Arc<Session>,
+    reason: String,
+    timing: Option<String>,
+}
+
+impl Drop for Invalidation {
+    fn drop(&mut self) {
+        let _entered = self.session.enter();
+        log::invalidated(mem::take(&mut self.reason));
+        if let Some(timing) = &self.timing {
+            self.session.log.errln(timing);
+        }
+    }
+}
+
+impl BuildTables {
+    pub(crate) fn inputs(&self) -> Inputs<'_> {
+        Inputs {
+            drvs: &self.drvs,
+            sources: &self.sources,
+            fetched: &self.fetched,
+        }
+    }
 }
 
 /// The tracing cache for one run: where the entry lives and its key. See docs/explanation/caching.md.
@@ -38,6 +94,40 @@ pub struct Cache {
     /// hit replays comes from it, so a sibling that publishes meanwhile
     /// cannot mix its parts into this run.
     entry: OnceLock<Opened>,
+    invalidations: OnceLock<Box<Mutex<Vec<Invalidation>>>>,
+}
+
+/// A parent filter already validates the same tree and its selected members.
+fn compact_filtered_copies(obs: &mut Vec<Obs>) {
+    let mut parents = HashMap::new();
+    let mut redundant = Vec::new();
+    for (i, o) in obs.iter().enumerate() {
+        let Obs::Tree {
+            root,
+            nar_hash,
+            stat_hash,
+            filtered: Some(f),
+            newest,
+        } = o
+        else {
+            continue;
+        };
+        let answer = (nar_hash, stat_hash, newest, &f.accepted);
+        if f.seen_hash.is_some() {
+            parents.insert(root, answer);
+        } else if parents.get(root) == Some(&answer) {
+            redundant.push(i);
+        }
+    }
+    if !redundant.is_empty() {
+        let mut redundant = redundant.into_iter().peekable();
+        let mut i = 0;
+        obs.retain(|_| {
+            let keep = redundant.next_if_eq(&i).is_none();
+            i += 1;
+            keep
+        });
+    }
 }
 
 impl Cache {
@@ -55,6 +145,7 @@ impl Cache {
             key: key.finish(),
             timings,
             entry: OnceLock::new(),
+            invalidations: OnceLock::new(),
         })
     }
 
@@ -64,8 +155,12 @@ impl Cache {
 
     /// One part of the entry this run validated.
     pub fn part(&self, part: Part) -> Option<Vec<u8>> {
+        self.part_bytes(part).map(<[u8]>::to_vec)
+    }
+
+    pub(crate) fn part_bytes(&self, part: Part) -> Option<&[u8]> {
         match self.opened() {
-            Opened::Entry(e) => e.part(part),
+            Opened::Entry(e) => e.part_bytes(part),
             _ => None,
         }
     }
@@ -85,6 +180,26 @@ impl Cache {
     /// The entry is opened once per [`Cache`], as one run looks its key up
     /// once: everything this run replays comes from that one generation.
     pub fn lookup(&self) -> bool {
+        self.lookup_notifying(drop)
+    }
+
+    pub(crate) fn take_invalidations(&mut self) -> Vec<Invalidation> {
+        self.invalidations.take().map_or_else(Vec::new, |pending| {
+            pending.into_inner().unwrap_or_else(|e| e.into_inner())
+        })
+    }
+
+    pub(crate) fn lookup_before_eval(&self) -> bool {
+        self.lookup_notifying(|notice| {
+            self.invalidations
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(notice);
+        })
+    }
+
+    fn lookup_notifying(&self, notify: impl FnOnce(Invalidation)) -> bool {
         let t0 = Instant::now();
         let bad = || {
             self.store.discard(&self.key, self.opened());
@@ -103,16 +218,29 @@ impl Cache {
             Opened::Bad => return bad(),
             Opened::Entry(e) => e,
         };
-        let Some(bytes) = entry.part(Part::Readset) else {
-            return bad();
-        };
-        let Some(mut obs) = wire::decode_readset(&bytes) else {
+        let Some(mut obs) = entry.readset() else {
             return bad();
         };
         let threads = thread::available_parallelism().map_or(1, |n| n.get().min(4));
         let t_load = t0.elapsed();
         match validate::validate(&mut obs, threads) {
             Ok(r) => {
+                // Evaluation messages can append to a file the expression reads.
+                // Use the current identities, including any the validator refreshed.
+                let mut files = obs
+                    .iter()
+                    .filter_map(|o| match o {
+                        Obs::File { dev, ino, .. } => Some((*dev, *ino)),
+                        _ => None,
+                    })
+                    .peekable();
+                if files.peek().is_some()
+                    && let Some(stderr) = sys::stderr_file_id()
+                    // On Windows, an unavailable file identity is stored as zeros.
+                    && (stderr == (0, 0) || files.any(|id| id == stderr || id == (0, 0)))
+                {
+                    return false;
+                }
                 if r.refreshed > 0 {
                     self.republish(entry, &wire::encode_readset(&obs));
                 } else {
@@ -130,15 +258,20 @@ impl Cache {
                 true
             }
             Err(m) => {
-                log::invalidated(m.0.clone());
-                if self.timings {
-                    errln!(
+                let session = Session::current();
+                let timing = self.timings.then(|| {
+                    format!(
                         "cache: miss ({}), {} entries, {:.3}s",
                         m.0,
                         obs.len(),
                         t0.elapsed().as_secs_f64()
-                    );
-                }
+                    )
+                });
+                notify(Invalidation {
+                    session,
+                    reason: m.0,
+                    timing,
+                });
                 false
             }
         }
@@ -148,40 +281,74 @@ impl Cache {
     /// the parts it validated and the new read set. The other parts come from
     /// the open generation, so a sibling's publish in between is not mixed in.
     fn republish(&self, entry: &Entry, readset: &[u8]) {
-        let kept: Vec<(Part, Vec<u8>)> = [
+        let mut parts: Vec<_> = [
             Part::Warnings,
             Part::NixConfig,
             Part::Drvs,
             Part::Sources,
+            Part::Fetched,
             Part::Result,
+            Part::OutputSizes,
         ]
         .into_iter()
-        .filter_map(|p| Some((p, entry.part(p)?)))
+        .filter_map(|p| Some((p, entry.part_bytes(p)?)))
         .collect();
-        let mut parts: Vec<(Part, &[u8])> = kept.iter().map(|(p, b)| (*p, b.as_slice())).collect();
         parts.push((Part::Readset, readset));
         let _ = self.store.publish(&self.key, &parts);
+    }
+
+    /// Stdout streams from the demand fiber. Its speculative workers can still
+    /// observe a file or emit a diagnostic until the evaluation has joined.
+    pub(crate) fn finish_eval(
+        self,
+        ev: &Evaluator,
+        before: u64,
+    ) -> impl FnOnce(&[u8], &[u8]) + Send + 'static + use<> {
+        let trace = ev.trace().clone();
+        // The worker has not evaluated yet, so its local lint caches are empty.
+        let lints = ev.lints.clone();
+        let session = ev.session().clone();
+        move |result, sizes| {
+            let _entered = session.enter();
+            if session.log.diagnostic_lines() == before {
+                self.write_result(&trace, &lints, result, None, sizes);
+            } else if self.timings {
+                errln!("cache: not written (unrecorded evaluation diagnostic)");
+            }
+        }
     }
 
     /// Writes the entry after a successful run; a run that observed
     /// `currentTime` or called a fetcher writes nothing. `tables` adds the
     /// drv and source tables, which only a `build` hit reads back.
     pub fn write(&self, ev: &Evaluator, result: &[u8], tables: bool) {
-        if !ev.trace().is_cacheable() {
+        self.write_result(ev.trace(), &ev.lints, result, tables.then_some(ev), &[]);
+    }
+
+    fn write_result(
+        &self,
+        trace: &Trace,
+        lints: &Lints,
+        result: &[u8],
+        tables: Option<&Evaluator>,
+        output_sizes: &[u8],
+    ) {
+        if !trace.is_cacheable() {
             if self.timings {
                 errln!("cache: not written (uncacheable run)");
             }
             return;
         }
         let t0 = Instant::now();
-        let obs = ev.trace().take();
+        let mut obs = combine_regular_files(trace.take());
+        compact_filtered_copies(&mut obs);
         let mut warnings = Vec::new();
-        for w in ev.lints.records() {
+        for w in lints.records() {
             warnings.extend_from_slice(w.as_bytes());
             warnings.push(b'\n');
         }
         let readset = wire::encode_readset(&obs);
-        let (drvs, sources) = if tables {
+        let (drvs, sources) = if let Some(ev) = tables {
             (
                 wire::encode_drvs(&ev.drv.drvs.lock()),
                 wire::encode_sources(&ev.known.origins()),
@@ -189,8 +356,10 @@ impl Cache {
         } else {
             (Vec::new(), Vec::new())
         };
-        let fetched = ev.known.all_fetched();
-        let fetched = (tables && !fetched.is_empty()).then(|| wire::encode_fetched(&fetched));
+        let fetched = tables.and_then(|ev| {
+            let rows = ev.known.all_fetched();
+            (!rows.is_empty()).then(|| wire::encode_fetched(&rows))
+        });
         let mut parts: Vec<(Part, &[u8])> = Vec::with_capacity(5);
         if !warnings.is_empty() {
             parts.push((Part::Warnings, &warnings));
@@ -198,12 +367,15 @@ impl Cache {
         if ignored::nix_config_was_seen() {
             parts.push((Part::NixConfig, &[]));
         }
-        if tables {
+        if tables.is_some() {
             parts.push((Part::Drvs, &drvs));
             parts.push((Part::Sources, &sources));
         }
         if let Some(f) = &fetched {
             parts.push((Part::Fetched, f));
+        }
+        if !output_sizes.is_empty() {
+            parts.push((Part::OutputSizes, output_sizes));
         }
         parts.push((Part::Result, result));
         parts.push((Part::Readset, &readset));
@@ -276,5 +448,133 @@ impl Cache {
             }
         }
         tables
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use super::super::{file_obs, sha256};
+    use super::*;
+    #[cfg(unix)]
+    use crate::sys::path_to_internal;
+    use crate::trace::Filtered;
+    use crate::{eval::EvalConfig, session};
+    #[cfg(unix)]
+    use std::{fs, os::unix::fs::symlink};
+    use tempfile::tempdir;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_combined_file_preserves_kind_through_refresh_and_wire_roundtrip() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("module.nix");
+        fs::write(&path, b"42").unwrap();
+        let name = path_to_internal(&path);
+        let bytes = file_obs(&name, &path.metadata().unwrap(), sha256(b"42"));
+        let stat = |kind| Obs::Stat {
+            path: name.clone(),
+            follow: false,
+            kind,
+        };
+        let mut obs = combine_regular_files(vec![stat(Kind::Regular), bytes.clone()]);
+        assert!(matches!(obs.as_slice(), [Obs::File { follow: false, .. }]));
+        let mixed = vec![
+            bytes.clone(),
+            obs[0].clone(),
+            Obs::RevMapping {
+                key: [0; 32],
+                size: 0,
+                hash: [0; 32],
+            },
+        ];
+        assert_eq!(
+            wire::decode_readset(&wire::encode_readset(&mixed)),
+            Some(mixed)
+        );
+        fs::write(&path, b"77").unwrap();
+        let other = file_obs(&name, &path.metadata().unwrap(), sha256(b"77"));
+        let mut conflict = combine_regular_files(vec![stat(Kind::Regular), bytes.clone(), other]);
+        assert!(validate::validate(&mut conflict, 1).is_err());
+        fs::rename(&path, dir.path().join("previous")).unwrap();
+        fs::write(&path, b"42").unwrap();
+        assert_eq!(validate::validate(&mut obs, 1).unwrap().refreshed, 1);
+        let target = dir.path().join("target");
+        fs::rename(&path, &target).unwrap();
+        symlink(&target, &path).unwrap();
+        assert!(validate::validate(&mut obs, 1).is_err());
+        assert!(validate::validate(&mut [bytes.clone()], 1).is_ok());
+
+        let mut conflict =
+            combine_regular_files(vec![bytes, stat(Kind::Regular), stat(Kind::Symlink)]);
+        assert!(conflict.contains(&stat(Kind::Symlink)));
+        assert!(validate::validate(&mut conflict, 1).is_err());
+    }
+
+    #[test]
+    fn a_copy_is_covered_only_by_a_matching_earlier_filter() {
+        let tree = |seen_hash, member| Obs::Tree {
+            root: b"/src".to_vec(),
+            nar_hash: [1; 32],
+            stat_hash: [2; 32],
+            filtered: Some(Filtered {
+                seen_hash,
+                accepted: vec![vec![member]],
+            }),
+            newest: None,
+        };
+        let parent = tree(Some([3; 32]), b'a');
+        let other = tree(None, b'b');
+        let later = tree(Some([3; 32]), b'b');
+        let mut obs = vec![
+            parent.clone(),
+            tree(None, b'a'),
+            other.clone(),
+            later.clone(),
+        ];
+        compact_filtered_copies(&mut obs);
+        assert_eq!(obs, [parent, other, later]);
+    }
+
+    #[test]
+    fn eval_publication_observes_helpers_after_rendering() {
+        let dir = tempdir().unwrap();
+        let session = Session::new();
+        let _entered = session.enter();
+        let ev = EvalConfig::new()
+            .session(session.clone())
+            .trace(true)
+            .build();
+        let open = |key| Cache::open(dir.path().to_str(), Key::new(key), false).unwrap();
+        let finish = |key| open(key).finish_eval(&ev, session.log.diagnostic_lines());
+        let write = finish("quiet");
+        ev.trace().env(b"LATE_HELPER_INPUT");
+        write(b"result", &[]);
+        let readset = open("quiet").part(Part::Readset).unwrap();
+        assert_eq!(wire::decode_readset(&readset).unwrap().len(), 1);
+
+        let write = finish("diagnostic");
+        thread::spawn(session::bind(|| log::line("late diagnostic")))
+            .join()
+            .unwrap();
+        write(b"result", &[]);
+        assert!(open("diagnostic").part(Part::Result).is_none());
+    }
+
+    #[test]
+    fn refreshing_the_readset_preserves_fetched_closures() {
+        let dir = tempdir().unwrap();
+        let open = || Cache::open(dir.path().to_str(), Key::new("build"), false).unwrap();
+        let cache = open();
+        let parts: &[(Part, &[u8])] = &[(Part::Readset, b"old"), (Part::Fetched, b"fetched")];
+        assert!(cache.store.publish(&cache.key, parts).unwrap());
+        let Opened::Entry(entry) = cache.opened() else {
+            panic!("expected the published entry");
+        };
+        cache.republish(entry, b"new");
+
+        let next = open();
+        assert_eq!(next.part(Part::Readset).as_deref(), Some(&b"new"[..]));
+        assert_eq!(next.part(Part::Fetched).as_deref(), Some(&b"fetched"[..]));
     }
 }

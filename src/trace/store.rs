@@ -10,7 +10,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use crate::cachefs;
-use crate::trace::wire;
+use crate::trace::{Obs, wire};
 
 /// The one file of an entry directory.
 pub const ENTRY: &str = "entry";
@@ -41,6 +41,8 @@ pub enum Part {
     NixConfig,
     /// The paths `builtins.fetchClosure` checked, there when it ran.
     Fetched,
+    /// Byte lengths of all but the last stdout write of a multi-attr `eval`.
+    OutputSizes,
 }
 
 impl Part {
@@ -53,6 +55,7 @@ impl Part {
             Part::Warnings => 4,
             Part::NixConfig => 5,
             Part::Fetched => 6,
+            Part::OutputSizes => 7,
         }
     }
 }
@@ -104,12 +107,20 @@ impl Entry {
         Entry::parse(f, md.len(), &key)
     }
 
+    pub(crate) fn readset(&self) -> Option<Vec<Obs>> {
+        wire::decode_readset(self.part_bytes(Part::Readset)?)
+    }
+
     /// The bytes of one part, from this generation of the entry.
     pub fn part(&self, part: Part) -> Option<Vec<u8>> {
+        self.part_bytes(part).map(<[u8]>::to_vec)
+    }
+
+    pub(crate) fn part_bytes(&self, part: Part) -> Option<&[u8]> {
         let (_, at, n) = *self.slots.iter().find(|(t, ..)| *t == part.tag())?;
         let at = usize::try_from(at).ok()?;
         let n = usize::try_from(n).ok()?;
-        Some(self.data.get(at..at.checked_add(n)?)?.to_vec())
+        self.data.get(at..at.checked_add(n)?)
     }
 }
 

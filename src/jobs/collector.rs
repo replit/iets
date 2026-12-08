@@ -13,9 +13,16 @@
 //! `nixConfig`: a worker is hushed, so the collector gives the warnings
 //! that wait for one.
 
-use std::collections::BTreeSet;
-use std::io::{self, BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::collections::VecDeque;
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream as WorkerInput;
+use std::path::Path;
+#[cfg(not(unix))]
+use std::process::ChildStdin as WorkerInput;
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
@@ -24,13 +31,14 @@ use std::{env, fs, thread};
 use super::instantiate::Instantiator;
 use super::line::{Line, json_str, json_str_list, split_object, stats_json};
 use super::{
-    FNV_BASIS, Node, admit, attr_join, config, error_line, find_along_attr_path, fnv_step, node,
+    FNV_BASIS, Node, attr_join, error_line, find_along_attr_path, fnv_step, node, validate_names,
 };
+use crate::argv;
 use crate::error::{Error, Result};
 use crate::eval::Evaluator;
 use crate::ignored;
 use crate::log;
-use crate::print::lexicographic_order;
+use crate::print::{lexicographic_entries, lexicographic_order};
 use crate::runtime::Word;
 use crate::session::{self, Session};
 use crate::sys::process;
@@ -53,10 +61,17 @@ pub fn write_out(out: &Out, line: &[u8]) {
 
 /// `VmHWM` of this process, in MB (Linux only; 0 elsewhere).
 pub fn peak_rss_mb() -> u64 {
-    fs::read_to_string("/proc/self/status")
+    read_peak_rss_mb(&mut String::new())
+}
+
+fn read_peak_rss_mb(status: &mut String) -> u64 {
+    status.clear();
+    fs::File::open("/proc/self/status")
+        .and_then(|mut file| file.read_to_string(status))
         .ok()
-        .and_then(|s| {
-            s.lines()
+        .and_then(|_| {
+            status
+                .lines()
                 .find(|l| l.starts_with("VmHWM:"))
                 .and_then(|l| l.split_whitespace().nth(1))
                 .and_then(|kb| kb.parse::<u64>().ok())
@@ -69,24 +84,42 @@ pub fn peak_rss_mb() -> u64 {
 pub fn run_worker(
     ev: &mut Evaluator,
     root: Word,
-    mut inst: Option<Instantiator>,
+    inst: Option<Instantiator>,
     max_memory_mb: u64,
     out: &Out,
 ) -> Result<()> {
+    let restart = serve_commands(ev, root, inst.as_ref(), max_memory_mb, out);
+    if let Some(inst) = inst
+        && let Err(e) = inst.finish()
+    {
+        if restart.is_ok() {
+            return Err(e);
+        }
+        e.report();
+    }
+    if restart? {
+        write_out(out, MSG_RESTART.as_bytes());
+    }
+    Ok(())
+}
+
+fn serve_commands(
+    ev: &mut Evaluator,
+    root: Word,
+    inst: Option<&Instantiator>,
+    max_memory_mb: u64,
+    out: &Out,
+) -> Result<bool> {
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
-    let chunk_depth = config().opts.chunk_depth;
-    let flush = |inst: &mut Option<Instantiator>| -> Result<()> {
-        if let Some(i) = inst.take() {
-            i.finish()?;
-        }
-        Ok(())
-    };
+    let mut status = String::new();
+    let opts = ev.session().jobs.config().opts;
     loop {
         write_out(out, MSG_NEXT.as_bytes());
-        let Some(Ok(cmd)) = lines.next() else {
+        let Some(cmd) = lines.next() else {
             break;
         };
+        let cmd = cmd.map_err(|e| Error::io("reading worker command", e))?;
         if cmd == MSG_EXIT {
             break;
         }
@@ -101,7 +134,7 @@ pub fn run_worker(
             .iter()
             .fold(FNV_BASIS, |h, n| fnv_step(h, n.as_bytes()));
         let depth = path.len() as u32;
-        let response: Vec<u8> = if depth == chunk_depth && !admit(hash, depth, false) {
+        let response: Vec<u8> = if depth == opts.chunk_depth && !opts.admit(hash, depth, false) {
             MSG_OK.into()
         } else {
             let (t, alloc) = (Instant::now(), ev.arena.bytes_allocated);
@@ -114,25 +147,40 @@ pub fn run_worker(
                 Ok(Node::Job(mut job)) => {
                     job.extra.insert("stats".into(), stats);
                     let line = Line::Job(job);
-                    match &inst {
+                    match inst {
                         Some(i) => i.push(line),
                         None => write_out(out, &line.render()),
                     }
                     MSG_OK.into()
                 }
                 Ok(Node::Recurse(attrs)) => {
-                    let names = lexicographic_order(ev, attrs);
+                    validate_names(ev, attrs.attrs()).map_err(Error::Eval)?;
+                    let at_boundary = opts.chunks > 1 && depth + 1 == opts.chunk_depth;
+                    let names = if at_boundary {
+                        let selected = attrs.iter().filter(|a| {
+                            let name = ev.interner.name_str(a.sym);
+                            opts.admit(fnv_step(hash, name.as_bytes()), depth + 1, false)
+                        });
+                        json_str_list(
+                            lexicographic_entries(ev, selected)
+                                .map(|a| ev.interner.name_str(a.sym)),
+                        )
+                    } else {
+                        json_str_list(
+                            lexicographic_order(ev, attrs).map(|a| ev.interner.name_str(a.sym)),
+                        )
+                    };
                     let mut v = b"{\"attr\":".to_vec();
                     v.extend(json_str(&attr_join(&path)));
                     v.extend_from_slice(b",\"attrPath\":");
                     v.extend(json_str_list(path.iter()));
                     v.extend_from_slice(b",\"attrs\":");
-                    v.extend(json_str_list(names.map(|a| ev.interner.name_str(a.sym))));
+                    v.extend(names);
                     v.push(b'}');
                     v
                 }
                 Ok(Node::Skip) => MSG_OK.into(),
-                Err(_) if !admit(hash, depth, true) => MSG_OK.into(),
+                Err(_) if !opts.admit(hash, depth, true) => MSG_OK.into(),
                 Err(e) => {
                     let mut line = error_line(ev, &path, &e);
                     line.stats = Some(stats);
@@ -141,24 +189,22 @@ pub fn run_worker(
             }
         };
         write_out(out, &response);
-        if peak_rss_mb() > max_memory_mb {
-            flush(&mut inst)?;
-            write_out(out, MSG_RESTART.as_bytes());
-            return Ok(());
+        if read_peak_rss_mb(&mut status) > max_memory_mb {
+            return Ok(true);
         }
     }
-    flush(&mut inst)
+    Ok(false)
 }
 
 pub type Sink = Arc<Mutex<Box<dyn FnMut(Line) + Send>>>;
 
 struct State {
-    todo: BTreeSet<Vec<String>>,
-    active: BTreeSet<Vec<String>>,
+    todo: Vec<VecDeque<Vec<String>>>,
+    active: usize,
     failed: Option<String>,
 }
 
-type Shared = Arc<(Mutex<State>, Condvar)>;
+type Shared = (Mutex<State>, Condvar);
 
 enum Control {
     Next,
@@ -168,39 +214,83 @@ enum Control {
     Error(Line),
 }
 
+struct Reap(Child);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        let _ = self.0.wait();
+    }
+}
+
 struct Proc {
-    child: Child,
-    to: ChildStdin,
+    to: WorkerInput,
     from: BufReader<ChildStdout>,
+    // Close both pipes before waiting, including on protocol errors.
+    child: Reap,
 }
 
 impl Proc {
+    fn piped(command: &mut Command) -> io::Result<Proc> {
+        // UnixStream writes return EPIPE even with the CLI's default SIGPIPE
+        // disposition. A worker can exit while the collector sends its frame.
+        #[cfg(unix)]
+        let to = {
+            let (to, stdin) = WorkerInput::pair()?;
+            // Darwin's socketpair does not inherit SO_NOSIGPIPE.
+            #[cfg(target_vendor = "apple")]
+            rustix::net::sockopt::set_socket_nosigpipe(&to, true)?;
+            command.stdin(OwnedFd::from(stdin));
+            to
+        };
+        #[cfg(not(unix))]
+        command.stdin(Stdio::piped());
+        let mut child = Reap(command.stdout(Stdio::piped()).spawn()?);
+        #[cfg(not(unix))]
+        let to = child.0.stdin.take().expect("piped child stdin");
+        let from =
+            BufReader::with_capacity(1 << 20, child.0.stdout.take().expect("piped child stdout"));
+        Ok(Proc { to, from, child })
+    }
+
+    fn start(exe: &Path, args: &[String]) -> io::Result<Proc> {
+        Self::piped(
+            Command::new(exe)
+                .arg("eval-jobs")
+                .arg("--worker")
+                .env("IETS_SESSION_ID", log::session_id())
+                .args(args.iter().map(|a| argv::os(a)))
+                .stderr(Stdio::inherit()),
+        )
+    }
+
     fn spawn(args: &[String]) -> Result<Proc> {
         Session::current()
             .jobs
             .spawned
             .fetch_add(1, Ordering::Relaxed);
         let exe = env::current_exe().map_err(|e| Error::io("current_exe", e))?;
-        let mut child = Command::new(exe)
-            .arg("eval-jobs")
-            .arg("--worker")
-            .env("IETS_SESSION_ID", log::session_id())
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| Error::io("spawning worker process", e))?;
-        let to = child
-            .stdin
-            .take()
-            .ok_or_else(|| Error::Protocol("worker process has no stdin pipe".into()))?;
-        let out = child
-            .stdout
-            .take()
-            .ok_or_else(|| Error::Protocol("worker process has no stdout pipe".into()))?;
-        let from = BufReader::with_capacity(1 << 20, out);
-        Ok(Proc { child, to, from })
+        let mut proc = match Self::start(&exe, args) {
+            Ok(proc) => return Ok(proc),
+            Err(e)
+                if e.kind() == io::ErrorKind::ArgumentListTooLong
+                    // CreateProcessW reports ERROR_FILENAME_EXCED_RANGE for an overlong command.
+                    || (cfg!(windows) && e.raw_os_error() == Some(206))
+                    || e.kind() == io::ErrorKind::InvalidInput =>
+            {
+                Self::start(&exe, &[argv::WORKER_ARGS_FROM_PIPE.to_string()])
+                    .map_err(|e| Error::io("spawning worker process", e))?
+            }
+            Err(e) => return Err(Error::io("spawning worker process", e)),
+        };
+        {
+            let mut pipe = BufWriter::new(&mut proc.to);
+            serde_json::to_writer(&mut pipe, args)
+                .map_err(io::Error::other)
+                .and_then(|_| pipe.write_all(b"\n"))
+                .and_then(|_| pipe.flush())
+                .map_err(|e| Error::io("sending worker arguments", e))?;
+        }
+        Ok(proc)
     }
 
     fn send(&mut self, line: &str) -> Result<()> {
@@ -212,8 +302,8 @@ impl Proc {
     }
 
     /// nix-eval-jobs.cc:handleBrokenWorkerPipe: what a dead worker means.
-    fn broken(&mut self, what: &str) -> String {
-        match self.child.wait() {
+    fn exit_error(what: &str, status: io::Result<ExitStatus>) -> Error {
+        Error::Protocol(match status {
             Ok(st) if st.code() == Some(1) => format!(
                 "while {what}, evaluation worker exited with exit code 1, (possible infinite recursion)"
             ),
@@ -228,7 +318,7 @@ impl Proc {
                 ),
             },
             Err(e) => format!("while {what}, waitpid for evaluation worker failed: {e}"),
-        }
+        })
     }
 
     /// The next control line; job lines on the way go to `sink`.
@@ -236,7 +326,7 @@ impl Proc {
         let mut buf = Vec::new();
         loop {
             if !read_line(&mut self.from, &mut buf)? {
-                return Err(Error::Protocol(self.broken(what)));
+                return Err(Self::exit_error(what, self.child.0.wait()));
             }
             match buf.as_slice() {
                 b"next" => return Ok(Control::Next),
@@ -264,7 +354,7 @@ impl Proc {
                             .unwrap_or_default();
                         return Err(Error::Protocol(format!("worker error: {msg}")));
                     }
-                    let line = Line::parse(s)?;
+                    let line = Line::from_fields(fields)?;
                     match line {
                         Line::Error(_) => return Ok(Control::Error(line)),
                         Line::Job(_) => (sink.lock().unwrap())(line),
@@ -286,11 +376,24 @@ impl Proc {
         let mut buf = Vec::new();
         while read_line(&mut self.from, &mut buf)? {
             if buf.first() == Some(&b'{') {
-                (sink.lock().unwrap())(Line::parse(&buf)?);
+                let fields = split_object(&buf)?;
+                if let [(key, raw)] = fields.as_slice()
+                    && key == "error"
+                    && let Ok(msg) = serde_json::from_slice::<String>(raw)
+                {
+                    return Err(Error::Protocol(format!("worker error: {msg}")));
+                }
+                let line = Line::from_fields(fields)?;
+                (sink.lock().unwrap())(line);
             }
         }
-        let _ = self.child.wait();
-        Ok(())
+        // A worker can close its pipe before a queued job has been emitted.
+        let status = self.child.0.wait();
+        if status.as_ref().is_ok_and(ExitStatus::success) {
+            Ok(())
+        } else {
+            Err(Self::exit_error("retiring worker process", status))
+        }
     }
 }
 
@@ -306,26 +409,32 @@ fn read_line(from: &mut impl BufRead, buf: &mut Vec<u8>) -> Result<bool> {
     Ok(n > 0)
 }
 
-fn next_job(shared: &Shared) -> Option<Vec<String>> {
-    let (lock, cv) = &**shared;
+fn next_job(shared: &Shared, worker: usize) -> Option<Vec<String>> {
+    let (lock, cv) = shared;
     let mut st = lock.lock().unwrap();
     loop {
-        if (st.todo.is_empty() && st.active.is_empty()) || st.failed.is_some() {
+        if st.failed.is_some() {
             return None;
         }
-        if let Some(p) = st.todo.iter().next().cloned() {
-            st.todo.remove(&p);
-            st.active.insert(p.clone());
+        // Walk our subtree first. A free worker takes the oldest job from the longest queue.
+        let path = st.todo[worker]
+            .pop_back()
+            .or_else(|| st.todo.iter_mut().max_by_key(|q| q.len())?.pop_front());
+        if let Some(p) = path {
+            st.active += 1;
             return Some(p);
+        }
+        if st.active == 0 {
+            return None;
         }
         st = cv.wait(st).unwrap();
     }
 }
 
-fn collector(shared: &Shared, args: &[String], sink: &Sink) -> Result<()> {
+fn collector(shared: &Shared, worker: usize, args: &[String], sink: &Sink) -> Result<()> {
     let mut proc: Option<Proc> = None;
     loop {
-        let Some(path) = next_job(shared) else {
+        let Some(path) = next_job(shared, worker) else {
             if let Some(mut p) = proc.take() {
                 // A worker whose pending status is `restart` is leaving on its own.
                 if !matches!(
@@ -394,10 +503,10 @@ fn collector(shared: &Shared, args: &[String], sink: &Sink) -> Result<()> {
                 )));
             }
         };
-        let (lock, cv) = &**shared;
+        let (lock, cv) = shared;
         let mut st = lock.lock().unwrap();
-        st.active.remove(&path);
-        st.todo.extend(new_attrs);
+        st.active -= 1;
+        st.todo[worker].extend(new_attrs.into_iter().rev());
         cv.notify_all();
     }
 }
@@ -406,21 +515,24 @@ fn collector(shared: &Shared, args: &[String], sink: &Sink) -> Result<()> {
 /// its own worker process, until the tree is walked. Every line reaches
 /// `sink` in completion order.
 pub fn run_collector(args: &[String], workers: usize, sink: Sink) -> Result<()> {
-    let shared: Shared = Arc::new((
+    let workers = workers.max(1);
+    let mut todo = vec![VecDeque::new(); workers];
+    todo[0].push_back(Vec::new());
+    let shared: Shared = (
         Mutex::new(State {
-            todo: BTreeSet::from([Vec::new()]),
-            active: BTreeSet::new(),
+            todo,
+            active: 0,
             failed: None,
         }),
         Condvar::new(),
-    ));
+    );
     thread::scope(|s| {
-        for _ in 0..workers.max(1) {
-            let shared = shared.clone();
-            let sink = sink.clone();
+        for worker in 0..workers {
+            let shared = &shared;
+            let sink = &sink;
             s.spawn(session::bind(move || {
-                if let Err(e) = collector(&shared, args, &sink) {
-                    let (lock, cv) = &*shared;
+                if let Err(e) = collector(shared, worker, args, sink) {
+                    let (lock, cv) = &shared;
                     let mut st = lock.lock().unwrap();
                     st.failed.get_or_insert(e.to_string());
                     cv.notify_all();
@@ -432,5 +544,52 @@ pub fn run_collector(args: &[String], workers: usize, sink: Sink) -> Result<()> 
     match &st.failed {
         Some(e) => Err(Error::Protocol(e.clone())),
         None => Ok(()),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::sys::tty;
+
+    #[test]
+    fn a_worker_that_closes_stdin_cannot_signal_the_collector() {
+        if env::var_os("IETS_TEST_WORKER_PIPE").is_some() {
+            tty::restore_sigpipe();
+            let mut worker = Proc::piped(Command::new("sh").args(["-c", "exit 23"])).unwrap();
+            assert_eq!(worker.child.0.wait().unwrap().code(), Some(23));
+            assert!(worker.send(MSG_EXIT).is_err());
+            return;
+        }
+        let out = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "jobs::collector::tests::a_worker_that_closes_stdin_cannot_signal_the_collector",
+            ])
+            .env("IETS_TEST_WORKER_PIPE", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+    }
+
+    #[test]
+    fn retirement_preserves_the_worker_diagnostic() {
+        let mut command = Command::new("sh");
+        command.args(["-c", r#"printf '%s\n' '{"error":"flush failed"}'; exit 1"#]);
+        let worker = Proc::piped(&mut command).unwrap();
+        let sink: Sink = Arc::new(Mutex::new(Box::new(|_| panic!("unexpected job"))));
+        let err = worker.drain(&sink).unwrap_err();
+        assert!(err.to_string().contains("worker error: flush failed"));
+    }
+
+    #[test]
+    fn unsuccessful_retirement_after_stdout_eof() {
+        let worker =
+            Proc::piped(Command::new("sh").args(["-c", "exec 1>&-; read -r reply; exit 23"]))
+                .unwrap();
+        let sink: Sink = Arc::new(Mutex::new(Box::new(|_| panic!("unexpected job"))));
+        let err = worker.drain(&sink).unwrap_err();
+        assert!(err.to_string().contains("evaluation worker exited with 23"));
     }
 }

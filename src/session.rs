@@ -9,6 +9,7 @@
 //! [`bind`]. docs/reference/library.md says what a host owns.
 
 use std::cell::RefCell;
+use std::marker::PhantomData;
 use std::panic;
 use std::path::PathBuf;
 use std::process;
@@ -21,11 +22,13 @@ use crate::events::Events;
 use crate::ignored::Ignored;
 use crate::jobs::Run;
 use crate::log::Log;
+use crate::parallel::force::Pending;
 use crate::profile::Profile;
 use crate::provenance::SourceMap;
 use crate::runtime::heap::Heap;
 use crate::settings::Settings;
 use crate::stdout::Stdout;
+use crate::store::locate::References;
 use crate::{config, error, treestore};
 
 #[derive(Default)]
@@ -49,8 +52,12 @@ pub struct Session {
     pub trees: treestore::Store,
     /// The `eval-jobs` walk of this run (`crate::jobs`).
     pub jobs: Run,
+    /// Findings on completed speculative thunks, which live in this session's heap.
+    pub(crate) pending_effects: Pending,
     /// nix.conf, read once per run: it cannot change under an evaluation.
     pub nix_conf: OnceLock<config::Config>,
+    /// References reported by this session's eval store.
+    pub(crate) references: References,
     /// Store path to local tree, for the commands that build the map while
     /// the evaluation is live (`crate::provenance`).
     pub source_map: OnceLock<SourceMap>,
@@ -98,7 +105,7 @@ impl Session {
     #[inline(never)]
     pub fn enter(self: &Arc<Session>) -> Entered {
         let prev = CURRENT.with(|c| c.borrow_mut().replace(self.clone()));
-        Entered(prev)
+        Entered(prev, PhantomData)
     }
 
     /// This session's settings: the environment knobs alone until
@@ -154,8 +161,13 @@ pub fn exit(code: i32) -> ! {
     process::exit(code)
 }
 
-/// Puts back the session [`Session::enter`] replaced.
-pub struct Entered(Option<Arc<Session>>);
+/// Puts back the session [`Session::enter`] replaced on the thread that entered it.
+///
+/// ```compile_fail,E0277
+/// let guard = iets::session::Session::new().enter();
+/// std::thread::spawn(move || drop(guard));
+/// ```
+pub struct Entered(Option<Arc<Session>>, PhantomData<dyn Sync>);
 
 impl Drop for Entered {
     #[inline(never)]
@@ -240,6 +252,23 @@ mod tests {
         assert!(is_released(at));
         let (mut ev_c, wc) = eval_in(&Session::new(), EXPR);
         assert_eq!(json(&mut ev_b, wb), json(&mut ev_c, wc));
+    }
+
+    #[test]
+    fn cloned_evaluator_forces_into_its_own_session() {
+        let (owner, other) = (Session::new(), Session::new());
+        let (mut ev, set) = eval_in(&owner, "{ box = (x: x + 1.0) 1.25; }");
+        let name = ev.interner.get(b"box").unwrap();
+        let cell = &set.as_attrs().unwrap().get(name).unwrap().cell;
+        assert!(cell.get().is_thunk());
+        let boxed = {
+            let _entered = other.enter();
+            ev.clone().force_cell(cell).unwrap()
+        };
+        drop(other);
+        assert!(!is_released(boxed.bits() as usize));
+        assert_eq!(cell.get(), boxed);
+        assert_eq!(json(&mut ev, boxed), "2.25");
     }
 
     #[test]

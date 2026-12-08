@@ -214,6 +214,12 @@ pub struct Lexer<'a> {
     pub eof_at: Option<u32>,
 }
 
+// Keep the searcher's setup and stack frame out of the per-token path.
+#[inline(never)]
+fn block_comment_end(src: &[u8]) -> Option<usize> {
+    memchr::memmem::find(src, b"*/")
+}
+
 #[inline]
 fn is_id_char(b: u8) -> bool {
     CLASS[b as usize] & ID != 0
@@ -330,7 +336,7 @@ impl<'a> Lexer<'a> {
     /// Start of the line holding `p`.
     fn line_start(&self, p: usize) -> usize {
         let mut i = p;
-        while i > 0 && self.src[i - 1] != b'\n' {
+        while i > 0 && !matches!(self.src[i - 1], b'\n' | b'\r') {
             i -= 1;
         }
         i
@@ -394,7 +400,7 @@ impl<'a> Lexer<'a> {
                 }
                 b'/' if self.at(p + 1) == b'*' => {
                     let body = p + 2;
-                    match memchr::memmem::find(&src[body.min(src.len())..], b"*/") {
+                    match block_comment_end(&src[body.min(src.len())..]) {
                         Some(k) => p = body + k + 2,
                         None => break,
                     }
@@ -573,6 +579,16 @@ impl<'a> Lexer<'a> {
             }
         }
         Some(i)
+    }
+
+    /// The parser accepts `or` as a bare attribute name.
+    pub(crate) fn is_bare_attr_name(name: &[u8]) -> bool {
+        let Some((&first, rest)) = name.split_first() else {
+            return false;
+        };
+        (first.is_ascii_alphabetic() || first == b'_')
+            && rest.iter().copied().all(is_id_char)
+            && matches!(Self::keyword(name), Tok::Id | Tok::Or)
     }
 
     fn keyword(text: &[u8]) -> Tok {

@@ -5,14 +5,16 @@ use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io;
 use std::mem;
 use std::os::windows::fs::{self as winfs, FileExt, MetadataExt, OpenOptionsExt};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType, ReOpenFile,
 };
 
 /// 100 ns ticks from 1601 to the Unix epoch.
@@ -123,13 +125,22 @@ pub fn is_socket(_m: &Metadata) -> bool {
 
 /// The volume and the file index, or zeros when the file cannot be opened.
 pub fn file_id(path: &Path, _m: &Metadata) -> (u64, u64) {
-    open_for_attributes(path)
+    open_for_attributes(path, FILE_FLAG_OPEN_REPARSE_POINT)
         .ok()
         .and_then(|f| open_id(&f))
         .unwrap_or((0, 0))
 }
 
-fn open_id(f: &File) -> Option<(u64, u64)> {
+pub(crate) fn stderr_file_id() -> Option<(u64, u64)> {
+    let stderr = io::stderr();
+    // SAFETY: the handle is borrowed from the standard stream.
+    if unsafe { GetFileType(stderr.as_raw_handle()) } != FILE_TYPE_DISK {
+        return None;
+    }
+    Some(open_id(&stderr).unwrap_or((0, 0)))
+}
+
+fn open_id(f: &impl AsRawHandle) -> Option<(u64, u64)> {
     // SAFETY: the handle is open and the struct is the size the call expects.
     let info = unsafe {
         let mut info: BY_HANDLE_FILE_INFORMATION = mem::zeroed();
@@ -145,7 +156,9 @@ fn open_id(f: &File) -> Option<(u64, u64)> {
 /// Whether `path` still names the open file `f`: false once it was deleted,
 /// or replaced by another file.
 pub fn same_file(f: &File, path: &Path) -> bool {
-    let at = open_for_attributes(path).ok().and_then(|p| open_id(&p));
+    let at = open_for_attributes(path, FILE_FLAG_OPEN_REPARSE_POINT)
+        .ok()
+        .and_then(|p| open_id(&p));
     at.is_some() && at == open_id(f)
 }
 
@@ -159,20 +172,34 @@ pub fn mtime_ns(m: &Metadata) -> i64 {
 
 /// The last change of the file's metadata, or zero when it cannot be read.
 pub fn ctime_ns(path: &Path, _m: &Metadata) -> i64 {
-    let Ok(f) = open_for_attributes(path) else {
-        return 0;
-    };
+    open_for_attributes(path, FILE_FLAG_OPEN_REPARSE_POINT)
+        .and_then(|f| open_ctime(&f))
+        .unwrap_or(0)
+}
+
+pub fn followed_stamp(path: &Path, m: &Metadata) -> io::Result<((u64, u64), i64)> {
+    opened_stamp(&open_for_attributes(path, 0)?, m)
+}
+
+pub fn opened_stamp(f: &File, _m: &Metadata) -> io::Result<((u64, u64), i64)> {
+    Ok((
+        open_id(f).ok_or_else(io::Error::last_os_error)?,
+        open_ctime(f)?,
+    ))
+}
+
+fn open_ctime(f: &File) -> io::Result<i64> {
     // SAFETY: the handle is open and the struct is the size the call expects.
     let ticks = unsafe {
         let mut info: FILE_BASIC_INFO = mem::zeroed();
         let size = size_of::<FILE_BASIC_INFO>() as u32;
         let p = (&raw mut info).cast();
         if GetFileInformationByHandleEx(f.as_raw_handle(), FileBasicInfo, p, size) == 0 {
-            return 0;
+            return Err(io::Error::last_os_error());
         }
         info.ChangeTime
     };
-    ticks_to_ns(ticks as u64)
+    Ok(ticks_to_ns(ticks as u64))
 }
 
 fn ticks_to_ns(ticks: u64) -> i64 {
@@ -182,11 +209,11 @@ fn ticks_to_ns(ticks: u64) -> i64 {
 }
 
 /// Opens the file itself, or the link, with no access beyond its attributes.
-fn open_for_attributes(path: &Path) -> io::Result<File> {
+fn open_for_attributes(path: &Path, flags: u32) -> io::Result<File> {
     OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | flags)
         .open(path)
 }
 
@@ -221,6 +248,11 @@ pub fn copy_mode(m: &Metadata, f: &File) -> io::Result<()> {
     f.set_permissions(m.permissions())
 }
 
+/// Opens a source file without waiting for a Unix FIFO writer.
+pub fn open_nonblocking(path: &Path) -> io::Result<File> {
+    File::open(path)
+}
+
 pub fn no_follow(o: &mut OpenOptions) -> &mut OpenOptions {
     o.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
 }
@@ -233,8 +265,8 @@ pub fn try_lock(f: &File) -> bool {
     f.try_lock().is_ok()
 }
 
-pub fn lock(f: &File) -> bool {
-    f.lock().is_ok()
+pub fn lock(f: &File) -> io::Result<()> {
+    f.lock()
 }
 
 pub fn unlock(f: &File) {
@@ -267,7 +299,26 @@ pub fn touch(path: &Path, follow: bool) {
 
 pub fn touch_open(f: &File) {
     let now = SystemTime::now();
-    let _ = f.set_times(fs::FileTimes::new().set_accessed(now).set_modified(now));
+    let times = fs::FileTimes::new().set_accessed(now).set_modified(now);
+    if f.set_times(times)
+        .is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+    {
+        // Cache readers have read-only handles. Reopen the same object, even when
+        // its pathname now refers to a newer cache generation.
+        // SAFETY: f keeps the input handle alive. A successful ReOpenFile returns
+        // a new, owned handle which File closes exactly once.
+        unsafe {
+            let handle = ReOpenFile(
+                f.as_raw_handle(),
+                FILE_WRITE_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                0,
+            );
+            if handle != INVALID_HANDLE_VALUE {
+                let _ = File::from_raw_handle(handle).set_times(times);
+            }
+        }
+    }
 }
 
 pub fn set_times(path: &Path, secs: i64, follow: bool) -> io::Result<()> {

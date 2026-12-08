@@ -6,7 +6,9 @@
 mod e2e;
 mod hermetic;
 
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -77,7 +79,7 @@ fn run_custom(s: &Store, case: &str, url: &str, env: &[(&str, &str)]) {
             .success()
     );
 
-    let fetch = format!("{case}.fetch");
+    let fetch = format!("{case}.fetch-\u{10ff80}");
     let o = s
         .iets()
         .envs(env.iter().copied())
@@ -352,7 +354,7 @@ mk "fc-dep" "echo ${big} > $out"
     ]));
     let pk = fs::read_to_string(&pk).unwrap();
     let cache = format!("file://{}/fc-cache", s.dir().display());
-    let to = format!("{cache}?compression=zstd&secret-key={}", sk.display());
+    let to = format!("{cache}?compression=br&secret-key={}", sk.display());
     ok(s.nix("nix").args(["copy", "--to", &to, &dep]));
     let case = s.write(
         "fc/case.nix",
@@ -451,6 +453,66 @@ fn a_path_on_stdout_or_a_failure() {
     assert!(!wrong.status.success() && stdout(&wrong).is_empty());
 }
 
+/// `--cores`, `-j` and `--option` reach the daemon in `SetOptions`, as Nix's
+/// client sends them: the build sees the cores as `NIX_BUILD_CORES`.
+#[test]
+fn the_daemon_gets_the_build_settings() {
+    let s = store!();
+    let file = s.write(
+        "cores.nix",
+        r#"{ name }: derivation { inherit name; system = "@SYSTEM@"; builder = "@SHELL@"; args = [ "-c" "echo $NIX_BUILD_CORES > $out" ]; }"#,
+    );
+    let build = |args: &[&str]| {
+        s.iets()
+            .args(["build", "--builder", "daemon", "--no-tracing-cache"])
+            .args(args)
+            .arg(&file)
+            .output()
+            .unwrap()
+    };
+
+    // Use the same unbuilt derivation for both job limits.
+    let none = build(&["-j", "0", "--argstr", "name", "cores"]);
+    assert!(!none.status.success(), "{}", stderr(&none));
+    for (args, expected) in [
+        (
+            &["-j", "1", "--cores", "3", "--argstr", "name", "cores"][..],
+            "3",
+        ),
+        (
+            &["--option", "cores", "5", "--argstr", "name", "--cores"][..],
+            "5",
+        ),
+    ] {
+        let o = build(args);
+        assert!(o.status.success(), "{}", stderr(&o));
+        assert!(!stderr(&o).contains("is ignored"), "{}", stderr(&o));
+        let path = stdout(&o);
+        let out = s.store_dir().join(Path::new(&path).file_name().unwrap());
+        assert_eq!(fs::read_to_string(out).unwrap().trim(), expected);
+    }
+
+    let o = build(&[
+        "--dry-run",
+        "--option",
+        "sandbox",
+        "false",
+        "--argstr",
+        "name",
+        "cores",
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("setting 'sandbox' is ignored"),
+        "{}",
+        stderr(&o)
+    );
+
+    let bad = build(&["-j", "many"]);
+    assert_eq!(bad.status.code(), Some(2), "{}", stderr(&bad));
+    assert!(stderr(&bad).contains("'max-jobs'"), "{}", stderr(&bad));
+}
+
 /// What a connection was told is valid stays valid until it closes.
 #[test]
 fn a_queried_path_is_rooted_until_the_connection_closes() {
@@ -513,6 +575,49 @@ fn rooting_child() {
     assert!(conn.query_path_info(info, &mut |_| {}).unwrap().is_some());
     println!("rooted");
     stdin.read_to_end(&mut Vec::new()).unwrap();
+}
+
+#[test]
+fn indirect_root_preserves_path_bytes() {
+    let s = store!();
+    let root = s.dir().join(OsStr::from_bytes(b"root-\xff"));
+    let mut conn = Connection::open(&Transport::Unix(s.socket()), &mut |_| {}).unwrap();
+    conn.add_indirect_root(&root, &mut |_| {}).unwrap();
+    let mut links = fs::read_dir(s.dir().join("var/gcroots/auto")).unwrap();
+    assert!(links.any(|link| fs::read_link(link.unwrap().path()).unwrap() == root));
+}
+
+/// A local source vanishing after a flushed frame must not leave the next
+/// request inside the unfinished upload.
+#[test]
+fn a_failed_upload_can_be_retried_on_the_worker() {
+    let s = store!();
+    let socket = s.socket();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut conn = Connection::open(&Transport::Unix(socket), &mut |_| {}).unwrap();
+        let err = conn
+            .add_multiple_to_store(
+                false,
+                &mut |w| {
+                    w.write_all(&1u64.to_le_bytes())?;
+                    w.flush()?;
+                    Err(io::Error::new(io::ErrorKind::NotFound, "vanished source"))
+                },
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("vanished source"));
+        conn.add_multiple_to_store(
+            false,
+            &mut |w| w.write_all(&0u64.to_le_bytes()),
+            &mut |_| {},
+        )
+        .unwrap();
+        tx.send(()).unwrap();
+    });
+    rx.recv_timeout(Duration::from_secs(10))
+        .expect("stalled upload retry");
 }
 
 /// Unread temp-root replies fill the daemon's send buffer while the query

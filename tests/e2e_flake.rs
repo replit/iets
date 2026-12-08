@@ -11,9 +11,12 @@ mod hermetic;
 
 use std::env;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::thread;
 
 use e2e::{Checks, Store, git, ok, records, stderr, stdout};
 use serde_json::{Value, json};
@@ -443,6 +446,274 @@ fn a_git_root_with_submodules() {
     f.check("submodules: dirty file", &value, &[]);
 }
 
+#[test]
+fn get_flake_of_a_local_git_subdirectory() {
+    let Some(f) = F::new() else { return };
+    let repo = f.work().join("repo");
+    let real = repo.join("real");
+    write(
+        &real.join("flake.nix"),
+        r#"{
+  inputs.dep.url = "path:./dep";
+  outputs = { self, dep }: { result = dep.value + " " + self.outPath; };
+}"#,
+    );
+    write(
+        &real.join("dep/flake.nix"),
+        r#"{ outputs = { self }: { value = "locked"; }; }"#,
+    );
+    symlink("real", repo.join("alias")).unwrap();
+    symlink("../outside", repo.join("escape")).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["add", "."]);
+    let lock = f.lock(real.to_str().unwrap());
+    assert!(lock.status.success(), "{}", stderr(&lock));
+    git(&repo, &["add", "real/flake.lock"]);
+    git(&repo, &["commit", "-qm", "locked flake"]);
+    let rev = stdout(&git(&repo, &["rev-parse", "HEAD"]));
+
+    let expr = |query: &str| {
+        format!(
+            r#"(builtins.getFlake "git+file://{}?{query}").result"#,
+            repo.display()
+        )
+    };
+    let direct = f.nix(&["eval", "--raw", "--impure", "--expr", &expr("dir=real")]);
+    assert!(direct.status.success(), "{}", stderr(&direct));
+    let expected = stdout(&direct);
+    assert!(
+        expected.starts_with("locked ") && expected.ends_with("/real"),
+        "{expected}"
+    );
+
+    let alias = f.nix(&["eval", "--raw", "--impure", "--expr", &expr("dir=alias")]);
+    assert!(
+        !alias.status.success() && stderr(&alias).contains("is a symlink"),
+        "{}",
+        stderr(&alias)
+    );
+
+    let eval = |mode: &str, query: &str| {
+        f.iets_eval(
+            &[("IETS_NIX_FALLBACK", "never")],
+            &["--raw", "--no-cache", mode, "--expr", &expr(query)],
+        )
+    };
+    let check = |mode: &str, query: &str| {
+        let out = eval(mode, query);
+        assert!(out.status.success(), "{query}: {}", stderr(&out));
+        assert_eq!(stdout(&out), expected, "{query}");
+    };
+    check("--impure", "dir=real");
+    check("--impure", "dir=alias");
+
+    let escape = eval("--impure", "dir=escape");
+    assert!(
+        !escape.status.success() && stderr(&escape).contains("escapes its source tree"),
+        "{}",
+        stderr(&escape)
+    );
+
+    // The worktree lock no longer includes the input declared by the flake.
+    write(&real.join("flake.lock"), LOCK);
+    check("--pure-eval", &format!("rev={rev}&dir=real"));
+    check("--pure-eval", &format!("rev={rev}&dir=alias"));
+}
+
+/// `getFlake` on a reference that a fetcher resolves: a Git `ref` without a
+/// `rev`, and an archive.
+#[test]
+fn get_flake_of_a_fetched_reference() {
+    let Some(mut f) = F::new() else { return };
+    let repo = f.work().join("fetched");
+    let flake = |v: &str| format!(r#"{{ outputs = {{ self }}: {{ v = "{v}"; }}; }}"#);
+    write(&repo.join("flake.nix"), &flake("one"));
+    write(&repo.join("sub/flake.nix"), &flake("sub"));
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "one"]);
+    git(&repo, &["tag", "v1"]);
+    write(&repo.join("flake.nix"), &flake("two"));
+    git(&repo, &["commit", "-qam", "two"]);
+    // an archive member named `.git` is refused by Nix
+    let packed = f.work().join("packed");
+    write(&packed.join("flake.nix"), &flake("two"));
+    write(&packed.join("sub/flake.nix"), &flake("sub"));
+    let archive = f.w("packed.tar.gz");
+    tar(&f.work(), &archive, "packed");
+
+    let git_url = format!("git+file://{}", repo.display());
+    let refs = [
+        format!("{git_url}?ref=main"),
+        format!("{git_url}?ref=refs/tags/v1"),
+        format!("{git_url}?ref=v1"),
+        format!("{git_url}?ref=main&shallow=1"),
+        format!("{git_url}?ref=main&dir=sub"),
+        format!("file://{archive}"),
+        format!("tarball+file://{archive}"),
+        format!("file://{archive}?dir=sub"),
+    ];
+    for r in &refs {
+        let expr = format!(
+            r#"let f = builtins.getFlake "{r}"; in builtins.toJSON {{
+  inherit (f) v narHash outPath;
+  rev = f.rev or null;
+  revCount = f.revCount or null;
+  lastModified = f.lastModified or null;
+  names = builtins.attrNames f;
+}}"#
+        );
+        let n = f.nix(&["eval", "--raw", "--impure", "--expr", &expr]);
+        let i = f.iets_eval(
+            &[("IETS_NIX_FALLBACK", "never")],
+            &["--raw", "--no-cache", "--impure", "--expr", &expr],
+        );
+        let (exp, got) = (stdout(&n), stdout(&i));
+        f.verdict(!exp.is_empty() && exp == got, || {
+            format!(
+                "{r}\n  nix:  {exp} {}\n  iets: {got} {}",
+                last(&stderr(&n), 3),
+                last(&stderr(&i), 3)
+            )
+        });
+    }
+
+    let pure = f.iets_eval(
+        &[("IETS_NIX_FALLBACK", "never")],
+        &[
+            "--no-cache",
+            "--pure-eval",
+            "--expr",
+            &format!(r#"(builtins.getFlake "file://{archive}").v"#),
+        ],
+    );
+    f.verdict(
+        !pure.status.success() && stderr(&pure).contains("on unlocked flake reference"),
+        || format!("pure: {}", stderr(&pure)),
+    );
+}
+
+/// The lockable tarball protocol: a server answers for a mutable URL and
+/// names the immutable one in a `Link` header. Its `rev`, `revCount` and
+/// `lastModified` are those of the tree.
+#[test]
+fn a_tarball_with_an_immutable_link() {
+    let Some(mut f) = F::new() else { return };
+    let dir = f.work().join("linked");
+    write(
+        &dir.join("flake.nix"),
+        r#"{ outputs = { self }: { v = "linked"; }; }"#,
+    );
+    let archive = f.w("linked.tar.gz");
+    tar(&f.work(), &archive, "linked");
+    let body = fs::read(&archive).unwrap();
+
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.local_addr().unwrap());
+    let rev = "0123456789abcdef0123456789abcdef01234567";
+    let link = format!(
+        "link: <{base}/v1.tar.gz?rev={rev}&revCount=7&lastModified=1234567890>; rel=\"immutable\"\r\n"
+    );
+    thread::spawn(move || {
+        for conn in server.incoming() {
+            let Ok(mut conn) = conn else { return };
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && conn.read(&mut b).unwrap_or(0) == 1 {
+                head.push(b[0]);
+            }
+            let head = String::from_utf8_lossy(&head).to_lowercase();
+            let extra = match head.split(' ').nth(1) {
+                Some("/latest.tar.gz") => &link,
+                _ => "",
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = conn.write_all(&[reply.as_bytes(), &body].concat());
+        }
+    });
+
+    let pick = "t: builtins.toJSON ((builtins.removeAttrs t [ \"outPath\" ]) // { names = builtins.attrNames t; })";
+    let flake = "f: builtins.toJSON { inherit (f) v narHash; rev = f.rev or null; revCount = f.revCount or null; lastModified = f.lastModified or null; names = builtins.attrNames f; }";
+    let cases = [
+        ("latest", "fetchTree", pick),
+        ("v1", "fetchTree", pick),
+        ("latest", "getFlake", flake),
+    ];
+    for (name, builtin, select) in cases {
+        let expr = format!(r#"({select}) (builtins.{builtin} "{base}/{name}.tar.gz")"#);
+        let n = f.nix(&["eval", "--raw", "--impure", "--expr", &expr]);
+        let i = f.iets_eval(
+            &[("IETS_NIX_FALLBACK", "never")],
+            &["--raw", "--no-cache", "--impure", "--expr", &expr],
+        );
+        let (exp, got) = (stdout(&n), stdout(&i));
+        let linked = name != "latest" || exp.contains(rev);
+        f.verdict(linked && !exp.is_empty() && exp == got, || {
+            format!(
+                "{builtin} {name}\n  nix:  {exp} {}\n  iets: {got} {}",
+                last(&stderr(&n), 3),
+                last(&stderr(&i), 3)
+            )
+        });
+    }
+}
+
+/// A flake that `getFlake` fetched by its `ref` asks for its submodules in
+/// `inputs.self`, and gets them.
+#[test]
+fn get_flake_of_a_ref_with_self_submodules() {
+    let Some(mut f) = F::new() else { return };
+    let dep = f.work().join("selfdep");
+    write(&dep.join("file"), "data\n");
+    git(&dep, &["init", "-q", "-b", "main"]);
+    git(&dep, &["add", "."]);
+    git(&dep, &["commit", "-qm", "dep"]);
+    let repo = f.work().join("selfsub");
+    write(
+        &repo.join("flake.nix"),
+        r#"{
+  inputs.self.submodules = true;
+  outputs = { self }: { v = builtins.readFile (self + "/sub/file") + toString self.submodules; };
+}"#,
+    );
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            dep.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "with a submodule"]);
+
+    let expr = format!(
+        r#"(builtins.getFlake "git+file://{}?ref=main").v"#,
+        repo.display()
+    );
+    let n = f.nix(&["eval", "--raw", "--impure", "--expr", &expr]);
+    let i = f.iets_eval(
+        &[("IETS_NIX_FALLBACK", "never")],
+        &["--raw", "--no-cache", "--impure", "--expr", &expr],
+    );
+    let (exp, got) = (stdout(&n), stdout(&i));
+    f.verdict(exp == "data\n1" && exp == got, || {
+        format!(
+            "nix:  {exp} {}\n  iets: {got} {}",
+            last(&stderr(&n), 3),
+            last(&stderr(&i), 3)
+        )
+    });
+}
+
 /// A git flake with a `path:` input, a relative `path:` input (no narHash in
 /// the lock) and a `follows`, in every state a working tree can be in.
 #[test]
@@ -507,6 +778,18 @@ fn a_git_working_tree() {
         &[],
     );
     git(&repo, &["worktree", "remove", "--force", &fresh]);
+
+    // a depth-1 clone pinned with `shallow=1`, as CI checks out a commit
+    let shallow = f.w("shallow");
+    git(
+        &w,
+        &["clone", "-q", "--depth=1", &format!("file://{r}"), &shallow],
+    );
+    let rev = stdout(&git(Path::new(&shallow), &["rev-parse", "HEAD"]));
+    let pinned = format!(
+        "git+file://{shallow}?ref=HEAD&rev={rev}&shallow=1#packages.x86_64-linux.default.drvPath"
+    );
+    f.check("shallow clone: pinned by rev with shallow=1", &pinned, &[]);
 
     f.check("scratch: clean tree", &drv, &[]);
     f.check(
@@ -1165,6 +1448,141 @@ fn iets_fetches_a_tarball_input() {
     );
 }
 
+#[test]
+fn a_locked_file_input_matches_nix() {
+    let Some(f) = F::new().map(F::local_inputs) else {
+        return;
+    };
+    let payload = f.w("payload");
+    let contents = format!("file input at {payload}\n");
+    write(Path::new(&payload), &contents);
+    let url = format!("file://{payload}");
+    let hash = f.nar_hash(&payload);
+    let flake = f.work().join("file-input");
+    write(
+        &flake.join("flake.nix"),
+        &format!(
+            r#"{{
+  inputs.payload = {{ url = "{url}"; flake = false; }};
+  outputs = {{ self, payload }}: {{ result = payload.outPath + "\n" + builtins.readFile payload; }};
+}}"#
+        ),
+    );
+    let lock = |hash: &str| {
+        json!({
+            "nodes": {
+                "root": { "inputs": { "payload": "payload" } },
+                "payload": {
+                    "flake": false,
+                    "locked": { "type": "file", "url": url, "narHash": hash },
+                    "original": { "type": "file", "url": url },
+                },
+            },
+            "root": "root",
+            "version": 7,
+        })
+        .to_string()
+    };
+    write(&flake.join("flake.lock"), &lock(&hash));
+    let reference = format!("{}#result", flake.display());
+    let args = ["--raw", "--no-tracing-cache", &reference];
+    let no_nix = f.no_nix();
+    let mut vars: Vec<_> = no_nix
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect();
+    vars.push(("NIX_DAEMON_SOCKET_PATH", "/nonexistent/iets-no-daemon"));
+    let cold = f.iets_eval(&vars, &args);
+    assert!(cold.status.success(), "{}", stderr(&cold));
+    assert!(stderr(&cold).contains("fetching it"), "{}", stderr(&cold));
+
+    let reference_result = f.nix_eval(&reference);
+    assert!(
+        reference_result.status.success(),
+        "{}",
+        stderr(&reference_result)
+    );
+    assert_eq!(cold.stdout, reference_result.stdout);
+    assert!(stdout(&cold).ends_with(contents.trim_end()));
+
+    let prefetch = f
+        .iets()
+        .envs(vars.iter().copied())
+        .env("IETS_OFFLINE", "1")
+        .args(["nix", "flake", "prefetch-inputs", "--impure"])
+        .arg(&flake)
+        .output()
+        .unwrap();
+    assert!(prefetch.status.success(), "{}", stderr(&prefetch));
+
+    let wrong = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    write(&flake.join("flake.lock"), &lock(wrong));
+    let mismatch = f.iets_eval(&vars, &args);
+    assert!(!mismatch.status.success() && mismatch.stdout.is_empty());
+    let diagnostic = stderr(&mismatch);
+    assert!(diagnostic.contains("NAR hash mismatch"), "{diagnostic}");
+    assert!(
+        diagnostic.contains(wrong) && diagnostic.contains(&hash),
+        "{diagnostic}"
+    );
+}
+
+/// `"${root}"` of a fetched tree's top, as `"${pkgs.path}"` is: Nix copies it
+/// under its base name, so the name holds two hashes, whether or not the
+/// store has the tree yet.
+#[test]
+fn a_fetched_trees_root_is_copied_under_its_base_name() {
+    let Some(mut f) = F::new() else { return };
+    let w = f.work();
+    let work = f.w("");
+    let work = work.trim_end_matches('/').to_string();
+    write(&w.join("rootsrc/default.nix"), "{ root = ./.; }\n");
+    tar(&w, &format!("{work}/root.tar.gz"), "rootsrc");
+    let url = format!("file://{work}/root.tar.gz");
+    let h = f.nar_hash(&format!("{work}/rootsrc"));
+    let root = format!(
+        "\"${{(import (builtins.fetchTree {{ type = \"tarball\"; url = \"{url}\"; narHash = \"{h}\"; }})).root}}\""
+    );
+    let drv = format!(
+        "derivation {{ name = \"uses-root\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; root = {root}; }}"
+    );
+    // the tree only in iets's input store: there is no nix to fetch it with
+    let env = f.no_nix();
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let cold = f.iets_eval(&env, &["--raw", "--no-tracing-cache", "-E", &root]);
+    let copy = stdout(&cold);
+    let built = f
+        .iets()
+        .envs(env.iter().copied())
+        .args(["build", "--no-build", "--iets-option", "builder", "daemon"])
+        .args(["--no-tracing-cache", "-E", &drv])
+        .output()
+        .unwrap();
+    let written = f.nar_hash(&copy);
+    // then Nix, which fetches the tree into the store, and iets again
+    let exp = stdout(&f.nix(&["eval", "--raw", "--expr", &root]));
+    let warm = stdout(&f.iets_eval(&[], &["--raw", "--no-tracing-cache", "-E", &root]));
+    let doubled = exp
+        .rsplit('/')
+        .next()
+        .and_then(|b| b.split_once('-'))
+        .is_some_and(|(_, name)| name.ends_with("-source") && name.len() > 33);
+    f.verdict(
+        cold.status.success()
+            && built.status.success()
+            && doubled
+            && copy == exp
+            && warm == exp
+            && written == h,
+        || {
+            format!(
+                "root copy\n  nix:  {exp}\n  cold: {copy} (wrote {written}) {}\n  warm: {warm}",
+                last(&stderr(&built), 2)
+            )
+        },
+    );
+}
+
 /// One download per tree: a sibling holds the tree's fetch lock and stores
 /// the entry before it lets go, so iets waits and reads that entry.
 #[cfg(target_os = "linux")]
@@ -1311,12 +1729,17 @@ fn online_inputs() {
             last(&stderr(&two), 3)
         )
     });
+
+    // a zip with stored and deflated members made on MS-DOS (numtide/iets#300)
+    let zip = r#"builtins.fetchTarball { url = "https://github.com/sini/gen/archive/6427d42770e3b1c283b8caf2929ed622e551ebb9.zip"; sha256 = "sha256-iZy+KBldd5UQh1RdCgMbmrYbnKMH0Vy9iJ4mpn1fbzw="; name = "nfu-1965-zip-repro"; }"#;
+    let o = f.iets_eval(&[], &["--raw", "--expr", zip]);
+    let want = stdout(&f.nix(&["eval", "--raw", "--expr", zip]));
+    f.verdict(!want.is_empty() && stdout(&o) == want, || {
+        format!("zip: {} vs {want} {}", stdout(&o), last(&stderr(&o), 3))
+    });
 }
 
-/// iets has no git fetcher, so a missing git input goes to Nix, and without
-/// Nix it is an error that names the input. Nix locks in a store of its own,
-/// so the daemon's store has the input only once iets's Nix fetches it: the
-/// case without Nix runs first.
+/// Nix locks the Git input in a separate store, so iets must fetch it itself.
 #[test]
 fn a_git_input_needs_no_nix() {
     let Some(mut f) = F::new().map(F::local_inputs) else {
@@ -1371,6 +1794,18 @@ fn a_git_input_needs_no_nix() {
                 .is_some_and(|h| h.contains("export-subst")),
         || format!("git mismatch: {rec}"),
     );
+
+    write(
+        &Path::new(&lib).join("flake.nix"),
+        r#"{ outputs = { self }: { greeting = "dirty"; }; }"#,
+    );
+    ok(f.s
+        .nix("nix")
+        .args(["flake", "update", "lib", "--allow-dirty-locks"])
+        .args(["--store", &f.w("gitstore")])
+        .current_dir(&gitf));
+    let o = f.iets_eval(&[], &["--raw", "--no-cache", &r]);
+    assert_eq!(stdout(&o), "dirty", "{}", stderr(&o));
 }
 
 #[test]
@@ -1427,6 +1862,25 @@ fn without_a_lock() {
             && stderr(&de).contains("flake.lock missing or incomplete, run nix flake lock (input 'sub' has no lock entry)"),
         || format!("declared: {}", last(&stderr(&de), 2)),
     );
+
+    // an invalid declared url is an error also when the lock has an entry
+    let up = f.w("unknown-param");
+    write(
+        Path::new(&format!("{up}/flake.nix")),
+        "{\n  inputs.dep = { url = \"github:a/b?ref=new&unknown=1\"; flake = false; };\n  outputs = { self, dep }: { v = \"x\"; };\n}\n",
+    );
+    write(
+        Path::new(&format!("{up}/flake.lock")),
+        r#"{"nodes":{"dep":{"flake":false,"locked":{"lastModified":1,"narHash":"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","owner":"a","repo":"b","rev":"0000000000000000000000000000000000000001","type":"github"},"original":{"owner":"a","ref":"old","repo":"b","type":"github"}},"root":{"inputs":{"dep":"dep"}}},"root":"root","version":7}"#,
+    );
+    let ue = f.iets_eval(
+        &[],
+        &["--raw", "--no-tracing-cache", &format!("path:{up}#v")],
+    );
+    f.verdict(
+        !ue.status.success() && stderr(&ue).contains("contains unknown parameter 'unknown'"),
+        || format!("unknown parameter: {}", last(&stderr(&ue), 2)),
+    );
     let lk = f.lock(&dl);
     f.verdict(lk.status.success(), || {
         format!("nix flake lock: {}", stderr(&lk))
@@ -1451,6 +1905,37 @@ fn without_a_lock() {
         !ie.status.success()
             && stderr(&ie).contains("(input 'nixpkgs', an argument of 'outputs' that Nix looks up in the flake registry, has no lock entry)"),
         || format!("implicit: {}", last(&stderr(&ie), 2)),
+    );
+}
+
+/// With a `type`, `url` is an attribute of the reference: the lock holds
+/// it as fixGitURL gives it, not as a flake reference would parse.
+#[test]
+fn an_input_written_as_attributes() {
+    let Some(mut f) = F::new() else { return };
+    let dep = f.work().join("dep");
+    write(&dep.join("data"), "first\n");
+    git(&dep, &["init", "-q"]);
+    git(&dep, &["add", "data"]);
+    git(&dep, &["commit", "-q", "-m", "initial"]);
+    let top = f.w("typed");
+    write(
+        Path::new(&format!("{top}/flake.nix")),
+        &format!(
+            "{{\n  inputs.dep = {{ type = \"git\"; url = \"{}\"; flake = false; }};\n  outputs = {{ self, dep }}: {{ v = builtins.readFile \"${{dep}}/data\"; }};\n}}\n",
+            dep.display()
+        ),
+    );
+    let lk = f.lock(&top);
+    f.verdict(lk.status.success(), || {
+        format!("nix flake lock: {}", stderr(&lk))
+    });
+    let r = format!("path:{top}#v");
+    let n = f.nix_eval(&r);
+    let i = f.iets_eval(&[], &["--raw", "--impure", "--no-tracing-cache", &r]);
+    f.verdict(
+        stdout(&n).trim() == "first" && stdout(&i) == stdout(&n),
+        || format!("typed: {} | {}", last(&stderr(&n), 2), last(&stderr(&i), 2)),
     );
 }
 
@@ -1634,6 +2119,48 @@ fn a_sparse_checkout_is_dirty() {
     f.check("sparse: an entry not on disk makes it dirty", &r, &[]);
 }
 
+/// Fetch notices are not diagnostics, so the run that fetches an input still
+/// writes its entry.
+#[test]
+fn a_cold_input_fetch_caches() {
+    let Some(mut f) = F::new().map(F::local_inputs) else {
+        return;
+    };
+    let w = f.work();
+    let work = w.display();
+    write(&w.join("coldsrc/a"), "cold\n");
+    tar(&w, &format!("{work}/cold.tar.gz"), "coldsrc");
+    let url = format!("file://{work}/cold.tar.gz");
+    let hash = f.nar_hash(&format!("{work}/coldsrc"));
+    let cf = f.w("coldflake");
+    write(
+        Path::new(&format!("{cf}/flake.nix")),
+        &format!(
+            "{{ inputs.tb = {{ url = \"{url}\"; flake = false; }}; outputs = {{ self, tb }}: {{ v = builtins.readFile (tb + \"/a\"); }}; }}"
+        ),
+    );
+    write(
+        Path::new(&format!("{cf}/flake.lock")),
+        &tarball_lock(&[("tb", &url, &hash)]),
+    );
+    let env = f.no_nix();
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let args = ["--raw", "--timings", &format!("{cf}#v")];
+    let cold = f.iets_eval(&env, &args);
+    let warm = f.iets_eval(&env, &args);
+    let ok = stdout(&cold) == "cold"
+        && stderr(&cold).contains("fetching it")
+        && stderr(&cold).contains("cache: wrote")
+        && stderr(&warm).contains("cache: hit");
+    f.verdict(ok, || {
+        format!(
+            "cold {} warm {}",
+            last(&stderr(&cold), 3),
+            last(&stderr(&warm), 3)
+        )
+    });
+}
+
 #[test]
 fn a_git_working_tree_caches() {
     let Some(mut f) = F::new() else { return };
@@ -1642,13 +2169,15 @@ fn a_git_working_tree_caches() {
     let c = f.work().join("cacheable");
     write(
         &c.join("flake.nix"),
-        "{ outputs = { self }: { v = \"c\"; }; }\n",
+        r#"{ outputs = _: { v = "${./payload}"; }; }"#,
     );
+    write(&c.join("payload/tracked"), "one");
     write(&c.join("flake.lock"), LOCK);
     git(&c, &["init", "-q"]);
     git(&c, &["add", "-A"]);
     let r = format!("{}#v", c.display());
     let cold = f.iets_eval(&[], &["--timings", "--raw", &r]);
+    write(&c.join("payload/untracked"), "ignored");
     let warm = f.iets_eval(&[], &["--timings", "--raw", &r]);
     f.verdict(
         stderr(&cold).contains("cache: wrote") && stderr(&warm).contains("cache: hit"),

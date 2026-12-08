@@ -2,8 +2,9 @@
 //! parser with nlohmann::json's acceptance rules (`json-to-value.cc`).
 
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
+use crate::json_string::{escape_error, unicode_escape};
 use crate::print;
-use crate::runtime::{Ctx, Value, Word, ctx_to_arena};
+use crate::runtime::{Ctx, Word, ctx_to_arena};
 use crate::syntax::lexer;
 use crate::syntax::symbol::Sym;
 
@@ -11,7 +12,11 @@ use std::str;
 
 /// A recursive-descent limit iets needs and nlohmann does not: the parser
 /// recurses, and a fiber stack is 256 MiB.
+#[cfg(not(target_os = "wasi"))]
 const MAX_JSON_DEPTH: u32 = 100_000;
+/// What a browser's stack holds after what evaluation may already use of it.
+#[cfg(target_os = "wasi")]
+const MAX_JSON_DEPTH: u32 = 500;
 
 pub fn to_json(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
     let mut out: Vec<u8> = Vec::new();
@@ -33,46 +38,8 @@ pub fn from_json(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
         ev,
         depth: 0,
         pos,
-        attr: false,
     };
     p.document()
-}
-
-/// `parsed-derivations.cc:StructuredAttrs::parse` followed by `unparse`:
-/// nlohmann parses the `__json` text and writes `dump()`, so a hand-written
-/// text reaches the `.drv` in the normal form.
-pub fn canonical_structured_attrs(
-    ev: &mut Evaluator,
-    s: &'static [u8],
-    pos: Pos,
-) -> EvalResult<String> {
-    let mut p = Parser {
-        s,
-        i: 0,
-        ev,
-        depth: 0,
-        pos,
-        attr: true,
-    };
-    let v = p.document()?;
-    let kind = match v.view() {
-        Value::Attrs(_) => {
-            let mut out = Vec::new();
-            let mut ctx = Vec::new();
-            print::print_json(ev, v, &mut out, &mut ctx, true, pos)?;
-            return Ok(String::from_utf8(out).expect("print_json writes utf-8"));
-        }
-        Value::Null => "null",
-        Value::List(_) => "array",
-        Value::String(_) => "string",
-        Value::Bool(_) => "boolean",
-        _ => "number",
-    };
-    bail!(
-        ErrorKind::Eval,
-        Pos::NONE,
-        "cannot process __json attribute: [json.exception.type_error.302] type must be object, but is {kind}"
-    )
 }
 
 struct Parser<'a> {
@@ -81,20 +48,10 @@ struct Parser<'a> {
     ev: &'a mut Evaluator,
     depth: u32,
     pos: Pos,
-    /// Parsing a `__json` derivation attribute, whose errors carry
-    /// `StructuredAttrs::parse`'s wrapper instead of `fromJSON`'s trace.
-    attr: bool,
 }
 
 impl Parser<'_> {
     fn fail<T>(&self, msg: String) -> EvalResult<T> {
-        if self.attr {
-            bail!(
-                ErrorKind::Eval,
-                Pos::NONE,
-                "cannot process __json attribute: {msg}"
-            );
-        }
         let mut e = Error::boxed(ErrorKind::Eval, msg, Pos::NONE);
         // primops.cc:prim_fromJSON traces only JSONParseError, not the
         // integer range or null byte errors
@@ -214,14 +171,14 @@ impl Parser<'_> {
         self.depth -= 1;
         // duplicate keys: the last value wins (insert_or_assign)
         entries.sort_by_key(|e| e.0);
-        let mut out: Vec<(Sym, Pos, Word)> = Vec::with_capacity(entries.len());
-        for e in entries {
-            match out.last_mut() {
-                Some(last) if last.0 == e.0 => *last = e,
-                _ => out.push(e),
+        entries.dedup_by(|later, earlier| {
+            if later.0 != earlier.0 {
+                return false;
             }
-        }
-        Ok(self.ev.arena.mk_attrs_sorted(&out))
+            *earlier = *later;
+            true
+        });
+        Ok(self.ev.arena.mk_attrs_sorted(&entries))
     }
 
     fn array(&mut self) -> EvalResult<Word> {
@@ -252,24 +209,6 @@ impl Parser<'_> {
         Ok(self.ev.mk_list(&items))
     }
 
-    fn hex4(&mut self) -> EvalResult<u32> {
-        let mut v = 0u32;
-        for _ in 0..4 {
-            let Some(c) = self.peek() else {
-                return self.err("syntax error while parsing value - invalid string: '\\u' must be followed by 4 hex digits");
-            };
-            let d = match c {
-                b'0'..=b'9' => c - b'0',
-                b'a'..=b'f' => c - b'a' + 10,
-                b'A'..=b'F' => c - b'A' + 10,
-                _ => return self.err("syntax error while parsing value - invalid string: '\\u' must be followed by 4 hex digits"),
-            };
-            v = v * 16 + d as u32;
-            self.i += 1;
-        }
-        Ok(v)
-    }
-
     fn string(&mut self) -> EvalResult<Vec<u8>> {
         self.i += 1;
         let mut out: Vec<u8> = Vec::new();
@@ -297,23 +236,14 @@ impl Parser<'_> {
                         b'r' => out.push(b'\r'),
                         b't' => out.push(b'\t'),
                         b'u' => {
-                            let mut cp = self.hex4()?;
-                            if (0xD800..0xDC00).contains(&cp) {
-                                if !self.s[self.i..].starts_with(b"\\u") {
-                                    return self.err("syntax error while parsing value - invalid string: surrogate must be followed by a low surrogate");
-                                }
-                                self.i += 2;
-                                let lo = self.hex4()?;
-                                if !(0xDC00..0xE000).contains(&lo) {
-                                    return self.err("syntax error while parsing value - invalid string: surrogate must be followed by a low surrogate");
-                                }
-                                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                            } else if (0xDC00..0xE000).contains(&cp) {
-                                return self.err("syntax error while parsing value - invalid string: low surrogate must follow a high surrogate");
-                            }
-                            let ch = char::from_u32(cp).expect("valid scalar");
-                            let mut buf = [0u8; 4];
-                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                            let ch = match unicode_escape(self.s, &mut self.i,
+                                "surrogate must be followed by a low surrogate",
+                                "low surrogate must follow a high surrogate",
+                            ) {
+                                Ok(ch) => ch,
+                                Err(reason) => return self.fail(escape_error(self.s, self.i, reason)),
+                            };
+                            out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
                         }
                         _ => return self.err("syntax error while parsing value - invalid string: forbidden character after backslash"),
                     }

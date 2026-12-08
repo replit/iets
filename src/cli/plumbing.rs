@@ -10,8 +10,10 @@ use crate::api::fetch::{drv_hash, url_hash};
 use crate::api::installable::{self, Prefixes, Want, drv_roots};
 use crate::api::render::{Fetched, Missing, Outcomes, Report};
 use crate::api::{self, build as apibuild};
+use crate::argv;
 use crate::build::Target;
 use crate::build::render::Style;
+use crate::cli::build::source_override;
 use crate::cli::help::{self, arg_error, each_arg};
 use crate::cli::{self, EvalArgs, Input, evaluate, parse_eval_args, render, report, run_for};
 use crate::error::{self, Error as CrateError};
@@ -25,7 +27,8 @@ use crate::remote::worker::{self, Transport};
 use crate::runtime::Word;
 use crate::store::drv;
 use crate::store::hash::HashAlgo;
-use crate::store::path::StorePath;
+use crate::store::path::{StorePath, store_dir};
+use crate::sys::OsStrExt;
 
 pub const HELP: &str = "\
 usage: iets plumbing OP [FLAGS] ...
@@ -245,9 +248,11 @@ fn run(ev: &mut Evaluator, a: EvalArgs, o: Opts) -> Result<(), Box<Error>> {
                 installable::get_drvs_at(ev, v, args, &mut rs, &mut seen, &start)?;
                 for r in rs {
                     // the walk records the path it reached each derivation by
-                    let at = (ev.drv.drvs.get(&r.drv))
-                        .and_then(|i| i.attr)
-                        .or_else(|| attr.clone());
+                    let at = {
+                        let drvs = ev.drv.drvs.lock();
+                        drvs.get(&r.drv).and_then(|i| i.attr.clone())
+                    }
+                    .or_else(|| attr.clone());
                     roots.push(root_json(&r.drv, Some(r.output), at));
                 }
             }
@@ -262,7 +267,12 @@ fn run(ev: &mut Evaluator, a: EvalArgs, o: Opts) -> Result<(), Box<Error>> {
     let mut v = serde_json::json!({ "attrPaths": paths, "roots": roots });
     if let Some(dir) = dump {
         // an op downstream reads the closure from there instead of /nix/store
-        v["drvDir"] = dir.into();
+        if let Some(path) = argv::os(&dir).to_str() {
+            v["drvDir"] = path.into();
+        } else {
+            v["drvDir"] = dir.into();
+            v["drvDirEncoded"] = true.into();
+        }
     }
     render::bytes(&render::json(&v, false));
     Ok(())
@@ -282,29 +292,20 @@ struct Roots {
 /// `roots` of a `resolve` or the `drvs` of a `plan`, and its `drvDir` when it
 /// has one. No output name means every output, as `!*` does in the worker
 /// protocol.
-fn roots(args: &[String], stdin: bool, drvs: Option<PathBuf>) -> Roots {
+fn roots(args: &[String], stdin: bool, drvs: Option<PathBuf>, wanted: &[String]) -> Roots {
     let mut drv_dir = drvs;
-    let mut out: Vec<Target> = Vec::new();
-    let mut at: HashMap<StorePath, usize> = HashMap::new();
+    let mut found = Vec::new();
     let mut add = |drv: &str, output: Option<&str>| {
         let drv = StorePath::parse(drv)
             .unwrap_or_else(|e| arg_error(format!("'{drv}' is not a store path: {}", e.0)));
-        let wanted: Vec<String> = (output.into_iter())
-            .flat_map(|o| o.split(',').filter(|o| !o.is_empty()).map(String::from))
-            .collect();
-        match at.get(&drv).map(|&i| &mut out[i]) {
-            Some(t) => {
-                for o in wanted {
-                    if !t.outputs.contains(&o) {
-                        t.outputs.push(o);
-                    }
-                }
-            }
-            None => {
-                let name = drv.name().to_string();
-                at.insert(drv.clone(), out.len());
-                out.push(Target::new(&name, drv, wanted));
-            }
+        let names = output
+            .unwrap_or_default()
+            .split(',')
+            .filter(|s| !s.is_empty());
+        let start = found.len();
+        found.extend(names.map(|name| (drv.clone(), Some(name.to_owned()))));
+        if found.len() == start {
+            found.push((drv, None));
         }
     };
     if stdin {
@@ -317,7 +318,13 @@ fn roots(args: &[String], stdin: bool, drvs: Option<PathBuf>) -> Roots {
         if let Some(d) = v.get("drvDir").and_then(serde_json::Value::as_str)
             && drv_dir.is_none()
         {
-            drv_dir = Some(d.into());
+            drv_dir = Some(
+                if v.get("drvDirEncoded").and_then(serde_json::Value::as_bool) == Some(true) {
+                    argv::os(d).into()
+                } else {
+                    d.into()
+                },
+            );
         }
         if let Some(rs) = v.get("roots").and_then(|r| r.as_array()) {
             for r in rs {
@@ -338,17 +345,28 @@ fn roots(args: &[String], stdin: bool, drvs: Option<PathBuf>) -> Roots {
         }
     }
     for a in args {
-        let (drv, output) = match a.split_once('!') {
-            Some((d, o)) => (d, Some(o)),
-            None => (a.as_str(), None),
-        };
-        add(drv, output);
+        let tail = a
+            .strip_prefix(store_dir())
+            .filter(|p| p.starts_with('/'))
+            .unwrap_or(a);
+        if let Some((_, output)) = tail.split_once('!') {
+            add(&a[..a.len() - output.len() - 1], Some(output));
+        } else {
+            add(a, None);
+        }
     }
-    if out.is_empty() {
+    if found.is_empty() {
         arg_error("nothing to do: give DRV... or --roots -")
     }
     Roots {
-        targets: out,
+        targets: apibuild::root_outputs(&found, wanted)
+            .into_iter()
+            .map(|(drv, outputs)| Target {
+                attr: drv.name().to_owned(),
+                drv,
+                outputs,
+            })
+            .collect(),
         drv_dir,
     }
 }
@@ -389,7 +407,7 @@ fn split_flags(
             }
             stdin = true;
         } else if s == "--drvs" {
-            drvs = Some(next().into());
+            drvs = Some(argv::os(&next()).into());
         } else if !f(s, next) {
             if s.starts_with('-') {
                 help::unknown_flag(s)
@@ -402,7 +420,7 @@ fn split_flags(
 
 fn op_plan(argv: &[String]) -> i32 {
     let (args, stdin, drvs) = split_flags(argv, |_, _| false);
-    let r = roots(&args, stdin, drvs);
+    let r = roots(&args, stdin, drvs, &[]);
     let plan = match plan_of(&r) {
         Ok(p) => p,
         Err(e) => return e.report(),
@@ -434,7 +452,7 @@ fn op_missing(argv: &[String]) -> i32 {
         }
         _ => false,
     });
-    let r = roots(&args, stdin, drvs);
+    let r = roots(&args, stdin, drvs, &[]);
     match missing(&r, url.as_deref(), status) {
         Ok(v) => {
             render::bytes(&render::json(&v, false));
@@ -534,11 +552,11 @@ fn op_build(argv: &[String]) -> i32 {
             true
         }
         "--fetch-to" => {
-            o.fetch_to = Some(next().into());
+            o.fetch_to = Some(argv::os(&next()).into());
             true
         }
         "--gc-root" => {
-            o.gc_root = Some(next().into());
+            o.gc_root = Some(argv::os(&next()).into());
             true
         }
         "--no-build" => {
@@ -546,23 +564,12 @@ fn op_build(argv: &[String]) -> i32 {
             true
         }
         "--source" => {
-            let spec = next();
-            let Some((store, local)) = spec.split_once('=') else {
-                arg_error(format!("--source wants STOREPATH=LOCAL, got '{spec}'"))
-            };
-            o.sources.insert(store.to_string(), local.into());
+            source_override(&mut o.sources, &next());
             true
         }
         _ => false,
     });
-    let mut r = roots(&args, stdin, drvs);
-    for t in &mut r.targets {
-        for name in &o.outputs {
-            if !t.outputs.contains(name) {
-                t.outputs.push(name.clone());
-            }
-        }
-    }
+    let r = roots(&args, stdin, drvs, &o.outputs);
     match build(&o, r) {
         Ok(code) => code,
         Err(e) => e.report(),
@@ -592,14 +599,13 @@ fn build(o: &BuildOpts, r: Roots) -> error::Result<i32> {
     if let Some(dir) = &o.gc_root {
         // the links go on the local daemon whatever the builder is, which is
         // what brings the outputs back here (docs/reference/classic.md)
-        let links: Vec<(String, Option<String>)> = (outcomes.iter())
+        let links: Vec<_> = (outcomes.iter())
             .flat_map(|c| c.outputs.values())
             .map(|p| {
                 let link = dir.join(
                     StorePath::parse(p).map_or_else(|_| p.clone(), |sp| sp.base_name().to_string()),
                 );
-                let link = link.to_string_lossy().into_owned();
-                roots.push(link.clone());
+                roots.push(argv::encode_bytes(link.as_os_str().as_bytes()));
                 (p.clone(), Some(link))
             })
             .collect();

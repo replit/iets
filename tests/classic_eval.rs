@@ -58,7 +58,6 @@ in [
 ]
 "#,
     );
-    // nlohmann writes a structuredAttrs float in its own shortest form
     w(
         "floats.nix",
         r#"derivation {
@@ -73,6 +72,7 @@ in [
   e = 2.5;
   f = 1.0;
   g = [ 0.0001 { h = 1.0e20; } ];
+  midpoint = 1.0e23;
 }
 "#,
     );
@@ -202,9 +202,10 @@ fn nix_instantiate() {
         let i = format!("nixpkgs={np}");
         for (label, attrs) in [
             ("hello", &["-A", "hello"][..]),
-            ("glibc, multi-output", &["-A", "glibc"]),
-            ("glibc.dev, an output suffix", &["-A", "glibc.dev"]),
-            ("two -A in one run", &["-A", "hello", "-A", "glibc.dev"]),
+            // zlib, because glibc is no package on macOS
+            ("zlib, multi-output", &["-A", "zlib"]),
+            ("zlib.dev, an output suffix", &["-A", "zlib.dev"]),
+            ("two -A in one run", &["-A", "hello", "-A", "zlib.dev"]),
             // one getDerivations per attribute path: printed twice
             (
                 "two -A that name one derivation",
@@ -232,10 +233,23 @@ fn nix_instantiate() {
     let outpath = format!("({{ outPath = {rawp}; }}).outPath");
     let evals: &[(&str, &[&str])] = &[
         (
+            "non-string derivation tag",
+            &["-E", "{ a = { type = 1; }; }"],
+        ),
+        (
             "--eval --strict --json",
             &["--eval", "--strict", "--json", "-E", "{ a = 1; }"],
         ),
         ("--eval", &["--eval", "-E", "{ a = 1; b = [ 1 2 ]; }"]),
+        (
+            "--eval --json of a demanded alias",
+            &[
+                "--eval",
+                "--json",
+                "-E",
+                "let x = builtins.length []; in builtins.seq x [x]",
+            ],
+        ),
         ("--eval --raw", &["--eval", "--raw", "-E", "\"x\" + \"y\""]),
         // a path value is copied to the store first
         ("--eval --raw a path", &["--eval", "--raw", "-E", rawp]),
@@ -378,7 +392,11 @@ in { a = d "classic-e2e-two-a"; b = d "classic-e2e-two-b"; }
     }
     // a name that is not UTF-8 reaches the evaluator and the fallback intact
     let ff = s.dir().join(OsStr::from_bytes(b"\xff.nix"));
-    fs::write(&ff, "{ a = 1; }\n").unwrap();
+    if let Err(e) = fs::write(&ff, "{ a = 1; }\n") {
+        // A UTF-8-only filesystem cannot create this fixture.
+        assert_eq!(e.raw_os_error(), Some(libc::EILSEQ), "{e}");
+        return;
+    }
     let real = f
         .real("nix-instantiate")
         .arg("--eval")
@@ -414,11 +432,75 @@ in { a = d "classic-e2e-two-a"; b = d "classic-e2e-two-b"; }
 }
 
 #[test]
+fn writable_eval_registers_the_printed_store_paths() {
+    let s = store!();
+    let f = Farm::new(&s);
+    let fixture = s.write(
+        "writable.nix",
+        r#"let
+  leaf = builtins.toFile "writable-leaf" "source";
+  drv = name: (derivation { inherit name leaf; system = "@SYSTEM@"; builder = "@SHELL@"; }).drvPath;
+in {
+  text = builtins.toFile "writable-text" (builtins.unsafeDiscardOutputDependency (drv "writable-drv"));
+  first = drv "writable-first";
+  last = throw "later evaluation failed";
+}
+"#,
+    );
+    let eval = |attrs: &[&str]| {
+        f.ours("nix-instantiate")
+            .env("IETS_NIX_FALLBACK", "never")
+            .args(["--eval", "--read-write-mode", "--strict", "--json"])
+            .arg(&fixture)
+            .args(attrs)
+            .output()
+            .unwrap()
+    };
+    let references = |path: &str| {
+        stdout(&e2e::ok(s.nix("nix-store").args([
+            "--query",
+            "--references",
+            path,
+        ])))
+    };
+
+    let out = eval(&["-A", "text"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text: String = serde_json::from_slice(&out.stdout).unwrap();
+    let drv = references(&text);
+    let leaf = references(&drv);
+    assert!(drv.ends_with("-writable-drv.drv"), "{drv}");
+    assert!(leaf.ends_with("-writable-leaf"), "{leaf}");
+    e2e::ok(
+        s.nix("nix-store")
+            .args(["--check-validity", &text, &drv, &leaf]),
+    );
+
+    let out = eval(&["-A", "first", "-A", "last"]);
+    assert!(
+        !out.status.success() && stderr(&out).contains("later evaluation failed"),
+        "{}",
+        stderr(&out)
+    );
+    let first: String = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(first.ends_with("-writable-first.drv"), "{first}");
+    e2e::ok(s.nix("nix-store").args(["--check-validity", &first]));
+}
+
+#[test]
 fn nix_eval_of_a_flake() {
     let s = store!();
     let f = Farm::new(&s);
     let mut c = Checks::default();
-    let r = flake(&s, "flake");
+    let r = flake(&s, "storehouse");
+    let sibling = format!("{}#x", s.dir().join("storehouse").display());
+    let b = f.both("nix", &["eval", "--raw", &sibling]);
+    c.same("absolute flake beside the store", &b);
+    c.check(
+        "sibling of the store is resolved by iets",
+        !stderr(&b.ours).contains("falling back") && stdout(&b.ours) == "hello",
+        show(&b),
+    );
     for (label, a) in [
         ("--json .#x", vec!["--json", "#x"]),
         ("--raw .#x", vec!["--raw", "#x"]),
@@ -511,6 +593,7 @@ fn nix_eval_of_a_flake() {
     );
     for (label, e) in [
         ("a nested error", "{ a = throw \"boom\"; b = 1; }"),
+        ("a non-string derivation tag", "{ type = 1; }"),
         (
             "repeated and empty values",
             "let a = { x = 1; }; in [ a a {} {} [] ]",
@@ -937,8 +1020,8 @@ fn auto_call_a_function_file() {
             );
         }
     }
-    // a required formal nobody supplied: the same first error line
-    let na = s.write("needs-arg.nix", "{ a, b ? 2 }: { sum = a + b; }");
+    // A missing automatic argument is reported at the required formal.
+    let na = s.write("needs-arg.nix", "{ b ? 2,\n  a,\n}: { sum = a + b; }");
     let na = na.to_str().unwrap();
     let outs = [
         f.real("nix")
@@ -959,6 +1042,11 @@ fn auto_call_a_function_file() {
             && lines.iter().all(|l| *l == lines[0]),
         format!("{lines:?}"),
     );
+    let location = format!("{na}:2:3");
+    for out in outs {
+        let message = stderr(&out);
+        assert!(message.contains(&location), "{message}");
+    }
 }
 
 const PKGS: &str = r#"let
@@ -1002,6 +1090,8 @@ fn nix_search() {
     let mut c = Checks::default();
     let pkgs = s.write("pkgs-search.nix", PKGS);
     let pkgs = pkgs.to_str().unwrap();
+    let dot = f.both("nix", &["search", "-f", pkgs, ".", "^", "--json"]);
+    c.same("nix search at the file root", &dot);
     for (label, a) in [
         ("every package", &["^"][..]),
         ("--json", &["^", "--json"]),
@@ -1337,7 +1427,7 @@ fn ignored_flags_and_settings() {
         stdout(&ns) == "1"
             && r.len() == 1
             && r[0]["raw_msg"].as_str().unwrap_or("").starts_with(
-                "setting 'sandbox' is ignored: iets's own commands send a daemon no settings",
+                "setting 'sandbox' is ignored: this command sends a daemon no settings; classic mode does",
             ),
         stderr(&ns),
     );
@@ -1345,7 +1435,10 @@ fn ignored_flags_and_settings() {
 
 #[test]
 fn nix_derivation_show() {
-    let s = store!();
+    let s = store!((
+        "extra-experimental-features",
+        "ca-derivations dynamic-derivations",
+    ));
     let f = Farm::new(&s);
     let mut c = Checks::default();
     let d = drvs(&s);
@@ -1393,6 +1486,12 @@ in {
         format!("{d}/multi.nix"),
         format!("{d}/floats.nix"),
     );
+    let dynamic = format!("{d}/dyndrv.nix");
+    let nested = f.both_with("nix", &["derivation", "show", "-f", &dynamic], |cmd| {
+        cmd.env("IETS_NIX_FALLBACK", "never");
+    });
+    assert!(nested.real.status.success(), "{}", show(&nested));
+    c.same("derivation show nested dynamic inputs", &nested);
     let pkg = format!("{r}#pkg");
     let mut cases: Vec<(&str, Vec<&str>)> = vec![
         ("a custom drv", vec!["-f", &def]),

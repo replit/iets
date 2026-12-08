@@ -44,6 +44,33 @@ impl Root {
     }
 }
 
+/// Wanted outputs per derivation in first-seen order. Each root adds its context
+/// output to the command-line selections. With no flags a bare root wants all
+/// outputs, including when another root names one output of the same drv.
+pub fn root_outputs(
+    roots: &[(StorePath, Option<String>)],
+    wanted: &[String],
+) -> Vec<(StorePath, Vec<String>)> {
+    let mut indices = HashMap::new();
+    let mut targets = Vec::new();
+    for (drv, output) in roots {
+        let (i, all) = indices.entry(drv).or_insert_with(|| {
+            targets.push((drv.clone(), wanted.to_vec()));
+            (targets.len() - 1, false)
+        });
+        let outputs = &mut targets[*i].1;
+        if let Some(output) = output {
+            if !*all && !outputs.contains(output) {
+                outputs.push(output.clone());
+            }
+        } else if wanted.is_empty() {
+            outputs.clear();
+            *all = true;
+        }
+    }
+    targets
+}
+
 /// The Nix settings the native commands read: they take no `--option`, and an
 /// unreadable nix.conf leaves the defaults.
 pub fn config() -> Config {
@@ -79,6 +106,46 @@ pub fn plan(ev: &Evaluator, roots: &[StorePath]) -> Result<Plan> {
     )
 }
 
+/// Registers evaluated objects in the local store, where existing references are valid.
+pub(crate) fn register(ev: &Evaluator, transport: &Transport, options: &Options) -> Result<()> {
+    let (roots, plan) = {
+        let drvs = ev.drv.drvs.lock();
+        let sources = ev.known.origins();
+        let fetched = ev.known.all_fetched();
+        let plan = Plan {
+            sources: sources.keys().chain(fetched.keys()).cloned().collect(),
+            origins: sources,
+            drvs: drvs
+                .iter()
+                .filter_map(|(path, info)| {
+                    Some(plan::Object::drv(
+                        path.clone(),
+                        info.aterm.clone()?,
+                        info.references.clone(),
+                    ))
+                })
+                .collect(),
+            fetched,
+            ..Plan::default()
+        };
+        let roots: Vec<_> = plan
+            .sources
+            .iter()
+            .chain(plan.drvs.iter().map(plan::Object::store_path))
+            .cloned()
+            .collect();
+        if roots.is_empty() {
+            return Ok(());
+        }
+        (roots, plan)
+    };
+    let style = Style {
+        quiet: true,
+        ..Style::detect()
+    };
+    Dispatch::open(transport, options, plan, Provenance::off(), style)?.upload_only(&roots)
+}
+
 /// [`plan()`] over a derivation table the caller holds: a cache hit, a rewritten
 /// fixed-output derivation, or nothing at all, in which case every input drv
 /// is read from `/nix/store`.
@@ -98,6 +165,7 @@ pub fn drv_info(path: &StorePath, text: Vec<u8>) -> Result<DrvInfo> {
         aterm: Some(Arc::new(text)),
         pos: None,
         attr: None,
+        source: None,
     })
 }
 

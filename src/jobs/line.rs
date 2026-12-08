@@ -3,6 +3,10 @@
 //! a line survives a round trip through a worker pipe unchanged.
 
 use std::collections::BTreeMap;
+use std::str;
+
+use serde_core::Deserialize;
+use serde_core::de::IgnoredAny;
 
 use crate::error::{Error, Result};
 use crate::store::path::StorePath;
@@ -53,7 +57,7 @@ pub fn json_str_list(items: impl Iterator<Item = impl AsRef<str>>) -> Vec<u8> {
         if i > 0 {
             out.push(b',');
         }
-        out.extend(json_str(s.as_ref()));
+        serde_json::to_writer(&mut out, s.as_ref()).expect("string to JSON");
     }
     out.push(b']');
     out
@@ -143,7 +147,10 @@ impl Line {
     /// Parses a line a worker printed. A line with `drvPath` is a job, one
     /// with `error` and no `drvPath` is an error.
     pub fn parse(bytes: &[u8]) -> Result<Line> {
-        let fields = split_object(bytes)?;
+        Self::from_fields(split_object(bytes)?)
+    }
+
+    pub(super) fn from_fields(fields: Vec<(String, &[u8])>) -> Result<Line> {
         let mut map: BTreeMap<String, &[u8]> = fields.into_iter().collect();
         let take_str = |map: &mut BTreeMap<String, &[u8]>, k: &str| -> Result<String> {
             let raw = map
@@ -218,7 +225,7 @@ fn render_fields(fields: &[(&str, Vec<u8>)]) -> Vec<u8> {
             out.push(b',');
         }
         first = false;
-        out.extend(json_str(k));
+        serde_json::to_writer(&mut out, k).expect("string to JSON");
         out.push(b':');
         out.extend_from_slice(v);
     }
@@ -233,93 +240,60 @@ fn skip_ws(s: &[u8], mut i: usize) -> usize {
     i
 }
 
-/// `i` is at the opening quote; returns the index after the closing one.
-fn scan_string(s: &[u8], i: usize) -> Result<usize> {
-    let mut j = i + 1;
-    while j < s.len() {
-        match s[j] {
-            b'\\' => j += 2,
-            b'"' => return Ok(j + 1),
-            _ => j += 1,
-        }
-    }
-    Err(Error::Protocol("unterminated string".into()))
-}
-
-fn scan_value(s: &[u8], i: usize) -> Result<usize> {
-    match s.get(i) {
-        None => Err(Error::Protocol("missing value".into())),
-        Some(b'"') => scan_string(s, i),
-        Some(b'{') | Some(b'[') => {
-            let mut depth = 0usize;
-            let mut j = i;
-            while j < s.len() {
-                match s[j] {
-                    b'"' => j = scan_string(s, j)?,
-                    b'{' | b'[' => {
-                        depth += 1;
-                        j += 1;
-                    }
-                    b'}' | b']' => {
-                        depth -= 1;
-                        j += 1;
-                        if depth == 0 {
-                            return Ok(j);
-                        }
-                    }
-                    _ => j += 1,
-                }
-            }
-            Err(Error::Protocol("unterminated object".into()))
-        }
-        Some(_) => {
-            let mut j = i;
-            while j < s.len() && !matches!(s[j], b',' | b'}' | b']' | b' ' | b'\n' | b'\t' | b'\r')
-            {
-                j += 1;
-            }
-            Ok(j)
-        }
-    }
+fn parse_field<'a, T: Deserialize<'a>>(s: &'a str) -> Result<(T, usize)> {
+    let mut stream = serde_json::Deserializer::from_str(s).into_iter();
+    let value = stream
+        .next()
+        .ok_or_else(|| Error::Protocol("missing JSON value".into()))?
+        .map_err(|e| Error::Protocol(e.to_string()))?;
+    Ok((value, stream.byte_offset()))
 }
 
 /// The top-level keys of a JSON object and the raw text of their values.
 pub fn split_object(s: &[u8]) -> Result<Vec<(String, &[u8])>> {
+    let text = str::from_utf8(s).map_err(|e| Error::Protocol(e.to_string()))?;
     let mut i = skip_ws(s, 0);
     if s.get(i) != Some(&b'{') {
         return Err(Error::Protocol("expected '{'".into()));
     }
     i = skip_ws(s, i + 1);
     let mut out = Vec::new();
-    if s.get(i) == Some(&b'}') {
-        return Ok(out);
-    }
-    loop {
-        if s.get(i) != Some(&b'"') {
-            return Err(Error::Protocol("expected a key".into()));
-        }
-        let end = scan_string(s, i)?;
-        let key: String =
-            serde_json::from_slice(&s[i..end]).map_err(|e| Error::Protocol(e.to_string()))?;
-        i = skip_ws(s, end);
-        if s.get(i) != Some(&b':') {
-            return Err(Error::Protocol("expected ':'".into()));
-        }
-        i = skip_ws(s, i + 1);
-        let end = scan_value(s, i)?;
-        out.push((key, &s[i..end]));
-        i = skip_ws(s, end);
-        match s.get(i) {
-            Some(b',') => i = skip_ws(s, i + 1),
-            Some(b'}') => return Ok(out),
-            _ => return Err(Error::Protocol("expected ',' or '}'".into())),
+    if s.get(i) != Some(&b'}') {
+        loop {
+            if s.get(i) != Some(&b'"') {
+                return Err(Error::Protocol("expected a key".into()));
+            }
+            let (key, len) = parse_field::<String>(&text[i..])?;
+            i = skip_ws(s, i + len);
+            if s.get(i) != Some(&b':') {
+                return Err(Error::Protocol("expected ':'".into()));
+            }
+            i = skip_ws(s, i + 1);
+            let (_, len) = parse_field::<IgnoredAny>(&text[i..])?;
+            let end = i + len;
+            out.push((key, &s[i..end]));
+            i = skip_ws(s, end);
+            match s.get(i) {
+                Some(b',') => i = skip_ws(s, i + 1),
+                Some(b'}') => break,
+                _ => return Err(Error::Protocol("expected ',' or '}'".into())),
+            }
         }
     }
+    if skip_ws(s, i + 1) != s.len() {
+        return Err(Error::Protocol("trailing data after object".into()));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_objects_must_consume_the_line() {
+        assert!(split_object(br#"{"attrs":[]} trailing"#).is_err());
+    }
 
     #[test]
     fn split_and_round_trip() {

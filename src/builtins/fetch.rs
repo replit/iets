@@ -6,9 +6,9 @@
 
 use std::path::Path;
 
-use crate::builtins::{paths, store_hooks};
+use crate::builtins::{fetch_git, paths, store_hooks};
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
-use crate::flake::flakeref;
+use crate::flake::{self, flakeref};
 use crate::lint::purity::{self, tree_level};
 use crate::lint::{Level, LintId};
 use crate::runtime::{AttrsObj, Ctx, Taint, Value, Word};
@@ -17,24 +17,41 @@ use crate::source::{
     parse_nar_hash, scm, str_attr, to_url,
 };
 use crate::store::hash::{Hash, HashAlgo};
-use crate::store::path::{IngestionMethod, check_name};
+use crate::store::path::{IngestionMethod, check_name, split_store_path};
 use crate::syntax::symbol::Sym;
 use crate::{print, provenance, sys, treestore};
+
+/// The input a URL argument of `fetchTree` names (fetchers.cc:Input::fromURL).
+fn url_attrs(ev: &mut Evaluator, w: Word, pos: Pos) -> EvalResult<Attrs> {
+    let what = "while evaluating the first argument passed to the fetcher";
+    let url = String::from_utf8_lossy(ev.force_string_no_ctx(w, pos, what)?).into_owned();
+    match flakeref::parse(&url) {
+        Ok(p) if url.contains(':') => Ok(p.input),
+        Ok(_) => bail!(ErrorKind::Eval, pos, "'{url}' doesn't have a scheme"),
+        Err(e) => Err(flake::eval_error(e, pos)),
+    }
+}
 
 /// The attrs `fetchTree` accepts: strings and paths, booleans, non-negative
 /// integers (fetchTree.cc).
 fn collect_attrs(ev: &mut Evaluator, w: Word, pos: Pos) -> EvalResult<Attrs> {
     let w = ev.force(w)?;
     let Some(a) = w.as_attrs() else {
+        return url_attrs(ev, w, pos);
+    };
+    let Some(ty) = a.get(ev.s.type_) else {
         bail!(
-            ErrorKind::Unsupported,
+            ErrorKind::Eval,
             pos,
-            "'fetchTree' with a URL argument is not supported; pass the locked attribute set"
+            "argument 'type' is missing in call to 'fetchTree'"
         );
     };
+    ev.force_string_no_ctx(
+        ty.cell.get(),
+        ty.pos,
+        "while evaluating the `type` argument passed to 'fetchTree'",
+    )?;
     let out = input_attrs(ev, a, "fetchTree", pos)?;
-    // fetchTree.cc:158 (`allowNameArgument` is false for fetchTree), before the
-    // attrs reach `Input::fromAttrs`, which is where the missing `type` is seen
     if out.contains_key("name") {
         bail!(
             ErrorKind::Eval,
@@ -51,13 +68,6 @@ fn collect_attrs(ev: &mut Evaluator, w: Word, pos: Pos) -> EvalResult<Attrs> {
             pos,
             "input attribute 'narHash' is not a string {}",
             attrs_to_json(&out)
-        );
-    }
-    if !out.contains_key("type") {
-        bail!(
-            ErrorKind::Eval,
-            pos,
-            "argument 'type' is missing in call to 'fetchTree'"
         );
     }
     Ok(out)
@@ -108,14 +118,14 @@ pub(super) fn input_attrs(
 }
 
 /// fetchTree.cc:fetchTree: a pure evaluation refuses an input that is not
-/// locked (a `narHash` for `path` and `tarball`, a `rev` for the rest). The
+/// locked (a `narHash` for `path`, `tarball` and `file`, a `rev` for the rest). The
 /// message names the input the way `Input::to_string` does
 /// (`flakeref::attrs_to_string`); for `git` (fetchTree adds `?shallow=1`) and
 /// what iets cannot show, it is unsupported and classic mode falls back.
 fn check_locked(attrs: &Attrs, pos: Pos) -> EvalResult<()> {
     let ty = str_attr(attrs, "type").unwrap_or("");
     let locked = match ty {
-        "path" | "tarball" => attrs.contains_key("narHash"),
+        "path" | "tarball" | "file" => attrs.contains_key("narHash"),
         _ => attrs.contains_key("rev"),
     };
     if locked {
@@ -124,7 +134,9 @@ fn check_locked(attrs: &Attrs, pos: Pos) -> EvalResult<()> {
     // fetchTree.cc only warns on a `narHash`
     let shown = match ty {
         _ if attrs.contains_key("narHash") => None,
-        "path" | "tarball" | "github" | "gitlab" => flakeref::attrs_to_string(attrs.clone()).ok(),
+        "path" | "tarball" | "file" | "github" | "gitlab" | "sourcehut" => {
+            flakeref::attrs_to_string(attrs.clone()).ok()
+        }
         _ => None,
     };
     match shown {
@@ -156,18 +168,36 @@ pub(crate) fn path_nar_hash(
     expect: Option<&Hash>,
     pos: Pos,
 ) -> EvalResult<Result<(Hash, i64), Hash>> {
-    // a pure evaluation copies a local tree only from where it may read
-    let (path, _) = store_hooks::local_source(ev, path.as_bytes(), pos)?;
-    let path = &String::from_utf8_lossy(&path).into_owned()[..];
-    Ok(match store_hooks::locate(ev, path.as_bytes()) {
-        None => source::path_tree(ev, &sys::path_from_internal(path.as_bytes()), expect, pos)?,
-        // a store tree's mtimes are all 1, so that is its lastModified
+    // The store path a tree with the expected hash has is addressed by its
+    // content, like a locked remote input. Any other local tree is a read.
+    let locked = expect.and_then(|e| {
+        let sp = treestore::store_path("source", e).ok()?;
+        let (base, rest) = split_store_path(path.as_bytes())?;
+        (rest.is_empty() && base == sp.base_name().as_bytes()).then_some((sp, *e))
+    });
+    let path = match locked {
+        Some(_) => path.as_bytes().to_vec(),
+        None => store_hooks::local_source(ev, path.as_bytes(), pos)?.0,
+    };
+    // path.cc:getAccessor takes such a path as it is and walks no tree, so
+    // its lastModified is 0. Any other store tree's mtimes are all 1.
+    let mtime = if locked.is_some() { 0 } else { 1 };
+    Ok(match store_hooks::locate(ev, &path) {
+        None => {
+            if let Some((sp, hash)) = locked
+                && source::valid_in_store(ev, &sp, IngestionMethod::Recursive, &hash)
+            {
+                ev.known.lock().entry(sp).or_default();
+                return Ok(Ok((hash, mtime)));
+            }
+            source::path_tree(ev, &sys::path_from_internal(&path), expect, pos)?
+        }
         Some(_) => {
             let sp = paths::add_path(
                 ev,
                 pos,
                 b"source",
-                path.as_bytes(),
+                &path,
                 None,
                 IngestionMethod::Recursive,
                 None,
@@ -177,7 +207,7 @@ pub(crate) fn path_nar_hash(
             let hash = nar.expect("add_path records a recursive copy").0;
             match expect {
                 Some(e) if *e != hash => Err(hash),
-                _ => Ok((hash, 1)),
+                _ => Ok((hash, mtime)),
             }
         }
     })
@@ -185,6 +215,7 @@ pub(crate) fn path_nar_hash(
 
 pub fn fetch_tree(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
     purity::unhashed_fetch(ev, "fetchTree", args[0], pos)?;
+    let from_url = ev.force(args[0])?.as_attrs().is_none();
     let mut attrs = collect_attrs(ev, args[0], pos)?;
     if ev.pure() {
         check_locked(&attrs, pos)?;
@@ -246,7 +277,8 @@ pub fn fetch_tree(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Wor
                 counter: None,
             }
         }
-        "github" | "gitlab" | "sourcehut" | "git" | "tarball" => {
+        "git" if !attrs.contains_key("narHash") => fetch_git::unhashed(ev, attrs, !from_url, pos)?,
+        "github" | "gitlab" | "sourcehut" | "git" | "tarball" | "file" => {
             source::tree(ev, &SourceRef::Locked(attrs), pos)?
         }
         other => bail!(
@@ -265,7 +297,8 @@ pub fn fetch_tree(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Wor
 
 /// fetchTree.cc:fetch for `builtins.fetchTarball`: with a `sha256` the store
 /// path is known before the download, so it is the same fetch as a locked
-/// `tarball` input. Without one it is not, and the call is unsupported.
+/// `tarball` input. Without one, an impure evaluation downloads the archive
+/// to learn the path.
 pub fn fetch_tarball_builtin(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
     purity::unhashed_fetch(ev, "fetchTarball", args[0], pos)?;
     let FetchArgs {
@@ -282,6 +315,10 @@ pub fn fetch_tarball_builtin(ev: &mut Evaluator, args: &[Word], pos: Pos) -> Eva
             pos,
             "in pure evaluation mode, 'fetchTarball' requires a 'sha256' argument"
         );
+    }
+    if sha256.is_none() {
+        let sp = source::fetch_tarball_unhashed(ev, &url, &name, pos)?;
+        return Ok(paths::store_path_string(ev, &sp));
     }
     let Some(hash) = sha256
         .filter(|h| !h.is_empty())
@@ -304,9 +341,7 @@ pub fn fetch_tarball_builtin(ev: &mut Evaluator, args: &[Word], pos: Pos) -> Eva
         ("narHash".into(), AttrVal::Str(hash.to_sri())),
     ]);
     source::ensure_readable(ev, &sp, &hash, &attrs, pos)?;
-    let full = ev.arena.alloc_bytes(sp.to_full_string().as_bytes());
-    let ctx = ev.arena.alloc_slice(&[Ctx::Opaque(full)]);
-    Ok(ev.arena.mk_string_static(full, ctx))
+    Ok(paths::store_path_string(ev, &sp))
 }
 
 /// What primops/fetchTree.cc:fetch reads from its argument: a URL string, or
@@ -364,9 +399,8 @@ fn fetch_args(ev: &mut Evaluator, arg: Word, who: &str, pos: Pos) -> EvalResult<
 }
 
 /// primops/fetchTree.cc:fetch for `builtins.fetchurl`: the file at the URL as
-/// a flat fixed output (`source::fetch_file`). The `sha256` is required in
-/// every mode, where Nix requires it only in pure evaluation. In impure
-/// evaluation its absence is unsupported, as for `fetchTarball`.
+/// a flat fixed output (`source::fetch_file`). Only a pure evaluation requires
+/// the `sha256`.
 pub fn fetchurl_builtin(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
     purity::unhashed_fetch(ev, "fetchurl", args[0], pos)?;
     let a = fetch_args(ev, args[0], "fetchurl", pos)?;
@@ -391,30 +425,22 @@ pub fn fetchurl_builtin(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResu
             e.0
         );
     }
-    let Some(sha256) = a.sha256 else {
-        let kind = if ev.pure() {
-            ErrorKind::Eval
-        } else {
-            ev.trace().mark_uncacheable();
-            ErrorKind::Unsupported
-        };
-        let fix = format!(
-            "run 'iets prefetch {}' and pass the hash as 'sha256'",
-            a.url
-        );
-        let mut e = Error::new(
-            kind,
-            format!("'fetchurl' requires a 'sha256' argument: {fix}"),
-            pos,
-        );
-        e.hint = Some(fix);
-        return Err(Box::new(e));
+    let expected = match a.sha256 {
+        Some(sha256) => Some(paths::parse_sha256_allow_empty(sha256.as_bytes(), pos)?),
+        None if ev.pure() => {
+            let fix = format!(
+                "run 'iets prefetch {}' and pass the hash as 'sha256'",
+                a.url
+            );
+            let msg = format!("'fetchurl' requires a 'sha256' argument: {fix}");
+            let mut e = Error::new(ErrorKind::Eval, msg, pos);
+            e.hint = Some(fix);
+            return Err(Box::new(e));
+        }
+        None => None,
     };
-    let expected = paths::parse_sha256_allow_empty(sha256.as_bytes(), pos)?;
     let sp = source::fetch_file(ev, &a.url, &name, expected, pos)?;
-    let full = ev.arena.alloc_bytes(sp.to_full_string().as_bytes());
-    let ctx = ev.arena.alloc_slice(&[Ctx::Opaque(full)]);
-    Ok(ev.arena.mk_string_static(full, ctx))
+    Ok(paths::store_path_string(ev, &sp))
 }
 
 /// util.cc:baseNameOf: the last component, past one trailing `/`.
@@ -471,9 +497,7 @@ pub fn emit_tree_attrs(
 ) -> EvalResult<Word> {
     let (sp, a) = (&tree.path, &tree.attrs);
     let mut entries: Vec<(Sym, Pos, Word)> = Vec::with_capacity(10);
-    let full = ev.arena.alloc_bytes(sp.to_full_string().as_bytes());
-    let ctx = ev.arena.alloc_slice(&[Ctx::Opaque(full)]);
-    let out_path = ev.arena.mk_string_static(full, ctx);
+    let out_path = paths::store_path_string(ev, sp);
     entries.push((ev.s.out_path, pos, out_path));
     let counted = source.filter(|s| tree_level(ev, LintId::RevCount, s) != Level::Off);
     let source = source.filter(|s| tree_level(ev, LintId::TreeMetaInDrv, s) != Level::Off);

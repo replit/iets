@@ -75,6 +75,9 @@ Flags:
   `--read-write-mode`, `--dry-run`.
 - `--show-trace`, `--no-gc-warning`, `--option`, `--store`,
   `-j`/`--max-jobs`, `--cores`, `-k`, `-K`, `-Q`, `--quiet`, `-v`.
+- Every setting as a flag: `--NAME VALUE`, `--extra-NAME VALUE` for a list,
+  `--NAME` and `--no-NAME` for a Boolean. It does what `--option` does.
+  `nix-build`, `nix-shell` and `nix` take these too.
 
 By default it evaluates, finds the derivations in the value, registers
 their closure with the daemon, and prints one root per line. A root is the
@@ -192,7 +195,7 @@ Flags: `--json`, `--raw`, `--expr E`, `-f`/`--file FILE`, `--impure`,
 `--extra-experimental-features`, `--accept-flake-config`, `--flake-registry`,
 `-L`/`--print-build-logs`.
 
-- `-L` has no effect: an evaluation that would build falls back.
+- `-L` has no effect: the log of an import's build is always shown.
 - A search path entry that is a URL (`flake:nixpkgs`, `channel:nixos-unstable`,
   `https://…`) is split as Nix splits it, and `<name>` falls back when it
   reaches that entry: iets fetches no search path entry.
@@ -384,6 +387,7 @@ local, and any other flag.
 
 #### What `nix` falls back on
 
+- `--file -` to read the expression from stdin;
 - `nix eval --apply`, `--write-to`, or more than one installable;
 - `nix build --rebuild`, `--dry-run` or `--json`;
 - `nix derivation show --stdin`;
@@ -446,25 +450,27 @@ A name falls back in these cases:
    work starts. A setting counts when it is a Nix client setting that iets
    has nothing for, with a value that is not Nix's default
    (`docs/reference/settings.md`, class 4). So does
-   `nix-instantiate --store` with a store other than the local daemon.
+   `nix-instantiate --store` with a store other than the local daemon,
+   or writable evaluation with a nonlocal configured store.
 2. **An evaluation that calls something iets does not support:**
    - `fetchMercurial`, and `fetchClosure` with `toPath`;
    - `fetchGit` of an SCP-like URL (`user@host:path`) without a `rev` in
      pure evaluation;
-   - `fetchTarball` and `fetchurl` without a `sha256`;
-   - `fetchTree` with a URL string, with an input type other than `path`,
-     `github`, `gitlab`, `sourcehut`, `git` or `tarball`, or without
-     a `narHash` for a type other than `path`, or, in pure evaluation,
+   - `fetchTree` with an input type other than `path`, `github`,
+     `gitlab`, `sourcehut`, `git` or `tarball`, without a `narHash` and
+     a `rev` for `github`, `gitlab` or `sourcehut`, or, in pure evaluation,
      without a `rev` for a type other than `path` and `tarball`;
-   - `getFlake` on anything but a local path, or in pure evaluation on a
-     reference with a `rev`, or with a `narHash` and more than `path:`.
-     `path:DIR?narHash=H` evaluates when the tree's NAR hash is `H`;
-   - a flake reference iets does not parse (`hg+…`, `sourcehut:`, an
-     IP-literal host; `docs/reference/divergences.md`);
+   - `getFlake` on anything but a local path, a `git` or local SCM
+     reference, a tarball URL, or a `github:` or `gitlab:` reference.
+     Pure evaluation needs a matching `narHash` for a path or a locked SCM revision,
+     and local SCM sources outside the native allow list also fall back.
+   - a flake reference iets does not parse (`hg+…`, an IP-literal host; `docs/reference/divergences.md`);
    - `getContext` on the output of a dynamic derivation;
-   - import from derivation: `import`, `scopedImport`, `readFile`,
+   - import from derivation (`import`, `scopedImport`, `readFile`,
      `readDir`, `pathExists`, `readFileType` or `hashFile` on a derivation
-     output that is not in the store;
+     output that is not in the store), where iets cannot build it:
+     read-only `nix-instantiate --eval`, an output path that is not known
+     before the build, or a builder that cannot be reached;
    - a second copy of a `toFile` text or `.drv`;
    - a read of a `.drv` this run made under `--no-tracing-cache`;
    - a flake that declares inputs and whose `flake.lock` is missing or
@@ -525,7 +531,7 @@ these:
 
 - `store = auto` is the daemon socket. The real Nix uses the local store
   directly when it can write to it.
-- `-Q`/`--no-build-output` drops the daemon's log lines. In Nix 2.34 it only
+- `-Q`/`--no-build-output` drops the daemon's log lines. In Nix 2.36 it only
   switches the log format to `raw`. `--quiet` does the same here. In Nix it
   lowers the log level by one.
 - A flag or setting that has no effect gives one warning on stderr, where
@@ -574,12 +580,13 @@ these:
   registry, and that needs a fetcher iets does not have. The builder of a
   derivation that `nix develop` accepts is a `bin/bash` in the store. In a
   nixpkgs dev shell it is the same store path Nix picks, so `SHELL` and the
-  `PATH` prefix come out the same. If there is no such file, iets takes
-  `bash` from `PATH` and leaves out the `PATH` prefix line, as Nix does when
-  `bashInteractive` fails.
+  `PATH` prefix come out the same. If the builder is no file in the
+  store, iets takes `bash` from `PATH` and leaves out the `PATH` prefix
+  line. Nix 2.36.0 has another fallback for another case: when it cannot
+  build `bashInteractive`, it takes the bash it was built with. iets is
+  built with no bash, and to add one makes the closure of iets larger.
 - `nix develop` sets no profile, so `--profile` falls back.
 - `nix-shell --pure` keeps the lower-case proxy variables (`http_proxy` …)
   and drops the upper-case ones, as Nix does through a bug.
 - `nix-shell` takes `NIX_BUILD_CORES` from the `cores` setting, else from
-  the cgroup2 `cpu.max` of its own cgroup, else from the CPU count. Unlike
-  Nix, it does not check `/proc/mounts`.
+  the cgroup2 `cpu.max` of its own cgroup, else from the online CPU count.

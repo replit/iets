@@ -1,30 +1,31 @@
 //! `iets eval-jobs`: flags, the three process roles, and the summary.
 
+use crate::api::{ArgKind, auto_args_with, last_auto_args};
 use crate::session::exit;
 
-use crate::cli::help::{self, arg_error, value};
-use crate::cli::{
-    self, EvalArgs, Input, abs_path, auto_args, cwd, evaluate, parse_eval_args, render, report,
-    run_for,
-};
+use crate::cli::help::{self, arg_error};
+use crate::cli::{self, EvalArgs, Input, abs_path, cwd, evaluate, render, report, run_for};
+use crate::config::Config;
 use crate::error::{self, Error as CrateError};
-use crate::eval::{Error, Evaluator, Pos};
+use crate::eval::{Error, ErrorKind, Evaluator, Pos};
 use crate::jobs::cache::Resolver;
 use crate::jobs::collector::{MSG_NIX_CONFIG, Out, Sink, run_collector, run_worker, write_out};
 use crate::jobs::emit::Emitter;
 use crate::jobs::instantiate::{self, Instantiator, Store};
 use crate::jobs::{self, Line, Opts};
-use crate::remote::worker::{Connection, Transport};
+use crate::remote::worker::{self, Connection, Transport};
 use crate::runtime::Word;
 use crate::session::{self, Session};
-use crate::{ignored, log};
-use std::fs;
-use std::io::{self, BufWriter};
+use crate::{argv, config, ignored, log};
+use std::collections::BTreeMap;
+use std::io::{self, BufWriter, Read};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::thread::Builder;
 use std::time::Instant;
+use std::{fs, mem};
 
 /// nix-eval-jobs's `MyArgs::DEFAULT_MAX_MEMORY_SIZE` (eval-args.hh:18): an
 /// arena without a GC cannot shed a walked subtree, so the default needs
@@ -42,16 +43,54 @@ struct JobsArgs {
     /// `--max-memory-size MB`: worker processes restarted above it;
     /// `0` is one process with no ceiling.
     max_memory: u64,
-    /// `--arg-from-stdin NAME`: what was read, for the worker argv.
-    stdin_args: Vec<(String, String)>,
+    /// File and stdin bindings, indexed by their position among all auto arguments.
+    sources: BTreeMap<usize, Source>,
     worker: bool,
     flake: bool,
+    /// `--max-jobs`: caps the builds of imports.
+    max_jobs: Option<String>,
     /// Its own flag, not `EvalArgs::pure`: nix-eval-jobs.cc lets it beat `--flake`.
     impure: bool,
     quiet: bool,
 }
 
-fn parse_jobs_args(argv: &[String]) -> (JobsArgs, Vec<String>) {
+enum Source {
+    File(String),
+    Stdin { flag: usize, contents: String },
+}
+
+impl Source {
+    fn read(&self) -> error::Result<Vec<u8>> {
+        match self {
+            Self::File(path) => fs::read(argv::os(path))
+                .map_err(|e| CrateError::io(format!("cannot read '{path}'"), e)),
+            Self::Stdin { .. } => read_stdin(),
+        }
+    }
+}
+
+fn read_stdin() -> error::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    io::stdin()
+        .read_to_end(&mut bytes)
+        .map_err(|e| CrateError::io("cannot read stdin", e))?;
+    Ok(bytes)
+}
+
+/// Nix visits the surviving bindings in the byte order of its autoArgs map.
+fn job_arg_order(args: &[(String, ArgKind)]) -> Vec<usize> {
+    let mut order = last_auto_args(args);
+    order.sort_by_cached_key(|&i| argv::bytes(&args[i].0));
+    order
+}
+
+impl JobsArgs {
+    fn collector(&self) -> bool {
+        !self.worker && self.max_memory > 0 && !cfg!(target_os = "wasi")
+    }
+}
+
+fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
     let mut j = JobsArgs {
         opts: Opts {
             force_recurse: false,
@@ -70,22 +109,12 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, Vec<String>) {
         apply: None,
         select: None,
         max_memory: DEFAULT_MAX_MEMORY_MB,
-        stdin_args: Vec::new(),
+        sources: BTreeMap::new(),
         worker: false,
         flake: false,
+        max_jobs: None,
         impure: false,
         quiet: false,
-    };
-    let mut rest: Vec<String> = Vec::new();
-    let mut i = 0;
-    let arg = |i: &mut usize| -> String {
-        *i += 1;
-        value(argv, *i, &argv[*i - 1]).clone()
-    };
-    let num = |i: &mut usize| -> u64 {
-        let v = arg(i);
-        v.parse()
-            .unwrap_or_else(|_| arg_error(format!("{} wants a number, got '{v}'", argv[*i - 1])))
     };
     let unsupported = |flag: &str, why: &str| -> ! {
         exit(
@@ -95,8 +124,11 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, Vec<String>) {
             .report(),
         )
     };
-    while i < argv.len() {
-        let s = argv[i].as_str();
+    let (a, overrides) = cli::parse_eval_args_with(argv, |flag, s, next, f| {
+        let num = |v: String| {
+            v.parse::<u64>()
+                .unwrap_or_else(|_| arg_error(format!("{s} wants a number, got '{v}'")))
+        };
         match s {
             "--force-recurse" => j.opts.force_recurse = true,
             "--meta" => j.opts.meta = true,
@@ -105,28 +137,32 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, Vec<String>) {
             "--constituents" => j.opts.constituents = true,
             "--provenance" => j.opts.provenance = true,
             "--check-cache-status" => j.check_cache_status = true,
-            "--chunks" => j.opts.chunks = (num(&mut i) as u32).max(1),
-            "--chunk" => j.opts.chunk = num(&mut i) as u32,
-            "--chunk-depth" => j.opts.chunk_depth = num(&mut i) as u32,
-            "--max-memory-size" => j.max_memory = num(&mut i),
-            "--apply" => j.apply = Some(arg(&mut i)),
-            "--select" => j.select = Some(arg(&mut i)),
+            "--chunks" => j.opts.chunks = (num(next()) as u32).max(1),
+            "--chunk" => j.opts.chunk = num(next()) as u32,
+            "--chunk-depth" => j.opts.chunk_depth = num(next()) as u32,
+            "--max-memory-size" => j.max_memory = num(next()),
+            "--apply" => j.apply = Some(next()),
+            "--select" => j.select = Some(next()),
             "--gc-roots-dir" => {
-                let d = arg(&mut i);
+                let d = next();
                 let cwd = cwd();
                 j.gc_roots_dir = Some(PathBuf::from(
                     <std::ffi::OsStr as crate::sys::OsStrExt>::from_bytes(&abs_path(&d, &cwd)),
                 ));
             }
-            "--eval-store" => j.eval_store = arg(&mut i),
-            // holds by construction: it caps the builds of an import from
-            // derivation, and iets builds nothing while it evaluates
+            "--eval-store" => j.eval_store = next(),
             "--max-jobs" | "-j" => {
-                let _ = arg(&mut i);
+                let v = next();
+                if let Err(e) = config::check_value("max-jobs", &v) {
+                    arg_error(format!("{s}: {e}"))
+                }
+                j.max_jobs = Some(v);
             }
             "--flake" => j.flake = true,
             "--impure" => j.impure = true,
             "--worker" => j.worker = true,
+            // The collector shields forwarded operands from global option parsing.
+            "--" if flag == 1 && argv.first().is_some_and(|arg| arg == "--worker") => {}
             "--quiet" => j.quiet = true,
             "--verbose" | "--debug" => ignored::flag(s, ignored::ONE_LOG_LEVEL),
             "--override-input" | "--override-flake" => unsupported(
@@ -134,52 +170,69 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, Vec<String>) {
                 "iets evaluates locked flakes only; an override makes the lock file incomplete",
             ),
             "--repair" => unsupported(s, "iets does not write or repair store paths"),
-            "--arg-from-file" => {
-                let name = arg(&mut i);
-                let path = arg(&mut i);
-                let contents = fs::read_to_string(&path).unwrap_or_else(|e| {
-                    exit(CrateError::io(format!("cannot read '{path}'"), e).report())
-                });
-                rest.extend(["--argstr".to_string(), name, contents]);
+            "--arg-from-file" | "--arg-from-stdin" => {
+                let name = next();
+                let source = if s == "--arg-from-file" {
+                    Source::File(next())
+                } else {
+                    Source::Stdin {
+                        flag,
+                        contents: String::new(),
+                    }
+                };
+                j.sources.insert(f.args.len(), source);
+                f.args.push((name, ArgKind::Str(String::new())));
             }
-            "--arg-from-stdin" => {
-                let name = arg(&mut i);
-                let contents = io::read_to_string(io::stdin())
-                    .unwrap_or_else(|e| exit(CrateError::io("cannot read stdin", e).report()));
-                rest.extend(["--argstr".to_string(), name.clone(), contents.clone()]);
-                j.stdin_args.push((name, contents));
-            }
-            "--include" => {
-                rest.push("-I".to_string());
-                rest.push(arg(&mut i));
-            }
-            _ => rest.push(s.to_string()),
+            _ => return false,
         }
-        i += 1;
+        true
+    });
+    if j.worker {
+        ignored::hush();
     }
-    (j, rest)
+    Config::load_native(&overrides).unwrap_or_else(|e| exit(e.report()));
+    // Only the collector owns the original stdin. Its restarted workers
+    // get the captured value and open their own file operands.
+    if j.collector()
+        && j.sources
+            .values()
+            .any(|src| matches!(src, Source::Stdin { .. }))
+    {
+        for i in job_arg_order(&a.args) {
+            if let Some(Source::Stdin { contents, .. }) = j.sources.get_mut(&i) {
+                let bytes = read_stdin().unwrap_or_else(|e| exit(e.report()));
+                *contents = argv::encode_bytes(&bytes);
+            }
+        }
+    }
+    (j, a)
 }
 
-/// A worker process's arguments: `argv` with every `--arg-from-stdin`
+/// A worker process's arguments: `argv` with each parsed `--arg-from-stdin`
 /// replaced by the `--argstr` the main process read for it. A worker's
 /// stdin is the collector's pipe, so it cannot read the value itself.
-fn worker_argv(argv: &[String], j: &JobsArgs) -> Vec<String> {
+fn worker_argv(argv: &[String], j: &mut JobsArgs) -> Vec<String> {
     // `--iets-option` left `argv` before this command saw it, and a worker
     // reads its own settings, so the triples go back on here
     let mut out: Vec<String> = Session::current().settings().option_argv();
-    let mut read = j.stdin_args.iter();
-    let mut i = 0;
-    while i < argv.len() {
-        if argv[i] == "--arg-from-stdin" {
-            if let Some((name, contents)) = read.next() {
-                out.extend(["--argstr".to_string(), name.clone(), contents.clone()]);
-            }
-            i += 2;
+    // The collector already extracted every global option. Its captured stdin
+    // can contain exactly "--iets-option", which must reach the worker as data.
+    out.push("--".to_string());
+    let mut start = 0;
+    for source in j.sources.values_mut() {
+        let Source::Stdin { flag, contents } = source else {
             continue;
-        }
-        out.push(argv[i].clone());
-        i += 1;
+        };
+        let flag = *flag;
+        out.extend_from_slice(&argv[start..flag]);
+        out.extend([
+            "--argstr".to_string(),
+            argv[flag + 1].clone(),
+            mem::take(contents),
+        ]);
+        start = flag + 2;
     }
+    out.extend_from_slice(&argv[start..]);
     out
 }
 
@@ -219,11 +272,7 @@ fn check_jobs_args(j: &JobsArgs) -> error::Result<Transport> {
 /// `--max-memory-size 0` is one process with no ceiling.
 /// See docs/reference/commands.md.
 pub fn cmd_eval_jobs(argv: &[String]) -> i32 {
-    let (j, rest) = parse_jobs_args(argv);
-    if j.worker {
-        ignored::hush();
-    }
-    let mut a = parse_eval_args(&rest);
+    let (mut j, mut a) = parse_jobs_args(argv);
     a.no_tracing_cache = true;
     a.flake_whole = true;
     // nix-eval-jobs takes the argument as a file unless --flake says otherwise.
@@ -256,13 +305,32 @@ pub fn cmd_eval_jobs(argv: &[String]) -> i32 {
     };
     let t0 = Instant::now();
     // the process model is this command's own: the collector evaluates
-    // nothing itself, and a worker is one evaluator thread with no cache
-    if !j.worker && j.max_memory > 0 {
-        return jobs_collector(&worker_argv(argv, &j), a.workers, &j, &transport, t0);
+    // nothing itself, and a worker is one evaluator thread with no cache. WASI
+    // cannot start a worker, so it is always one process.
+    if j.collector() {
+        let argv = worker_argv(argv, &mut j);
+        return jobs_collector(&argv, a.workers, &j, &transport, t0);
     }
     let mut run = run_for(&a);
     run.cfg = run.cfg.keep_aterm(!j.opts.no_instantiate);
     run.cfg = run.cfg.keep_site(j.opts.provenance);
+    // imports build on the eval store. `--no-instantiate` is read-only, where
+    // Nix refuses the import
+    let mut conf = Session::current()
+        .nix_conf
+        .get()
+        .cloned()
+        .unwrap_or_default();
+    if let Some(n) = &j.max_jobs {
+        conf.set("max-jobs", n);
+    }
+    let options = match worker::Options::fields(&conf) {
+        Ok(o) => o,
+        Err(e) => return e.report(),
+    };
+    run.cfg = (run.cfg.builds(!j.opts.no_instantiate))
+        .builder_transport(transport.clone())
+        .builder_options(Some(options));
     if j.worker {
         let run = run.workers(1);
         return cli::run_parallel(run, move |ev, _| jobs_worker(ev, a, &j, &transport));
@@ -270,16 +338,30 @@ pub fn cmd_eval_jobs(argv: &[String]) -> i32 {
     cli::run_parallel(run, move |ev, _| jobs_single(ev, a, &j, &transport, t0))
 }
 
-/// worker.cc:initializeRootValue: the root, auto-called with the
-/// `--arg`s, then `--select`ed; `jobs::configure` done on the way.
+/// Evaluates the root that eval-jobs walks, and calls `jobs::configure`.
+/// A file or expression root that is a function is called with the
+/// `--arg`s. A flake root is not called: a `__functor` in its outputs
+/// would replace the flake with its result. Then `--select` is applied.
+/// The order is that of nix-eval-jobs, worker.cc:initializeRootValue.
 fn jobs_root(ev: &mut Evaluator, a: EvalArgs, j: &JobsArgs) -> Result<Word, Box<Error>> {
+    // CLI arguments can force a derivation before the walker is configured.
+    if j.opts.provenance {
+        ev.session().jobs.enable_provenance();
+    }
     let cwd = cwd();
-    let args = auto_args(ev, &a.args, &cwd)?;
+    let args = auto_args_with(ev, &a.args, &cwd, job_arg_order(&a.args), |i| {
+        j.sources
+            .get(&i)
+            .map(Source::read)
+            .transpose()
+            .map_err(|e| Error::boxed(ErrorKind::Io, e.to_string(), Pos::NONE))
+    })?;
     let apply = match &j.apply {
         Some(e) => Some(ev.eval_string(e, &cwd)?),
         None => None,
     };
     jobs::configure(ev, j.opts, args, apply);
+    let flake = matches!(a.input, Some(Input::Flake(_)));
     let root = evaluate(
         ev,
         EvalArgs {
@@ -287,7 +369,11 @@ fn jobs_root(ev: &mut Evaluator, a: EvalArgs, j: &JobsArgs) -> Result<Word, Box<
             ..a
         },
     )?;
-    let root = ev.auto_call(root, args)?;
+    let root = if flake {
+        root
+    } else {
+        ev.auto_call(root, args)?
+    };
     let Some(select) = &j.select else {
         return Ok(root);
     };
@@ -362,7 +448,12 @@ fn jobs_finish(
     {
         return e.report();
     }
-    let em = emitter.lock().unwrap();
+    let mut em = emitter.lock().unwrap();
+    // a full disk: the output is incomplete, which a reader must not take
+    // for the whole job set
+    if let Some(e) = em.failed.take() {
+        return CrateError::io("cannot write to stdout", e).report();
+    }
     // `| head`: the reader is gone, so the summary has nowhere to go either
     if em.closed {
         return 0;
@@ -390,7 +481,9 @@ fn jobs_single(
     let mut conn = None;
     if j.opts.no_instantiate {
         let em = emitter.clone();
-        jobs::run(ev, root, &mut |line| em.lock().unwrap().emit(line));
+        if let Err(e) = jobs::run(ev, root, &mut |line| em.lock().unwrap().emit(line)) {
+            return report(ev, &e);
+        }
         if ev.session().settings().stats >= 1 {
             ev.print_stats();
         }
@@ -427,8 +520,12 @@ fn jobs_single(
                 Ok(())
             }),
         );
-        jobs::run(ev, root, &mut |line| inst.push(line));
-        let store = match inst.finish() {
+        let walked = jobs::run(ev, root, &mut |line| inst.push(line));
+        let store = inst.finish();
+        if let Err(e) = walked {
+            return report(ev, &e);
+        }
+        let store = match store {
             Ok(r) => r,
             Err(e) => return e.report(),
         };
@@ -438,25 +535,26 @@ fn jobs_single(
     jobs_finish(&emitter, j, conn.as_mut(), inst_stats, t0)
 }
 
+fn worker_error(out: &Out, r: log::Report) -> i32 {
+    let (msg, code) = (r.text(), r.emit());
+    write_out(
+        out,
+        &format!(
+            "{{\"error\":{}}}",
+            String::from_utf8_lossy(&crate::jobs::line::json_str(&msg))
+        )
+        .into_bytes(),
+    );
+    code
+}
+
 /// A worker process under `--max-memory-size`: the root once, then
 /// `do` requests from the collector until `exit` or the limit.
 fn jobs_worker(ev: &mut Evaluator, a: EvalArgs, j: &JobsArgs, transport: &Transport) -> i32 {
     let out: Out = Arc::new(Mutex::new(Box::new(io::stdout())));
-    let fail = |out: &Out, r: log::Report| -> i32 {
-        let (msg, code) = (r.text(), r.emit());
-        write_out(
-            out,
-            &format!(
-                "{{\"error\":{}}}",
-                String::from_utf8_lossy(&crate::jobs::line::json_str(&msg))
-            )
-            .into_bytes(),
-        );
-        code
-    };
     let root = match jobs_root(ev, a, j) {
         Ok(r) => r,
-        Err(e) => return fail(&out, jobs::error_report(ev, &e)),
+        Err(e) => return worker_error(&out, jobs::error_report(ev, &e)),
     };
     if ignored::nix_config_was_seen() {
         write_out(&out, MSG_NIX_CONFIG.as_bytes());
@@ -482,12 +580,12 @@ fn jobs_worker(ev: &mut Evaluator, a: EvalArgs, j: &JobsArgs, transport: &Transp
                     }),
                 ))
             }
-            Err(e) => return fail(&out, e.to_report()),
+            Err(e) => return worker_error(&out, e.to_report()),
         }
     };
     match run_worker(ev, root, inst, j.max_memory, &out) {
         Ok(()) => 0,
-        Err(e) => fail(&out, e.to_report()),
+        Err(e) => worker_error(&out, e.to_report()),
     }
 }
 
@@ -509,7 +607,10 @@ fn jobs_collector(
             Err(e) => return e.report(),
         };
         let em = emitter.clone();
-        Some(
+        let abort = Arc::new(AtomicBool::new(false));
+        let cancelled = abort.clone();
+        Some((
+            abort,
             Builder::new()
                 .name("cache-status".into())
                 .stack_size(64 << 20)
@@ -518,6 +619,9 @@ fn jobs_collector(
                         let mut batch = vec![first];
                         while let Ok(l) = rx.try_recv() {
                             batch.push(l);
+                        }
+                        if cancelled.load(Ordering::Relaxed) {
+                            break;
                         }
                         resolver.resolve(&mut batch)?;
                         let mut e = em.lock().unwrap();
@@ -528,7 +632,7 @@ fn jobs_collector(
                     Ok(())
                 }))
                 .expect("spawn cache-status thread"),
-        )
+        ))
     } else {
         drop(rx);
         None
@@ -543,15 +647,16 @@ fn jobs_collector(
             None => em.lock().unwrap().emit(line),
         })))
     };
-    let r = run_collector(argv, workers, sink.clone());
-    drop(sink);
-    let r = r.and_then(|_| match resolver_thread {
-        Some(t) => t
+    let collected = run_collector(argv, workers, sink);
+    let resolved = resolver_thread.map_or(Ok(()), |(abort, handle)| {
+        if collected.is_err() {
+            abort.store(true, Ordering::Relaxed);
+        }
+        handle
             .join()
-            .map_err(|_| CrateError::Protocol("cache-status thread panicked".into()))?,
-        None => Ok(()),
+            .map_err(|_| CrateError::Protocol("cache-status thread panicked".into()))?
     });
-    if let Err(e) = r {
+    if let Err(e) = collected.and(resolved) {
         return e.report();
     }
     let mut conn = None;

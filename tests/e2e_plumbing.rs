@@ -5,7 +5,7 @@
 mod e2e;
 mod hermetic;
 
-use std::fs;
+use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt};
 
 use e2e::{Store, code, json, ok, parse, pipe, stdout};
 use serde_json::{Value, json};
@@ -149,9 +149,10 @@ fn resolve() {
 fn resolve_dumps_every_drv_whichever_fiber_made_it() {
     let s = store!();
     s.write("many.nix", MANY);
-    let many = plumbing(&s, &["resolve", "--dump-drvs", "many", "many.nix"]);
+    let dir = "many-\u{10ff80}";
+    let many = plumbing(&s, &["resolve", "--dump-drvs", dir, "many.nix"]);
     assert_eq!(many["roots"].as_array().unwrap().len(), 1, "{many}");
-    assert_eq!(count(&s, "many"), 33);
+    assert_eq!(count(&s, dir), 33);
 
     // a held-back dump loses a different subset each run
     s.write("deep.nix", DEEP);
@@ -209,7 +210,8 @@ fn build() {
     let s = store!();
     let hello = instantiate(&s, "hello.nix", HELLO);
     let bad = instantiate(&s, "bad.nix", BAD);
-    let b = plumbing(&s, &["build", &hello]);
+    let fetch = "fetch-\u{10ff80}";
+    let b = plumbing(&s, &["build", "--fetch-to", fetch, &hello]);
     assert_eq!(b["outcomes"][0]["success"], true, "{b}");
     let out = b["outcomes"][0]["outputs"]["out"]
         .as_str()
@@ -218,12 +220,58 @@ fn build() {
     assert!(fs::exists(&out).unwrap(), "{out}");
     assert_eq!(code(s.iets().args(["plumbing", "build", &bad])), 100);
 
-    let gc = s.dir().join("gc");
-    fs::create_dir(&gc).unwrap();
-    let g = plumbing(&s, &["build", "--gc-root", gc.to_str().unwrap(), &hello]);
-    let link = gc.join(out.rsplit('/').next().unwrap());
-    assert_eq!(g["gcRoots"], json!([link]));
-    assert_eq!(fs::read_link(&link).unwrap().to_str().unwrap(), out);
+    let mut registered = Vec::new();
+    let basename = out.rsplit('/').next().unwrap();
+    assert_eq!(
+        fs::read(s.dir().join(fetch).join(basename)).unwrap(),
+        fs::read(&out).unwrap()
+    );
+    let raw_fetch = OsStr::from_bytes(b"fetch-\x80");
+    let raw_dir = s.dir().join(raw_fetch);
+    match fs::create_dir(&raw_dir) {
+        Ok(()) => {
+            ok(s.iets()
+                .args(["plumbing", "build", "--fetch-to"])
+                .arg(raw_fetch)
+                .arg(&hello));
+            assert_eq!(
+                fs::read(raw_dir.join(basename)).unwrap(),
+                fs::read(&out).unwrap()
+            );
+        }
+        // Some filesystems require UTF-8 names.
+        Err(e) => assert_eq!(e.raw_os_error(), Some(libc::EILSEQ), "{e}"),
+    }
+    for (dir, encoded) in [
+        (
+            OsStr::new("gc-\u{10ffff}"),
+            "gc-\u{10fff4}\u{10ff8f}\u{10ffbf}\u{10ffbf}",
+        ),
+        (OsStr::from_bytes(b"gc-\xff"), "gc-\u{10ffff}"),
+    ] {
+        if let Err(e) = fs::create_dir(s.dir().join(dir)) {
+            // Some filesystems require UTF-8 names. APFS also refuses U+10FFFF.
+            assert_eq!(e.raw_os_error(), Some(libc::EILSEQ), "{e}");
+            continue;
+        }
+        let g = json(
+            s.iets()
+                .args(["plumbing", "build", "--gc-root"])
+                .arg(dir)
+                .arg(&hello),
+        );
+        assert_eq!(g["gcRoots"], json!([format!("{encoded}/{basename}")]));
+        let mut root = s.dir().join(dir).join(basename).into_os_string();
+        root.push(format!(" -> {out}"));
+        registered.push(root);
+    }
+    let roots = ok(s.nix("nix-store").args(["-q", "--roots", &out])).stdout;
+    for root in registered {
+        assert!(
+            roots.split(|&b| b == b'\n').any(|r| r == root.as_bytes()),
+            "{root:?}"
+        );
+    }
 
     let n = plumbing(&s, &["build", "--no-build", &hello]);
     assert_eq!(n["outcomes"], json!([]));
@@ -254,9 +302,20 @@ fn composition() {
         s.iets().args(["plumbing", "plan", "--roots", "-"]),
     );
     assert!(!bare.status.success(), "the drv is in no store");
+    let mut dir = OsStr::from_bytes(b"dump-\x80");
+    match fs::create_dir(s.dir().join(dir)) {
+        Ok(()) => fs::remove_dir(s.dir().join(dir)).unwrap(),
+        // Some filesystems require UTF-8 names.
+        Err(e) => {
+            assert_eq!(e.raw_os_error(), Some(libc::EILSEQ), "{e}");
+            dir = OsStr::new("dump");
+        }
+    }
     let resolve = || {
         let mut c = s.iets();
-        c.args(["plumbing", "resolve", "--dump-drvs", "dump", "fresh.nix"]);
+        c.args(["plumbing", "resolve", "--dump-drvs"])
+            .arg(dir)
+            .arg("fresh.nix");
         c
     };
     let c = pipe(
@@ -266,9 +325,12 @@ fn composition() {
     let c = parse(&c);
     assert_eq!(c["storeDrvs"], 0, "{c}");
     assert_eq!(c["drvs"].as_array().unwrap().len(), 2, "{c}");
+    assert!(s.dir().join(dir).is_dir());
     let cb = pipe(
         &mut resolve(),
-        s.iets().args(["plumbing", "build", "--roots", "-"]),
+        s.iets()
+            .args(["plumbing", "build", "--roots", "-", "--drvs"])
+            .arg(dir),
     );
     let cb = parse(&cb);
     assert_eq!(cb["outcomes"][0]["success"], true, "{cb}");

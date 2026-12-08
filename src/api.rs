@@ -28,8 +28,7 @@ use crate::lint::{self, Level, Scope};
 use crate::provenance::{describe_pos, rewrite_msg};
 use crate::runtime::Word;
 use crate::session::Session;
-use crate::source::nix_conf;
-use crate::store::path::StorePath;
+use crate::store::path::{StorePath, store_dir};
 use crate::sys::{self, OsStringExt};
 use crate::trace::key::{Key, has_relative_path};
 use crate::trace::run::Cache;
@@ -51,6 +50,7 @@ pub struct EvalArgs {
     pub input: Option<Input>,
     /// Installables before `input`. Only `iets build` uses them.
     pub more: Vec<Input>,
+    /// Destination in CLI argument encoding, like a file input.
     pub dump_drvs: Option<String>,
     pub attr: Option<String>,
     /// Every `-A` in order; `attr` is the last. Only `iets eval` reads them all.
@@ -78,6 +78,10 @@ pub struct EvalArgs {
     /// `--reference-lock-file PATH`: the root flake's lock file, in place of
     /// its own `flake.lock`. It must be complete all the same.
     pub reference_lock_file: Option<String>,
+    /// Build what an import from derivation needs. Off in a library.
+    pub builds: bool,
+    /// `--builder`: where an import from derivation builds.
+    pub builder: Option<String>,
     /// What the lint configuration reads: `IETS_LINT` and the config home.
     pub env: Env,
 }
@@ -107,6 +111,8 @@ impl Default for EvalArgs {
             flake_whole: false,
             pure: None,
             reference_lock_file: None,
+            builds: false,
+            builder: None,
             env: Session::current().env.clone(),
         }
     }
@@ -118,27 +124,34 @@ impl EvalArgs {
     }
 
     /// `base` plus what these arguments set: the lints, the IR cache, the
-    /// search path and `--dump-drvs`. `base` holds the system and `pure-eval`.
+    /// search path, `--dump-drvs` and whether an import from derivation
+    /// builds. `base` holds the system and `pure-eval`.
     /// `cache_dir` goes on `base`'s session.
     pub fn config(&self, base: EvalConfig) -> Result<EvalConfig, Box<Error>> {
         if let Some(d) = &self.cache_dir {
             base.configured_session().set_cache_dir(d);
         }
-        let c = base
-            .lints(lint_config(self)?)
-            .ir_cache(self.ir_cache())
-            .search_path(full_includes(&self.includes));
+        let includes = includes_in(base.configured_session(), &self.includes);
+        let base = base.lints(lint_config(self)?);
+        let ir_cache = {
+            let _entered = base.configured_session().enter();
+            self.ir_cache()
+        };
+        let c = (base.ir_cache(ir_cache).search_path(includes))
+            .builds(self.builds)
+            .builder(self.builder.clone());
         let Some(dir) = &self.dump_drvs else {
             return Ok(c);
         };
-        fs::create_dir_all(dir).map_err(|e| {
+        let dir = PathBuf::from(argv::os(dir));
+        fs::create_dir_all(&dir).map_err(|e| {
             Error::boxed(
                 ErrorKind::Io,
-                format!("cannot create '{dir}': {e}"),
+                format!("cannot create '{}': {e}", dir.display()),
                 Pos::NONE,
             )
         })?;
-        Ok(c.dump_dir(dir.into()))
+        Ok(c.dump_dir(dir))
     }
 
     /// The compiled-file cache of `--no-ir-cache` and `--cache-dir`
@@ -279,22 +292,28 @@ pub fn evaluate_with(
     select(ev, root, a.attr.as_deref(), args, !a.args.is_empty())
 }
 
-/// [`evaluate`] for each `-A` in order. The input and the `--arg`s are
-/// evaluated once, as in `nix-instantiate --eval`.
+/// Visit each selected value in order, applying explicit auto arguments to
+/// that value as in `nix-instantiate --eval`. The input and arguments are shared.
 pub fn evaluate_each(
     ev: &mut Evaluator,
     a: &EvalArgs,
     mut each: impl FnMut(&mut Evaluator, Word) -> Result<(), Box<Error>>,
 ) -> Result<(), Box<Error>> {
     let (root, args) = input_and_args(ev, a, &mut Loaded::default())?;
-    let has_args = !a.args.is_empty();
+    let mut emit = |path: &str| {
+        let v = installable::find_along_attr_path(ev, root, path, args)?;
+        let v = if a.args.is_empty() {
+            v
+        } else {
+            ev.auto_call(v, args)?
+        };
+        each(ev, v)
+    };
     if a.attrs.is_empty() {
-        let v = select(ev, root, a.attr.as_deref(), args, has_args)?;
-        return each(ev, v);
+        return emit(a.attr.as_deref().unwrap_or(""));
     }
     for attr in &a.attrs {
-        let v = select(ev, root, Some(attr), args, has_args)?;
-        each(ev, v)?;
+        emit(attr)?;
     }
     Ok(())
 }
@@ -363,27 +382,46 @@ fn input_and_args(
     Ok((v, args))
 }
 
+/// Like Nix's autoArgs.insert_or_assign, only the last binding of each name survives.
+pub(crate) fn last_auto_args(args: &[(String, ArgKind)]) -> Vec<usize> {
+    let mut seen = HashSet::new();
+    let mut last: Vec<_> = (0..args.len())
+        .rev()
+        .filter(|&i| seen.insert(&args[i].0))
+        .collect();
+    last.reverse();
+    last
+}
+
 /// The `--arg`/`--argstr` attrset (`nix-instantiate`'s autoArgs).
 pub fn auto_args(
     ev: &mut Evaluator,
     args: &[(String, ArgKind)],
     cwd: &[u8],
 ) -> Result<Word, Box<Error>> {
-    let mut entries = Vec::new();
-    // common-eval-args.cc keeps autoArgs in a map and insert_or_assign's into
-    // it, so the last `--arg`/`--argstr` of a name is the one that is used
-    let mut seen = HashSet::new();
-    let mut last: Vec<&(String, ArgKind)> =
-        args.iter().rev().filter(|(n, _)| seen.insert(n)).collect();
-    last.reverse();
-    for (name, kind) in last {
-        let w = match kind {
-            ArgKind::Expr(e) => {
+    auto_args_with(ev, args, cwd, last_auto_args(args), |_| Ok(None))
+}
+
+/// Evaluate selected arguments in order. An eval-jobs source supplies its
+/// bytes when its turn arrives, just as an expression is parsed at its turn.
+pub(crate) fn auto_args_with(
+    ev: &mut Evaluator,
+    args: &[(String, ArgKind)],
+    cwd: &[u8],
+    order: Vec<usize>,
+    mut source: impl FnMut(usize) -> eval::EvalResult<Option<Vec<u8>>>,
+) -> eval::EvalResult<Word> {
+    let mut entries = Vec::with_capacity(order.len());
+    for i in order {
+        let (name, kind) = &args[i];
+        let w = match (source(i)?, kind) {
+            (Some(bytes), _) => ev.mk_string(&bytes),
+            (None, ArgKind::Expr(e)) => {
                 let ir = ev.compile_source(b"\xc2\xabarg\xc2\xbb", argv::bytes(e), cwd, None)?;
                 let root = ev.root_env;
                 ev.arena.mk_thunk(root, ir)
             }
-            ArgKind::Str(s) => ev.mk_string(&argv::bytes(s)),
+            (None, ArgKind::Str(s)) => ev.mk_string(&argv::bytes(s)),
         };
         let sym = ev.sym(name.as_bytes());
         entries.push((sym, Pos::NONE, w));
@@ -418,12 +456,15 @@ pub fn abs_path(f: &str, cwd: &[u8]) -> Vec<u8> {
 /// nix.conf this run loaded, as `(prefix, path)` pairs. Nix's channel
 /// defaults are not here.
 pub fn full_includes(includes: &[(Vec<u8>, Vec<u8>)]) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let session = Session::current();
+    includes_in(&Session::current(), includes)
+}
+
+fn includes_in(session: &Session, includes: &[(Vec<u8>, Vec<u8>)]) -> Vec<(Vec<u8>, Vec<u8>)> {
     let (replaces, setting) = session
         .nix_conf
         .get()
         .map_or((false, Vec::new()), |c| c.nix_path());
-    let env = env::var("NIX_PATH").ok().filter(|_| !replaces);
+    let env = session.env.var("NIX_PATH").filter(|_| !replaces);
     let env = env
         .iter()
         .flat_map(|np| search_path::split(np))
@@ -437,7 +478,8 @@ pub fn full_includes(includes: &[(Vec<u8>, Vec<u8>)]) -> Vec<(Vec<u8>, Vec<u8>)>
 }
 
 /// The derivations to build and the outputs to print: `wanted` plus the
-/// outputs the roots' string context named.
+/// outputs the roots' string context named. For per-derivation output selections,
+/// use [`build::root_outputs`].
 pub fn build_targets(
     wanted: &[String],
     roots: &[(StorePath, Option<String>)],
@@ -471,14 +513,15 @@ pub fn setup_cache_more(
     if a.no_tracing_cache || a.dump_drvs.is_some() {
         return None;
     }
-    Cache::open(
-        a.cache_dir.as_deref(),
-        cache_key(a, subcommand, cfg, more)?,
-        a.timings,
-    )
+    let key = cache_key(a, subcommand, cfg, more)?;
+    let _entered = cfg.configured_session().enter();
+    Cache::open(a.cache_dir.as_deref(), key, a.timings)
 }
 
 fn cache_key(a: &EvalArgs, subcommand: &str, cfg: &EvalConfig, more: &[String]) -> Option<Key> {
+    // A manually constructed session may defer reading nix.conf until a
+    // builtin needs it. Looking for a cache entry must preserve that choice.
+    let conf = cfg.configured_session().nix_conf.get()?;
     let cwd = cwd();
     let mut k = Key::new(subcommand);
     if cfg.is_pure() {
@@ -529,7 +572,7 @@ fn cache_key(a: &EvalArgs, subcommand: &str, cfg: &EvalConfig, more: &[String]) 
             ArgKind::Expr(e) => {
                 k.field("arg", name.as_bytes());
                 k.field("val", e.as_bytes());
-                needs_cwd |= has_relative_path(e);
+                needs_cwd = needs_cwd || has_relative_path(e);
             }
             ArgKind::Str(s) => {
                 k.field("argstr", name.as_bytes());
@@ -537,12 +580,14 @@ fn cache_key(a: &EvalArgs, subcommand: &str, cfg: &EvalConfig, more: &[String]) 
             }
         }
     }
-    for (prefix, path) in full_includes(&a.includes) {
-        k.field("include-prefix", &prefix);
-        k.field("include-path", &path);
+    for (prefix, path) in cfg.configured_search_path() {
+        k.field("include-prefix", prefix);
+        k.field("include-path", path);
     }
     if a.attrs.is_empty() {
-        k.field("attr", a.attr.as_deref().unwrap_or("").as_bytes());
+        if let Some(attr) = &a.attr {
+            k.field("attr", attr.as_bytes());
+        }
     } else {
         for attr in &a.attrs {
             k.field("attr", attr.as_bytes());
@@ -551,10 +596,10 @@ fn cache_key(a: &EvalArgs, subcommand: &str, cfg: &EvalConfig, more: &[String]) 
     k.flag("strict", a.strict);
     k.flag("json", a.json);
     k.flag("raw", a.raw);
-    k.field("lints", lint_config(a).ok()?.key().as_bytes());
+    cfg.configured_lints().add_to_key(&mut k);
     k.field("system", cfg.current_system().as_bytes());
+    k.field("store-dir", store_dir().as_bytes());
     // what builtins.fetchClosure trusts
-    let conf = nix_conf(cfg.configured_session());
     k.field(
         "trusted-public-keys",
         conf.trusted_public_keys().join(" ").as_bytes(),
@@ -563,7 +608,8 @@ fn cache_key(a: &EvalArgs, subcommand: &str, cfg: &EvalConfig, more: &[String]) 
         "require-sigs",
         conf.str("require-sigs").unwrap_or("").as_bytes(),
     );
-    if !config::reads_built_outputs(&Session::current()) {
+    // a non-default setting fails or warns where the default builds silently
+    if config::import_from_derivation(cfg.configured_session()) != (true, false) {
         k.field("built-outputs", b"0");
     }
     if needs_cwd {
@@ -576,8 +622,41 @@ fn cache_key(a: &EvalArgs, subcommand: &str, cfg: &EvalConfig, more: &[String]) 
 mod tests {
     use super::*;
 
+    fn configured_session() -> Arc<Session> {
+        let s = Session::new();
+        s.nix_conf.set(config::Config::empty()).unwrap();
+        s
+    }
+
+    #[test]
+    fn the_search_path_uses_the_configured_session() {
+        let ambient = Session::with_env(Env::isolated().with([("NIX_PATH", "x=/ambient")]));
+        let _entered = ambient.enter();
+        let owner = Session::with_env(Env::isolated().with([("NIX_PATH", "x=/owner")]));
+        let mut args = EvalArgs::new();
+        args.no_ir_cache = true;
+        let cfg = args.config(EvalConfig::new().session(owner)).unwrap();
+        assert_eq!(cfg.configured_search_path(), &[parse_include("x=/owner")]);
+    }
+
+    #[test]
+    fn the_cache_key_uses_the_configured_ifd_policy() {
+        let mut a = EvalArgs::new();
+        a.input = Some(Input::Expr("1".into()));
+        let key = |allow| {
+            let session = Session::new();
+            let mut conf = config::Config::empty();
+            conf.set("allow-import-from-derivation", allow);
+            session.nix_conf.set(conf).unwrap();
+            let cfg = EvalConfig::new().session(session);
+            cache_key(&a, "eval", &cfg, &[]).unwrap().finish()
+        };
+        assert_ne!(key("true"), key("false"));
+    }
+
     #[test]
     fn the_cache_key_holds_the_enforced_project_root() {
+        let _entered = configured_session().enter();
         let mut a = EvalArgs::new();
         a.input = Some(Input::Expr("1".into()));
         let key = |root: Option<&[u8]>| {
@@ -589,6 +668,21 @@ mod tests {
         let none = key(None);
         assert_ne!(key(Some(b"/a")), key(Some(b"/b")));
         assert_ne!(key(Some(b"/a")), none);
+    }
+
+    #[test]
+    fn the_cache_key_uses_the_configured_search_path_and_lints() {
+        let _entered = configured_session().enter();
+        let mut a = EvalArgs::new();
+        a.input = Some(Input::Expr("1".into()));
+        let key = |cfg| cache_key(&a, "eval", &cfg, &[]).unwrap().finish();
+        let off = EvalConfig::new().lints(lint::Config::off());
+        let baseline = key(off.clone());
+        assert_ne!(
+            baseline,
+            key(off.search_path(vec![(b"x".to_vec(), b"/one".to_vec())]))
+        );
+        assert_ne!(baseline, key(EvalConfig::new()));
     }
 
     /// A URL stays as given; `<name>` on it is unsupported, so a classic

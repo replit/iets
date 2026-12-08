@@ -225,8 +225,7 @@ fn complete_attr_path(ev: &mut Evaluator, root: Word, args: Word, prefix: &str) 
         } else {
             find_along_attr_path(ev, root, dir, args)?
         };
-        let v = ev.auto_call(v, args)?;
-        Ok(ev.force(v)?.as_attrs())
+        Ok(ev.auto_call(v, args)?.as_attrs())
     };
     let Ok(Some(attrs)) = walk(ev) else {
         return Vec::new();
@@ -255,7 +254,6 @@ pub fn find_along_attr_path(
         .map_err(|e| Error::boxed(ErrorKind::Parse, e.to_string(), Pos::NONE))?;
     for attr in path {
         v = ev.auto_call(v, args)?;
-        v = ev.force(v)?;
         match attr.parse::<u32>() {
             Ok(idx) => {
                 let Some(l) = v.as_list() else {
@@ -332,14 +330,17 @@ fn string_list(ev: &mut Evaluator, w: Word, not_list: &str, ctx: &str) -> EvalRe
         .collect()
 }
 
-/// `type = "derivation"`, the test both the get-drvs walk and the output
-/// selection start from.
+/// Flake output selection requires a string when the type tag is present.
 fn is_derivation(ev: &mut Evaluator, attrs: &'static AttrsObj) -> EvalResult<bool> {
     let Some(t) = attrs.get(ev.s.type_) else {
         return Ok(false);
     };
-    let t = forced_string(ev, t.cell.get(), "while evaluating the 'type' attribute")?;
-    Ok(t == "derivation")
+    let t = ev.force_string(
+        t.cell.get(),
+        Pos::NONE,
+        "while evaluating the 'type' attribute",
+    )?;
+    Ok(t.bytes == b"derivation")
 }
 
 /// The `drvPath` of a derivation attrset.
@@ -488,22 +489,26 @@ pub fn get_drvs_at(
     attr: &str,
 ) -> EvalResult<()> {
     let v = ev.auto_call(v, args)?;
-    let v = ev.force(v)?;
     if one_derivation(ev, v, out, seen, attr)? {
         return Ok(());
     }
     if let Some(attrs) = v.as_attrs() {
-        let mut names: Vec<(Vec<u8>, Word)> = attrs
+        let mut named: Vec<_> = attrs
             .iter()
-            .map(|a| (ev.interner.name(a.sym).to_vec(), a.cell.get()))
+            .map(|a| (ev.interner.name(a.sym), a.sym, a.cell.get()))
             .collect();
-        names.sort_by(|a, b| a.0.cmp(&b.0));
+        named.sort_by_key(|&(name, _, _)| name);
+        let entries: Vec<_> = named
+            .into_iter()
+            .map(|(_, sym, child)| (sym, child))
+            .collect();
         let recurse_sym = ev.sym(b"recurseForDerivations");
-        for (name, child) in names {
-            if !is_attr_path_component(&name) {
+        for (sym, child) in entries {
+            let name = ev.interner.name(sym);
+            if !is_attr_path_component(name) {
                 continue;
             }
-            let sub = join_attr(attr, &name);
+            let sub = join_attr(attr, name);
             let child = ev.force(child)?;
             if one_derivation(ev, child, out, seen, &sub)? {
                 continue;
@@ -556,7 +561,7 @@ fn one_derivation(
     let Some(attrs) = v.as_attrs() else {
         return Ok(false);
     };
-    if !is_derivation(ev, attrs)? {
+    if !ev.is_derivation(v)? {
         return Ok(false);
     }
     let drv = drv_of(ev, attrs)?;
@@ -776,6 +781,25 @@ pub fn to_install(ev: &mut Evaluator, v: Word, what: &str, flake: bool) -> EvalR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebuilding_an_equal_derivation_keeps_its_first_attribute() {
+        let mut ev = Evaluator::new();
+        let src = br#"{
+          a = derivation { name = "same"; system = "test"; builder = "/bin/test"; };
+          z = derivation { name = "same"; system = "test"; builder = "/bin/test"; };
+        }"#;
+        let ir = ev.compile_source(b"/aliases.nix", src, b"/", None).unwrap();
+        let root = ev.eval(ev.root_env, ir).unwrap();
+        let args = ev.empty_attrs();
+        let mut roots = Vec::new();
+        roots_of(&mut ev, root, args, "", &mut roots).unwrap();
+        assert_eq!(roots.len(), 1);
+        let info = ev.drv.drvs.get(&roots[0].0).unwrap();
+        assert_eq!(info.attr.as_deref(), Some("a"));
+        let (file, offset) = ev.file_of(info.pos.unwrap()).unwrap();
+        assert_eq!(file.line_col(offset).0, 2);
+    }
 
     #[test]
     fn the_name_a_program_takes_from_a_derivation_name() {

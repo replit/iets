@@ -1,10 +1,26 @@
 //! What differs between operating systems, behind one interface. Callers
 //! never test the platform. The Linux backend uses the kernel's own
-//! facilities. The portable one gives the same answers more slowly.
+//! facilities. The portable one gives the same answers more slowly. WASI has
+//! one process, one thread, no permissions and no signals, so its backends
+//! answer as that one process would.
 
+#[cfg(target_os = "linux")]
+use rustix::fs::{CWD, readlinkat, readlinkat_raw};
+#[cfg(not(windows))]
+use rustix::fs::{FileType, fstat};
+#[cfg(target_os = "linux")]
+use rustix::io::Errno;
 use std::env;
 use std::ffi::OsStr;
-use std::fs::metadata;
+use std::fs::{metadata, read_link, symlink_metadata};
+#[cfg(not(windows))]
+use std::io::stderr;
+use std::io::{
+    self,
+    ErrorKind::{NotADirectory, NotFound},
+};
+#[cfg(target_os = "linux")]
+use std::mem::MaybeUninit;
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
@@ -25,25 +41,48 @@ pub mod context;
 #[cfg_attr(windows, path = "errno_windows.rs")]
 pub mod errno;
 #[cfg_attr(windows, path = "fault_windows.rs")]
+#[cfg_attr(target_os = "wasi", path = "fault_wasi.rs")]
 pub mod fault;
 #[cfg_attr(windows, path = "ffi_windows.rs")]
 mod ffi;
 #[cfg_attr(windows, path = "fs_windows.rs")]
+#[cfg_attr(target_os = "wasi", path = "fs_wasi.rs")]
 pub mod fs;
-#[cfg_attr(windows, path = "net_windows.rs")]
+#[cfg_attr(any(windows, target_os = "wasi"), path = "net_none.rs")]
 pub mod net;
 #[cfg_attr(windows, path = "process_windows.rs")]
+#[cfg_attr(target_os = "wasi", path = "process_wasi.rs")]
 pub mod process;
 pub mod tmp;
 #[cfg_attr(windows, path = "tty_windows.rs")]
+#[cfg_attr(target_os = "wasi", path = "tty_wasi.rs")]
 pub mod tty;
 #[cfg_attr(windows, path = "vm_windows.rs")]
+#[cfg_attr(target_os = "wasi", path = "vm_wasi.rs")]
 pub mod vm;
 pub mod winpath;
 
+pub(crate) use ffi::native_path;
 pub use ffi::{
     OsStrExt, OsStringExt, anchor_len, from_native, path_from_internal, path_to_internal,
 };
+#[cfg(windows)]
+pub(crate) use fs::stderr_file_id;
+
+/// The identity a regular file bound to process stderr has in the read set.
+#[cfg(not(windows))]
+pub(crate) fn stderr_file_id() -> Option<(u64, u64)> {
+    let stat = fstat(stderr()).ok()?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return None;
+    }
+    #[cfg(target_vendor = "apple")]
+    let dev = stat.st_dev as u64;
+    #[cfg(not(target_vendor = "apple"))]
+    let dev = stat.st_dev;
+    Some((dev, stat.st_ino))
+}
+
 pub use imp::{
     advise_huge, beneath, discard, futex_wait, futex_wake, note_allocator_arena, start_writeback,
 };
@@ -53,6 +92,30 @@ pub use vm::resident;
 #[cfg(test)]
 pub(crate) fn internal_string(p: &Path) -> String {
     String::from_utf8(path_to_internal(p)).expect("utf-8 path")
+}
+
+/// The target of a link, or `None` for a missing entry or a non-link.
+pub(crate) fn link_target(path: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    let at = native_path(path);
+    #[cfg(target_os = "linux")]
+    // Rustix allocates to convert longer input paths to C strings.
+    if path.len() < 256 && !path.contains(&0) {
+        let mut buf = [MaybeUninit::uninit(); 256];
+        return match readlinkat_raw(CWD, at.as_ref(), &mut buf) {
+            Ok((target, [])) => readlinkat(CWD, at.as_ref(), Vec::with_capacity(target.len() * 2))
+                .map(|t| Some(t.into_bytes()))
+                .map_err(Into::into),
+            Ok((target, _)) => Ok(Some(target.to_vec())),
+            Err(Errno::INVAL | Errno::NOENT | Errno::NOTDIR) => Ok(None),
+            Err(e) => Err(e.into()),
+        };
+    }
+    match symlink_metadata(&at) {
+        Ok(m) if m.is_symlink() => read_link(&at).map(|p| Some(path_to_internal(&p))),
+        Ok(_) => Ok(None),
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// The temporary directory, resolved. Windows hands out the short `RUNNER~1`

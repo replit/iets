@@ -77,7 +77,7 @@ section lists.
 | `-I P=PATH`, `--include P=PATH`, `-IP=PATH` | make `<P>` resolve to `PATH` |
 | `--impure`, `--no-pure-eval` | turn pure evaluation off; it is on by default, and the `pure` key in the user `iets.toml` changes that (`docs/reference/settings.md`) |
 | `--pure-eval` | turn pure evaluation on |
-| `--option NAME VALUE` | set a nix.conf setting. The evaluation and fetch settings apply (`docs/reference/settings.md`). A store setting gives one `ignored-setting` warning: these commands send a daemon no settings |
+| `--option NAME VALUE` | set a nix.conf setting. Store settings apply according to the command and builder (see `docs/reference/settings.md`). |
 | `--json-log-path PATH` | also write every log record to `PATH` |
 | `--log-format F` | `internal-json`, `raw`, `raw-with-logs`, `bar`, `bar-with-logs` |
 | `--show-trace` | put the trace into the JSON error records too |
@@ -95,7 +95,7 @@ section lists.
 | `--lint-root DIR` | report lint sites under `DIR` too |
 | `--lint-scope root\|all` | report sites in the lint roots only, or everywhere |
 | `--lint-absolute-path-literals MODE`, `--lint-short-path-literals MODE`, `--lint-url-literals MODE` | Nix's three lint settings |
-| `--readonly-mode` | holds for `eval`, which writes to no store; one `ignored-flag` warning on a command that writes to the store |
+| `--readonly-mode` | `eval` builds no import from derivation, so it writes to no store: an import whose output is not in the store is an error, as in Nix; one `ignored-flag` warning on a command that writes to the store |
 | `--experimental-features F`, `--extra-experimental-features F` | ignored, as every feature is always on |
 
 `-E` and a `FILE` together are the usage error
@@ -118,9 +118,12 @@ $ iets eval --impure $nixpkgs -A hello.name
   `cannot evaluate a function that has an argument without a value ('NAME')`.
 - A function whose arguments end in `...` gets every `--arg`, named or not.
 
-Without an attribute path, the top level is called only when you give an
-`--arg`, as in `nix-instantiate --eval FILE`. `search` and every native
-command work the same way. Classic mode follows each Nix command.
+For `iets eval`, explicit `--arg` and `--argstr` arguments also apply to
+the final selected function. Each repeated `-A` produces its value in order.
+
+Without an attribute path, `iets eval` calls a top-level function only
+when you supply an argument, as in `nix-instantiate --eval FILE`.
+Classic mode follows each Nix command.
 
 The lint flags are in `docs/reference/lints.md`. Pure evaluation is in
 `docs/explanation/evaluation.md`.
@@ -139,11 +142,15 @@ Evaluate and print the value. It takes the shared flags.
   is forced first, `--strict` or not, as `nix eval --json` does.
 - `--raw` turns the value into a string and prints the bytes with no
   quotes and no newline at the end.
+- `--builder URL` sets where an import from derivation builds: `daemon`,
+  `unix:///path`, `ssh-ng://[user@]host` or `grpc://host:port`. The
+  default is the `builder` setting.
 
 Streams and exit codes:
 
 - stdout: the value, with one newline at the end except under `--raw`.
-- stderr: warnings, lint lines, `--timings`.
+- stderr: warnings, lint lines, `--timings`, and the build lines of an
+  import from derivation.
 - Exit: 0, 1 on an evaluation error, 2 on a usage error.
 
 ## `build`
@@ -175,12 +182,19 @@ to evaluate stops the run before anything builds.
 | `--dry-run` | upload the closure, print the plan, build nothing |
 | `--json` | print the outcomes as one JSON object instead of the paths |
 | `-k`, `--keep-going` | with one root: build everything a failure does not block |
-| `--out NAME` | build the output `NAME` only; repeatable |
+| `-j N`, `--max-jobs N` | allow up to `N` simultaneous local builds; `auto` is the CPU count. The same as `--option max-jobs N` |
+| `--cores N` | tell builders how many cores to use via `NIX_BUILD_CORES`; 0 is all of them. The same as `--option cores N` |
+| `--out NAME` | request `NAME` from each derivation, plus any outputs its string contexts name; repeatable |
 | `--fetch-to DIR` | copy the outputs from the builder into `DIR` |
 | `-o`, `--out-link PATH` | bring the outputs into the local store and link them at `PATH`, `PATH-1`, ... |
 | `--source SP=LOCAL` | with a `DRV` argument: the local tree of the input source `SP` |
 
 It also takes the shared evaluation flags.
+
+The two parallelism flags apply over `daemon` and `unix://`. An `ssh-ng://`
+builder uses its own settings. A `grpc://` builder takes `timeout` and
+`max-silent-time`; its URL’s `max-builds` limits builds in flight.
+An unsupported store setting given with `--option` produces a warning.
 
 - stdout: one output path per line, in root order. With `--json`, the
   outcomes as one JSON object instead. With `--dry-run --json`, the plan.
@@ -248,7 +262,7 @@ iets search [INSTALLABLE] [FLAGS] REGEX...
 ```
 
 Print the packages whose attribute path, name or description match every
-`REGEX`. The output is Nix 2.34.8's, byte for byte. `^` matches every
+`REGEX`. The output is Nix 2.36.0's, byte for byte. `^` matches every
 package.
 
 ```
@@ -299,8 +313,9 @@ installable, as in Nix.
   `legacyPackages` and stops everywhere else; `iets search` skips
   anywhere. A feature iets does not have is not an evaluation error: under
   classic mode, it falls back to the real `nix`.
-- `iets search` calls the top level with your `--arg`s, so a package set
-  that is a function, such as nixpkgs' own `default.nix`, works as it is.
+- For a file or expression, `iets search` calls a top-level function with
+  an attribute-set parameter pattern using your arguments, or an empty set
+  when you supply none. This lets it search nixpkgs' own `default.nix`.
   `nix search` does not do that.
 
 A flake installable searches `packages.<system>` and
@@ -352,7 +367,9 @@ iets diff [FLAGS] -A X -A Y (-E EXPR | FILE | FLAKEREF)
 ```
 
 Print why two derivations are not the same. Use it instead of `nix-diff`.
-It builds nothing and writes nothing to the store. A derivation that an
+It builds only what an evaluated side imports. The derivations it makes
+to compare are not written to the store. An import build is: with the
+local daemon, its output lands in `/nix/store`. A derivation that an
 evaluation made is read from memory. Any other derivation is read from
 `/nix/store`.
 
@@ -399,7 +416,11 @@ other failure. This follows `diff(1)`. Every error has its code from
   are paired by name, so `hello` on one side pairs with `hello` on the
   other, and each pair is compared the same way, one level deeper. What is
   left over is added or removed. When both sides have the same input but
-  want different outputs of it, the pair gets a `wanted` field.
+  want different outputs of it, the pair gets a `wanted` field. For a
+  dynamic input, its key is a JSON Pointer to the output chain: `/out/first` means the
+  derivation reached through `out` and then `first`. Wanted outputs are
+  comma-separated names, or JSON array text if a name is empty or contains
+  a comma.
 
 The walk stops after `--depth` levels, and at a pair it has already shown,
 printing `(stopped: …; use --all)`.
@@ -515,7 +536,7 @@ The expression form also takes the shared evaluation flags.
   `nix store prefetch-file` gives you. Nothing is decompressed. With
   `--unpack`, you get the NAR hash of the unpacked tarball, which is what
   `fetchTarball`, `fetchzip` and `fetchFromGitHub` want. The archive can be
-  compressed with gzip, xz, zstd or bzip2. Zip files are not supported.
+  compressed with gzip, xz, zstd or bzip2, or a zip.
 - `iets prefetch -E EXPR`, `iets prefetch FILE -A ATTR` and
   `iets prefetch FLAKEREF#ATTR` evaluate to one fixed-output derivation and
   build it. The hash in the expression does not matter, so `hash = ""`,
@@ -569,11 +590,11 @@ iets eval-jobs [FLAGS] (-E EXPR | FILE | --flake FLAKEREF[#attr])
 ```
 
 Walk a jobset and print one JSON line per derivation, as nix-eval-jobs
-2.35.2 does: the same walk and the same lines. Newer nix-eval-jobs
-releases differ: 2.35.4 adds a `stats` key to every line, prints
-`requiredSystemFeatures` without `--show-input-drvs`, and quotes an `attr`
-element that is not an identifier (`names."7zip"`, where 2.35.2 writes
-`names.7zip`).
+2.35.4 does.
+Messages from `builtins.warn` and `builtins.trace` go to stderr only;
+nix-eval-jobs also attaches them to the line of the attribute that was
+evaluated, as `warnings` and `traces`. And with `--max-memory-size 0` the
+lines have no `stats`.
 
 | Flag | Status | Notes |
 |---|---|---|
@@ -595,10 +616,10 @@ element that is not an identifier (`names."7zip"`, where 2.35.2 writes
 | `--chunks M --chunk N`, `--chunk-depth D` | iets only | Evaluate part `N` (0 to M-1) of `M` parts of the tree, split at depth `D` (default 2). |
 | `--impure` | identical | Turns off the pure evaluation that `--flake` implies. |
 | `--show-trace` | accepted | The trace is always in the error text. With `--log-format internal-json` it also goes into the error records, as in Nix. |
-| `--option k v` | as for `eval` | `allow-import-from-derivation` and `eval-cache` hold on their own: iets never builds during evaluation (`docs/reference/settings.md`) and has no Nix evaluation cache. `restrict-eval`, the other client settings iets has nothing for, and every store setting (substituters) give one `ignored-setting` warning. |
+| `--option k v` | as for `eval` | `allow-import-from-derivation` is applied: an import builds on the `--eval-store`, and is an error with `--no-instantiate`. `eval-cache` holds on its own: iets has no Nix evaluation cache. `restrict-eval`, the other client settings iets has nothing for, and every store setting (substituters) give one `ignored-setting` warning. |
 | `--quiet`, `--verbose`, `--debug` | `--quiet` only | `--quiet` drops the stderr summary. `--verbose` and `--debug` give one `ignored-flag` warning: iets has one log level. |
 | `--log-format F` | accepted | `internal-json`: stderr is Nix's `@nix {...}` records, with a `code` and a `hint` on each error. `raw`, `raw-with-logs`, `bar`, `bar-with-logs`: plain lines. |
-| `--max-jobs N` | holds | It limits the builds of an import from derivation, and iets never builds during evaluation. |
+| `--max-jobs N` | identical | It limits the builds of an import from derivation. `0` refuses them. |
 | `--provenance` | iets only | Adds a `pos` key to each job: the `file:line:col` of the derivation, mapped back to your local tree (`docs/explanation/provenance.md`). nix-eval-jobs 2.35 has no such key, so the flag is off by default. |
 | `--reference-lock-file PATH` | supported, no merging | The root flake's lock is read from `PATH` instead of `DIR/flake.lock`. Nix locks the flake again, starting from `PATH`; iets takes `PATH` as the lock, so it must be complete for the inputs `flake.nix` declares. Nothing is written either way. |
 | `--override-input`, `--override-flake` | error | iets evaluates a flake from a complete lock file only. |
@@ -623,7 +644,7 @@ nix-eval-jobs. A job:
 
 | Key | Value |
 |:---|:---|
-| `attr` | the path elements joined with `.`; an element that contains a dot is wrapped in `"` |
+| `attr` | the path elements joined with `.`; an element that is not a plain identifier (a letter or `_`, then letters, digits, `_`, `'` and `-`) is wrapped in `"`, with `"`, `\` and `$` escaped |
 | `attrPath` | the same elements as a list |
 | `constituents`, `namedConstituents`, `globConstituents` | always present; filled only with `--constituents` on `_hydraAggregate` jobs |
 | `drvPath` | the derivation |
@@ -636,6 +657,10 @@ nix-eval-jobs. A job:
 | `extraValue` | with `--apply` |
 | `pos` | with `--provenance`: `file:line:col` of the derivation. iets only |
 | `stats` | from worker processes, as nix-eval-jobs 2.35.3 and later write it: `wallMs`, the time to evaluate the attribute, and `allocBytes`, the arena bytes that took. Nix counts its garbage collector's bytes instead. Work that attributes share counts toward the first one that needs it. Not present with `--max-memory-size 0` |
+
+Named constituents and constituent globs match the rendered `attr`. For a job
+whose path is `["quoted", "1Password"]`, use `quoted."1Password"` in the
+constituent string. The old spelling `quoted.1Password` no longer resolves.
 
 An error line:
 

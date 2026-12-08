@@ -2,16 +2,14 @@
 
 use crate::cli::render;
 use crate::error;
-use crate::trace::store::{Entry, Part};
-use crate::trace::{Obs, wire};
+use crate::trace::Obs;
+use crate::trace::store::Entry;
 
 use std::path::Path;
 
 /// One line per observation of an `entry` file, for debugging misses.
 pub fn cmd_cache_dump(file: &str) -> i32 {
-    let obs = Entry::open(Path::new(file))
-        .and_then(|e| e.part(Part::Readset))
-        .and_then(|b| wire::decode_readset(&b));
+    let obs = Entry::open(Path::new(file)).and_then(|e| e.readset());
     let Some(obs) = obs else {
         return error::Error::Cache(format!("{file} is not a cache entry")).report();
     };
@@ -20,8 +18,15 @@ pub fn cmd_cache_dump(file: &str) -> i32 {
     for o in &obs {
         match o {
             Obs::File {
-                path, size, hash, ..
-            } => render::line(&format!("file {} {size} {}", s(path), &hex(hash)[..16])),
+                path,
+                follow,
+                size,
+                hash,
+                ..
+            } => {
+                let kind = if *follow { "file" } else { "regular-file" };
+                render::line(&format!("{kind} {} {size} {}", s(path), &hex(hash)[..16]))
+            }
             Obs::Dir { path, hash } => {
                 render::line(&format!("dir {} {}", s(path), &hex(hash)[..16]))
             }
@@ -40,6 +45,11 @@ pub fn cmd_cache_dump(file: &str) -> i32 {
                 s(path),
                 target.as_deref().map_or("(none)".to_string(), s)
             )),
+            Obs::ReadLink { path, target } => render::line(&format!(
+                "readlink {} -> {}",
+                s(path),
+                target.as_deref().map_or("(none)".to_string(), s)
+            )),
             // the value is a keyed hash; the entry never holds it
             Obs::Env { name, value } => render::line(&format!(
                 "env {} {}",
@@ -52,6 +62,7 @@ pub fn cmd_cache_dump(file: &str) -> i32 {
                 query.argv().join(" "),
                 &hex(hash)[..16]
             )),
+            Obs::RevMapping { key, .. } => render::line(&format!("rev {}", hex(key))),
             Obs::Input { entry, version } => {
                 render::line(&format!("input {} v{version}", s(entry)))
             }

@@ -98,7 +98,7 @@ fn remove_attrs(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word>
         "while evaluating the second argument passed to builtins.removeAttrs",
     )?;
     if l.len == 0 {
-        return Ok(Word::from_ref(a));
+        return Ok(ev.arena.copy_attr_bindings(a));
     }
     // Each name is looked up in the set and its entry marked: sorting the
     // names took half the builtin on long lists.
@@ -121,9 +121,9 @@ fn remove_attrs(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word>
             removed += 1;
         }
     }
-    // nothing removed: the same entries, so the same set
+    // The bindings are fresh even when every member survives.
     if removed == 0 {
-        return Ok(Word::from_ref(a));
+        return Ok(ev.arena.copy_attr_bindings(flat));
     }
     if removed == src.len() {
         return Ok(ev.arena.mk_attrs_sorted_as(&[], Stat::AttrsRemove));
@@ -229,7 +229,7 @@ fn map_attrs(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
     for attr in a.iter() {
         let name = ev.sym_string(attr.sym);
         let v = ev.arena.mk_thunk_app2(f, name, attr.cell.get());
-        out.push((attr.sym, attr.pos, v));
+        out.push((attr.sym, Pos::NONE, v));
     }
     Ok(ev.arena.mk_attrs_sorted_as(&out, Stat::AttrsMap))
 }
@@ -263,17 +263,20 @@ fn list_to_attrs(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
             n.pos,
             "while evaluating the `name` attribute of an element of the list passed to builtins.listToAttrs",
         )?;
-        if !seen.insert(sym) {
-            continue;
+        if seen.insert(sym)
+            && let Some(v) = a.get(ev.s.value)
+        {
+            entries.push((sym, v.pos, v.cell.get()));
         }
-        let Some(v) = a.get(ev.s.value) else {
-            bail!(
-                ErrorKind::Type,
-                pos,
-                "attribute 'value' missing in a {{name=...; value=...;}} pair"
-            );
-        };
-        entries.push((sym, v.pos, v.cell.get()));
+    }
+    // Nix forces every name before it reports a missing value slot. Only the
+    // first pair for each name needs that slot, and its contents stay lazy.
+    if entries.len() != seen.len() {
+        bail!(
+            ErrorKind::Type,
+            pos,
+            "attribute 'value' missing in a {{name=...; value=...;}} pair"
+        );
     }
     entries.sort_by_key(|e| e.0);
     Ok(ev.arena.mk_attrs_sorted_as(&entries, Stat::AttrsListTo))

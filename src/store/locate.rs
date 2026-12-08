@@ -15,20 +15,38 @@ use crate::store::source::{SourceKind, SourceOrigin, SrcPath};
 
 #[derive(Default)]
 struct Slot {
-    prefetched: OnceLock<Option<BTreeSet<StorePath>>>,
+    loading: Mutex<()>,
     answer: OnceLock<BTreeSet<StorePath>>,
 }
 
-/// What the store answered for a path, kept for the life of the process: the
-/// references of a valid store path never change.
-static REFERENCES: Mutex<Option<HashMap<String, Arc<Slot>>>> = Mutex::new(None);
+impl Slot {
+    fn get_or_query(
+        &self,
+        query: impl FnOnce() -> Option<BTreeSet<StorePath>>,
+    ) -> Option<&BTreeSet<StorePath>> {
+        if let Some(refs) = self.answer.get() {
+            return Some(refs);
+        }
+        // A background prefetch and the first foreground reader share the
+        // lookup. A failed or missing answer leaves the slot available to retry.
+        let _guard = self.loading.lock().expect("references lookup");
+        if self.answer.get().is_none() {
+            self.answer.set(query()?).expect("locked empty slot");
+        }
+        self.answer.get()
+    }
+}
 
-fn slot(full: &str) -> (Arc<Slot>, bool) {
-    let mut kept = REFERENCES.lock().expect("references cache");
-    let table = kept.get_or_insert_with(HashMap::new);
-    match table.entry(full.to_string()) {
-        Entry::Occupied(e) => (e.get().clone(), false),
-        Entry::Vacant(e) => (e.insert(Arc::default()).clone(), true),
+#[derive(Default)]
+pub(crate) struct References(Mutex<HashMap<String, Arc<Slot>>>);
+
+impl References {
+    fn slot(&self, full: &str) -> (Arc<Slot>, bool) {
+        let mut table = self.0.lock().expect("references cache");
+        match table.entry(full.to_string()) {
+            Entry::Occupied(e) => (e.get().clone(), false),
+            Entry::Vacant(e) => (e.insert(Arc::default()).clone(), true),
+        }
     }
 }
 
@@ -36,16 +54,15 @@ fn slot(full: &str) -> (Arc<Slot>, bool) {
 /// answer. primops.cc:addPath needs them for a store path it is given with a
 /// context, and swallows `queryPathInfo`'s error the same way.
 pub fn references_of(path: &StorePath) -> BTreeSet<StorePath> {
+    references_in(path, &Session::current())
+}
+
+pub(crate) fn references_in(path: &StorePath, session: &Arc<Session>) -> BTreeSet<StorePath> {
     let full = path.to_string();
-    let (s, _) = slot(&full);
-    // a failed prefetch queries again
-    s.answer
-        .get_or_init(|| {
-            (s.prefetched.get_or_init(|| None).clone())
-                .or_else(|| query_references(&full))
-                .unwrap_or_default()
-        })
-        .clone()
+    let (s, _) = session.references.slot(&full);
+    s.get_or_query(|| query_references(&full, session))
+        .cloned()
+        .unwrap_or_default()
 }
 
 const MAX_PREFETCH: usize = 8;
@@ -57,17 +74,18 @@ pub fn prefetch_references(path: StorePath, session: Arc<Session>) {
         return;
     }
     let full = path.to_string();
-    let (s, new) = slot(&full);
+    let (s, new) = session.references.slot(&full);
     if new && STARTED.fetch_add(1, Ordering::Relaxed) < MAX_PREFETCH {
         thread::spawn(move || {
-            let _entered = session.enter();
-            s.prefetched.get_or_init(|| query_references(&full));
+            s.get_or_query(|| query_references(&full, &session));
         });
     }
 }
 
-fn query_references(full: &str) -> Option<BTreeSet<StorePath>> {
-    let info = source::local_daemon()?
+fn query_references(full: &str, session: &Arc<Session>) -> Option<BTreeSet<StorePath>> {
+    // The worker protocol sends daemon activities to the thread's log.
+    let _entered = session.enter();
+    let info = source::local_daemon(session)?
         .query_path_info(full, &mut |_| {})
         .ok()??;
     info.references
@@ -87,7 +105,7 @@ pub fn locate_in_store(
     let mut daemon = paths
         .iter()
         .any(|p| !overrides.contains_key(&p.to_string()))
-        .then(source::local_daemon)
+        .then(|| source::local_daemon(&Session::current()))
         .flatten();
     paths
         .iter()
@@ -128,4 +146,27 @@ pub fn locate_in_store(
             )))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_reference_query_is_retried_without_losing_valid_empty_answers() {
+        let reference =
+            StorePath::from_base_name("00000000000000000000000000000000-reference").unwrap();
+        for registered in [BTreeSet::from([reference]), BTreeSet::new()] {
+            let slot = Slot::default();
+            assert!(slot.get_or_query(|| None).is_none());
+            assert_eq!(
+                slot.get_or_query(|| Some(registered.clone())),
+                Some(&registered)
+            );
+            assert_eq!(
+                slot.get_or_query(|| panic!("registered answer should be reused")),
+                Some(&registered)
+            );
+        }
+    }
 }

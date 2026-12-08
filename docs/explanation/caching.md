@@ -13,6 +13,8 @@ directory with no daemon and no signature.
 | fetched inputs | `~/.cache/iets/inputs` | one file | the store path the lock implies |
 | Git clones | `~/.cache/iets/git` | one bare repository | the URL |
 | Git LFS objects | `~/.cache/iets/lfs` | one file | the object's sha256 |
+| fetched revisions | `~/.cache/iets/revs` | one file | the URL of the archive |
+| build outputs | `~/.cache/iets/outputs` | one directory | the output's store path |
 
 `--no-tracing-cache` and `--no-ir-cache` turn off one cache each, and
 `--no-cache`, `IETS_CACHE=0` and the `cache` setting turn off both. Nothing
@@ -117,6 +119,10 @@ Only `import` uses it. `scopedImport`, `-E` and a file with a `~/` path
 literal compile from source, and small files (`IETS_IR_MIN`) aren't cached, because
 the load costs what the compile costs.
 
+An IR hit replays the parser’s symbol order, including names removed by
+folding. Files that introduce a non-builtin symbol only during compilation
+are compiled from source because their symbol order can depend on earlier imports.
+
 The key holds the build id, so a new binary never reads an old entry. It
 also holds everything the compiler folds out of the evaluator's
 configuration, because a folded constant is stored by content: the system,
@@ -157,13 +163,32 @@ Every primop that looks at the world records one observation.
 
 | observation | recorded by | validated by |
 |---|---|---|
-| a file's size, mtime, ctime, device, inode and sha256 | `import`, `readFile`, `hashFile`, every `.drv` read | `lstat`; on a stat mismatch the file is rehashed and accepted if the hash matches |
+| a file's size, mtime, ctime, device, inode and sha256 | `import`, `readFile`, `hashFile`, every `.drv` read | check the target metadata. A different size invalidates the entry. Other metadata changes trigger a rehash |
+| a revision mapping's key, size and sha256 | a forge input fetched by `rev` alone | reread the record that selected both `narHash` and `lastModified`. A successful hit renews its GC timestamp |
 | a directory listing's hash | `readDir` | re-list and rehash |
 | a path's kind | `pathExists`, `readFileType`, the `default.nix` probe, every search-path candidate, every marker the SCM detection probed above a flake directory, a fetched store path that the store has as valid | re-stat |
 | a copied tree's NAR hash and stat hash | `./path` coerced to a string, `builtins.path`, `filterSource`, a flake's working tree, a `path:` input | recompute the stat hash with `lstat` only; on a mismatch re-dump the NAR with the recorded filter and compare. A `path:` input also records its newest mtime, which the evaluation sees as `lastModified`, and the same bytes with another date are a change |
+| a host path component followed during pure evaluation | the project path resolver | check the link text, including the absence of a link, before validating file contents |
 | a resolved symlink | `storePath`, `builtins.path` and `filterSource` when canonicalizing changed the path | canonicalize again |
 | an environment variable, as a keyed hash | `getEnv`; `HOME` when a `~/` literal is compiled | read it again and hash it again |
 | which query of which SCM was asked in which directory, and its exit status and output | the queries of the SCM that read a flake working tree or a repository; for git, `ls-files`, `status`, `rev-parse HEAD`, `show-ref --head` for a `ref`, and `config core.attributesFile` for `export-ignore` | ask the same query again, rehash |
+
+An explicit file import also records the final host links it follows.
+The resulting file name supplies the base for relative paths in that module.
+A directory import resolves the directory and then appends `default.nix`.
+On Unix, when a regular final-component observation immediately precedes a byte read at
+that same path, one file record validates both facts using a non-following stat.
+
+An in-place copy can preserve an old mtime while two writes share one ctime.
+The cache trusts file metadata when both timestamps were already over two
+seconds old at the start of the trace or validation that hashed the bytes.
+An earlier observation needs a fresh content check before it can use this shortcut.
+
+On Linux, a later write through an already dirty shared memory mapping can
+change file contents without changing the size, mtime or ctime. A tracing
+cache hit can then replay an old file value or the old store path of a tree
+containing that file. If an input can change this way, run
+`iets eval --no-tracing-cache` to read it again. The IR cache can stay on.
 
 What follows from an observation is not itself an observation. The date
 and the count of a revision follow from the revision, because a commit is
@@ -199,6 +224,12 @@ bytes. Validating a nixpkgs pinned that way costs two system calls, where one
 `lstat` per file would cost 0.51 s. A store path whose name is not the hash
 of its content, such as a build output, keeps its tree observation.
 
+A derivation output the run built, and anything read below it, is not an
+observation. The derivation fixes the output, and the derivation follows
+from what the run did observe. So a hit needs no output and no builder, even
+after a garbage collection. This assumes, as Nix does, that a rebuild gives
+the same files. `--no-tracing-cache` evaluates and builds again.
+
 A fetch records the kind of its store path only after it checked that the
 path is valid. A hit only stats the path again and asks no daemon: a valid
 path does not change, and the garbage collector deletes what it
@@ -227,14 +258,18 @@ runs in parallel, and the lowest-indexed failure wins, so one change
 always names the same thing. A run with no entry prints nothing. In
 classic mode the line stays off stderr and the record goes to
 `json-log-path` alone
-([Known divergences from Nix 2.34](../reference/divergences.md)).
+([Known divergences from Nix 2.36](../reference/divergences.md)).
+A command reports the invalidation after native evaluation. A process reading
+the notice from a pipe can change an input, just as a notice written directly
+to a file can change the bytes that the expression reads.
 
 The key is computed from the command *before* evaluation: the build id, the
 subcommand, the expression, or the path of the file or the flake directory,
 the `--arg` pairs, `-A`, `--strict`, `--json`, `--raw`, the lint levels, the
-search path, `builtins.currentSystem`, and the working directory only when a
-relative path literal can reach it. `--workers`, `--builder`, `--timings`
-and `--dry-run` are not in the key: they do not change the answer.
+search path, `builtins.currentSystem`, `builtins.storeDir`, and the working
+directory only when a relative path literal can reach it. `--workers`,
+`--builder`, `--timings` and `--dry-run` are not in the key: they do not
+change the answer.
 
 The key names the file by its path, and the same goes for a flake's
 `flake.nix` and `flake.lock`. They are in the read set like any other file,
@@ -245,16 +280,19 @@ about why, and leave an entry for every earlier version of the file until
 the sweep.
 
 Some things make a run uncacheable: `builtins.currentTime` (only if the
-program forces it) and every network fetcher without a hash.
+program forces it), every network fetcher without a hash, and a file read
+that produced a different byte count from its reported size.
 
 An entry is one file in a directory named by the key: a header with a
 checksum, then parts. `readset` holds the observations. `result` holds what a
 hit replays: the stdout bytes for `eval`, the root derivation paths for
 `build`, a store path or two for `nix develop` and `nix fmt`. A `build` entry
 adds `drvs` and `sources`, so a hit can still upload the closure, and
-`warnings` holds the lint warnings a hit replays. An `eval` entry leaves out
-`drvs` and `sources`, because nothing would read them back and writing the
-16 MB `drvs` of nixos-server cost 40 ms on every miss.
+`warnings` holds the lint warnings a hit replays. An `eval` with multiple
+`-A` selections also records each stdout write boundary, including empty
+raw values, so a failed write is reported for the same selection. An `eval`
+entry leaves out `drvs` and `sources`, because nothing would read them back
+and writing the 16 MB `drvs` of nixos-server cost 40 ms on every miss.
 
 One file makes the entry atomic. A killed writer leaves the previous entry
 untouched, and two writers of one key each publish a whole entry. The cost
@@ -313,7 +351,15 @@ leaves its observations in it, which at worst costs an extra miss.
 
 `builtins.trace` and `builtins.warn` write to stderr *during evaluation*,
 and a hit does not evaluate, so a hit prints none of them. Lint warnings
-are different: the entry records them, and a hit replays them.
+are different: the entry records them, and a hit replays them. If a recorded
+file read and the current stderr refer to the same regular file, the run
+evaluates again. A trace can append bytes before the expression reads them,
+even when stderr and the input use different hard links.
+
+`iets eval` waits for its helper workers before it saves the read set and
+lint records. A run that prints a builtin deprecation warning, such as the
+old `base32` spelling in `convertHash`, skips the cache write so the next
+evaluation can print that warning too.
 
 ## The input store: why it needs no trust
 
@@ -362,6 +408,16 @@ where a spool cost 247 MiB each. No tree is ever unpacked: with the index a
 full nixpkgs revision takes 7.7 s and 94 MB peak, unpacked 13.5 s and
 382 MB.
 
+`revs/` holds the NAR hash of each archive that was fetched by revision
+alone, one file per archive URL, so the archive is downloaded once. Unlike
+an input-store entry, these files are not verified: anyone who can write
+the cache directory can change which tree a revision maps to. Nix's fetcher
+cache is the same.
+
+`refs/` holds the commit that a forge named for an unlocked `getFlake`
+reference, one file per API URL. The age of the file is the age of the
+answer, and iets asks again after `tarball-ttl`.
+
 The sweep removes entries, and a collection under the store's lock then
 removes the packs no entry names and rewrites a pack that is mostly dead. A
 fetch that relied on a removed pack notices under the same lock and writes
@@ -384,6 +440,36 @@ Before a process downloads, it takes a lock on that tree's name. A second
 process that needs the same tree prints one line, blocks, and then reads the
 entry the first one stored. If the first fetch failed, the second downloads
 it itself. Different inputs still download in parallel.
+
+## The outputs cache: imports from a remote builder
+
+An import from derivation reads a build output during evaluation. When the
+local daemon builds it, the output is in `/nix/store` and iets reads it
+there.
+
+A remote builder (`ssh-ng://`, `grpc://`) builds into its own store. iets
+copies the output from the builder into `~/.cache/iets/outputs` and reads
+that copy, so the machine that evaluates can do without a Nix store and a
+daemon. Nix copies the output into its own store.
+
+Each output is one directory. Its name is the sha256 of the output's base
+name. It contains the output and `refs`, the store paths the output
+references, as registered on the builder. `refs` is the string context of
+everything the evaluation reads from the output. A wrong list would change
+derivation hashes, so iets always takes it from the builder. An entry is
+renamed into place once it is complete.
+
+**iets cannot verify an entry.** The store path of an input-addressed
+output is derived from its derivation, so the contents have no hash to
+check. iets trusts the builder that sent the output, as Nix trusts a build
+machine. Later runs reuse an entry. It stays until you delete its directory
+or the TTL sweep removes it.
+
+iets copies the rest of the closure lazily. When the evaluation reads a
+store path listed in `refs`, iets copies that path from the builder.
+Reading any other store path that is missing on this machine is an error.
+
+A tracing-cache entry is independent of the outputs cache.
 
 ## The roots store: GC roots iets owns
 
@@ -417,7 +503,7 @@ both default on and are separate switches, because the lifetimes differ. A
 shell root pins a large closure for as long as somebody keeps entering that
 project. A build root pins an output the caller is about to use. On the
 classic mode it diverges from Nix on purpose
-([Known divergences from Nix 2.34](../reference/divergences.md)), which is
+([Known divergences from Nix 2.36](../reference/divergences.md)), which is
 reason enough to turn it off there.
 
 Most of "Store safety" doesn't apply to roots. A
@@ -448,6 +534,7 @@ the newest mtime in the tree, so a rewrite to the same bytes is a new date.
 The input store holds trees whose content address is a flake `narHash`. It
 doesn't hold a substitutable-but-absent `/nix/store` path: `builtins.storePath`
 hands such a path to the daemon, which substitutes it before any read, and
-import-from-derivation is unsupported. `git` inputs are cloned into `git/` in the cache
+an import from derivation reads the output from `/nix/store` or from the
+outputs cache. `git` inputs are cloned into `git/` in the cache
 directory. The NAR hash of a source tree has no store of its own,
 because the tracing cache's tree observation already holds it.

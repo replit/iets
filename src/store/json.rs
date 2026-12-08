@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::str;
 
+use crate::json_string::{escape_error, unicode_escape};
 use crate::print::{json_escape_str, json_float};
 
 use super::drv::DrvError;
@@ -17,6 +18,45 @@ enum Node {
     Scalar(String),
     Array(Vec<usize>),
     Object(BTreeMap<String, usize>),
+}
+
+/// The `__json` value of a `.drv` as it is written, when Nix reads it as a
+/// JSON object, else Nix's error. The text is kept: its encoding is part of
+/// the derivation (parsed-derivations.cc:StructuredAttrs::parse).
+pub fn check_structured_attrs(text: &[u8]) -> Result<String, DrvError> {
+    normalise_structured_attrs(text)?;
+    // the parser stops at a NUL, so the bytes after it are not checked
+    String::from_utf8(text.to_vec())
+        .map_err(|_| DrvError("cannot process __json attribute: it is not UTF-8".into()))
+}
+
+/// The members of a `__json` object that `pick` gives a name, each with its
+/// value in the form Nix writes. Text that is no object has none.
+pub fn members(
+    text: &[u8],
+    pick: impl Fn(&str) -> Option<&'static str>,
+) -> Vec<(&'static str, String)> {
+    let mut p = Parser {
+        s: text,
+        i: 0,
+        nodes: Vec::new(),
+    };
+    let Ok(root) = p.document() else {
+        return Vec::new();
+    };
+    let Node::Object(map) = &p.nodes[root] else {
+        return Vec::new();
+    };
+    (map.iter())
+        .filter_map(|(key, id)| Some((pick(key)?, p.write(*id))))
+        .collect()
+}
+
+/// The part of a kept `__json` text that is the JSON document. nlohmann
+/// skips a byte order mark and stops at a NUL; serde_json does neither.
+pub fn document_of(text: &str) -> &str {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    text.split('\0').next().unwrap_or(text)
 }
 
 /// The `__json` value of a `.drv` in the form Nix writes it, or Nix's
@@ -51,9 +91,12 @@ struct Parser<'a> {
 
 impl Parser<'_> {
     fn err<T>(&self, what: &str) -> Result<T, DrvError> {
-        let before = &self.s[..self.i.min(self.s.len())];
+        Self::parse_error(what, &self.s[..self.i.min(self.s.len())], 1)
+    }
+
+    fn parse_error<T>(what: &str, before: &[u8], column_offset: usize) -> Result<T, DrvError> {
         let line = 1 + before.iter().filter(|&&b| b == b'\n').count();
-        let col = 1 + before.iter().rev().take_while(|&&b| b != b'\n').count();
+        let col = column_offset + before.iter().rev().take_while(|&&b| b != b'\n').count();
         Err(DrvError(format!(
             "cannot process __json attribute: [json.exception.parse_error.101] parse error at line {line}, column {col}: {what}"
         )))
@@ -206,21 +249,6 @@ impl Parser<'_> {
         }
     }
 
-    fn hex4(&mut self) -> Result<u32, DrvError> {
-        let Some(h) = self.s.get(self.i..self.i + 4) else {
-            return self.err("syntax error while parsing value - invalid string: '\\u' must be followed by 4 hex digits");
-        };
-        let Some(v) = str::from_utf8(h)
-            .ok()
-            .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
-            .and_then(|h| u32::from_str_radix(h, 16).ok())
-        else {
-            return self.err("syntax error while parsing value - invalid string: '\\u' must be followed by 4 hex digits");
-        };
-        self.i += 4;
-        Ok(v)
-    }
-
     fn string(&mut self) -> Result<String, DrvError> {
         self.i += 1;
         let mut out = String::new();
@@ -246,21 +274,17 @@ impl Parser<'_> {
                         Some(b'r') => out.push('\r'),
                         Some(b't') => out.push('\t'),
                         Some(b'u') => {
-                            let mut cp = self.hex4()?;
-                            if (0xD800..0xDC00).contains(&cp) {
-                                if !self.s[self.i..].starts_with(b"\\u") {
-                                    return self.err("syntax error while parsing value - invalid string: surrogate U+D800..U+DBFF must be followed by U+DC00..U+DFFF");
+                            let ch = match unicode_escape(self.s, &mut self.i,
+                                "surrogate U+D800..U+DBFF must be followed by U+DC00..U+DFFF",
+                                "surrogate U+DC00..U+DFFF must follow U+D800..U+DBFF",
+                            ) {
+                                Ok(ch) => ch,
+                                Err(reason) => {
+                                    let error = escape_error(self.s, self.i, reason);
+                                    return Err(DrvError(format!("cannot process __json attribute: {error}")));
                                 }
-                                self.i += 2;
-                                let lo = self.hex4()?;
-                                if !(0xDC00..0xE000).contains(&lo) {
-                                    return self.err("syntax error while parsing value - invalid string: surrogate U+D800..U+DBFF must be followed by U+DC00..U+DFFF");
-                                }
-                                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                            } else if (0xDC00..0xE000).contains(&cp) {
-                                return self.err("syntax error while parsing value - invalid string: surrogate U+DC00..U+DFFF must follow U+D800..U+DBFF");
-                            }
-                            out.push(char::from_u32(cp).expect("a scalar value"));
+                            };
+                            out.push(ch);
                         }
                         _ => return self.err("syntax error while parsing value - invalid string: forbidden character after backslash"),
                     }
@@ -274,12 +298,23 @@ impl Parser<'_> {
                         0xf0..=0xf4 => 4,
                         _ => 1,
                     };
-                    let Some(ch) = self
-                        .s
-                        .get(start..start + len)
-                        .and_then(|b| str::from_utf8(b).ok())
-                    else {
-                        return self.err("syntax error while parsing value - invalid string: ill-formed UTF-8 byte");
+                    let bytes = &self.s[start..(start + len).min(self.s.len())];
+                    let ch = match str::from_utf8(bytes) {
+                        Ok(ch) => ch,
+                        Err(e) => {
+                            // Count the offending byte, or the read past EOF.
+                            let bad = match (len, e.error_len()) {
+                                (1, _) => start,
+                                (_, Some(n)) => start + n,
+                                (_, None) => self.s.len(),
+                            };
+                            let end = (bad + 1).min(self.s.len());
+                            return Self::parse_error(
+                                "syntax error while parsing value - invalid string: ill-formed UTF-8 byte",
+                                &self.s[..end],
+                                usize::from(bad == self.s.len()),
+                            );
+                        }
                     };
                     out.push_str(ch);
                     self.i = start + len;
@@ -400,9 +435,9 @@ impl Parser<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::normalise_structured_attrs as norm;
+    use super::{check_structured_attrs, document_of, members, normalise_structured_attrs as norm};
 
-    /// What the `drv-oracle` of nix-conformance (Nix 2.34.8) wrote for
+    /// What the `drv-oracle` of nix-conformance (Nix 2.36.0) wrote for
     /// each `__json` text.
     #[test]
     fn as_nix_writes_it() {
@@ -441,20 +476,42 @@ mod tests {
     }
 
     #[test]
+    fn bytes_after_a_nul_are_no_panic() {
+        assert!(check_structured_attrs(b"{}\0\xff").is_err());
+        assert_eq!(check_structured_attrs(b"{}\0}").as_deref(), Ok("{}\0}"));
+        assert_eq!(document_of("\u{feff}{}\0}"), "{}");
+        let deep = format!(
+            r#"{{"a":1,"b":{}0{},"a": 2}}"#,
+            "[".repeat(300),
+            "]".repeat(300)
+        );
+        let pick = |key: &str| (key == "a").then_some("a");
+        assert_eq!(members(deep.as_bytes(), pick), [("a", "2".to_string())]);
+        assert!(members(b"[1]", pick).is_empty());
+    }
+
+    #[test]
     fn what_nix_refuses() {
-        let cases: [(&[u8], &str); 10] = [
+        let cases: &[(&[u8], &str)] = &[
             (b"[1]", "type must be object, but is array"),
             (b"null", "type must be object, but is null"),
             (br#"{"a":1e400}"#, "number overflow parsing '1e400'"),
             (b"{\"a\":\"x\0y\"}", "control character must be escaped"),
             (br#"{"a":"\ud800"}"#, "invalid string"),
-            (b"{\"a\":\"\xff\"}", "ill-formed UTF-8"),
+            (
+                b"{\"a\":\"\xff\"}",
+                "column 7: syntax error while parsing value - invalid string: ill-formed UTF-8",
+            ),
+            (b"{\"a\":\"\xe1\x80Z", "line 1, column 9:"),
+            (b"{\"a\":\"\xf0\x9f\x99", "line 1, column 10:"),
+            (b"{\"a\":\"\xe2\n", "line 2, column 0:"),
             (br#"{"a":1} x"#, "expected end of input"),
+            (br#"{"n":"\u1z00"}"#, "line 1, column 10:"),
             (b"", "unexpected end of input"),
             (br#"{"a":01}"#, "expected ',' or '}'"),
             (br#"{"a":1.}"#, "expected digit after '.'"),
         ];
-        for (text, err) in cases {
+        for &(text, err) in cases {
             let got = norm(text).unwrap_err().0;
             assert!(
                 got.starts_with("cannot process __json attribute: "),

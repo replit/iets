@@ -7,7 +7,8 @@ use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::ops::Index;
-use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::ptr;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use std::vec::IntoIter;
@@ -85,11 +86,11 @@ struct FilesInner {
     /// `list[i]` points at file `i`, stored before `len` publishes it, so
     /// a lookup takes no lock: compiles on every worker read the table, and
     /// a mutex around it was contended at eight workers.
-    list: *mut AtomicPtr<FileInfo>,
+    list: *mut Box<FileInfo>,
     len: AtomicUsize,
     adder: Mutex<Adder>,
-    /// Owns the entries, so references to them outlive the table.
-    heap: Arc<Heap>,
+    /// A table constructed in a session keeps its heap alive.
+    _heap: Arc<Heap>,
 }
 
 /// What only an add touches.
@@ -99,48 +100,54 @@ struct Adder {
     next_base: u32,
 }
 
-// SAFETY: the list holds atomics only, each written once before `len`
-// publishes it; the mapping lives as long as this.
-unsafe impl Sync for FilesInner {}
-unsafe impl Send for FilesInner {}
+// SAFETY: writers hold the adder lock and only initialize unpublished
+// slots. Readers acquire `len` before borrowing an immutable box.
+unsafe impl Sync for FilesInner where FileInfo: Send + Sync {}
+unsafe impl Send for FilesInner where FileInfo: Send + Sync {}
 
 impl Drop for FilesInner {
     fn drop(&mut self) {
+        // SAFETY: the last owner has exclusive access. Only this prefix
+        // has been initialized, and each slot owns its box.
+        let entries = ptr::slice_from_raw_parts_mut(self.list, *self.len.get_mut());
+        unsafe { ptr::drop_in_place(entries) };
         interner::unmap_per_sym(self.list);
     }
 }
 
+/// Includes the file's end-of-input position.
+fn source_span(len: usize) -> u32 {
+    assert!(len < u32::MAX as usize, "sources exceed 4 GiB");
+    len as u32 + 1
+}
+
 impl FilesInner {
     /// Appends `info`, its line table already made outside the lock.
-    fn push(&self, a: &mut Adder, mut info: FileInfo, src_len: usize) -> FileId {
+    fn push(&self, a: &mut Adder, mut info: FileInfo, span: u32) -> FileId {
         let n = self.len.load(Ordering::Relaxed);
         assert!(n < interner::MAX_SYMS, "too many files");
         let base = a.next_base;
-        a.next_base = base
-            .checked_add(src_len as u32 + 1)
-            .expect("sources exceed 4 GiB");
+        a.next_base = base.checked_add(span).expect("sources exceed 4 GiB");
         info.base = base;
-        let p: *const FileInfo = self.heap.keep(info);
-        // SAFETY: `n` is below the mapping's length, and only the holder of
-        // the adder lock writes past `len`.
-        unsafe { (*self.list.add(n)).store(p as *mut FileInfo, Ordering::Release) };
+        // SAFETY: the adder lock owns the next uninitialized slot, and
+        // readers cannot reach it until the release store below.
+        unsafe { self.list.add(n).write(Box::new(info)) };
         self.len.store(n + 1, Ordering::Release);
         FileId(n as u32)
     }
 
-    fn get(&self, i: usize) -> Option<&'static FileInfo> {
+    fn get(&self, i: usize) -> Option<&FileInfo> {
         if i >= self.len.load(Ordering::Acquire) {
             return None;
         }
-        // SAFETY: entries below `len` were stored before it, point into the
-        // session heap and are never written again.
-        Some(unsafe { &*(*self.list.add(i)).load(Ordering::Acquire) })
+        // SAFETY: entries below `len` were published before it. Their boxes
+        // remain at stable addresses for the lifetime of this table.
+        Some(unsafe { &**self.list.add(i) })
     }
 }
 
-/// Append-only table of loaded files: path, global base offset and line
-/// table only, never the source text. The entries live as long as the
-/// session.
+/// Append-only table owning each file's path, global base offset and line
+/// table. Lint reporting can also cache the source and its parsed tree.
 #[derive(Clone)]
 pub struct Files(Arc<FilesInner>);
 
@@ -151,7 +158,7 @@ impl Default for Files {
 }
 
 impl Files {
-    /// A table whose entries live in the session this thread entered.
+    /// A file table for the session this thread entered.
     pub fn new() -> Files {
         Files::in_heap(Session::current().heap.clone())
     }
@@ -164,7 +171,7 @@ impl Files {
                 ids: HashMap::new(),
                 next_base: 0,
             }),
-            heap,
+            _heap: heap,
         }))
     }
 
@@ -175,12 +182,13 @@ impl Files {
         if let Some(id) = self.0.adder.lock().unwrap().ids.get(path) {
             return *id;
         }
+        let span = source_span(src.len());
         let info = FileInfo::new(path.to_vec(), src, 0);
         let mut a = self.0.adder.lock().unwrap();
         if let Some(id) = a.ids.get(path) {
             return *id;
         }
-        let id = self.0.push(&mut a, info, src.len());
+        let id = self.0.push(&mut a, info, span);
         a.ids.insert(path.to_vec(), id);
         id
     }
@@ -188,17 +196,29 @@ impl Files {
     /// Register a text that `path` only names (`«string»`, `«arg»`): two
     /// texts may share a name.
     pub fn add_text(&self, path: &[u8], src: &[u8]) -> FileId {
+        let span = source_span(src.len());
         let info = FileInfo::new(path.to_vec(), src, 0);
-        self.0
-            .push(&mut self.0.adder.lock().unwrap(), info, src.len())
+        self.0.push(&mut self.0.adder.lock().unwrap(), info, span)
     }
 
-    pub fn get(&self, i: usize) -> Option<&'static FileInfo> {
+    /// Borrows a file from this table.
+    ///
+    /// ```compile_fail,E0515
+    /// fn retain(files: iets::parallel::shared::Files) -> &'static iets::eval::FileInfo {
+    ///     files.get(0).unwrap()
+    /// }
+    /// ```
+    pub fn get(&self, i: usize) -> Option<&FileInfo> {
         self.0.get(i)
     }
 
     /// The file whose base range holds `pos`, and the offset inside it.
-    pub fn file_of(&self, pos: Pos) -> Option<(&'static FileInfo, u32)> {
+    pub fn file_of(&self, pos: Pos) -> Option<(&FileInfo, u32)> {
+        let file = self.get(self.index_of(pos)?)?;
+        Some((file, pos.0 - file.base))
+    }
+
+    pub(crate) fn index_of(&self, pos: Pos) -> Option<usize> {
         if pos.is_none() {
             return None;
         }
@@ -214,8 +234,7 @@ impl Files {
                 hi = mid;
             }
         }
-        let f = self.0.get(lo.checked_sub(1)?)?;
-        Some((f, pos.0 - f.base))
+        lo.checked_sub(1)
     }
 
     pub fn len(&self) -> usize {
@@ -289,8 +308,9 @@ impl SymWords {
 
 /// Run-wide evaluation counters. Every fiber counts into plain fields on
 /// its own evaluator, which keeps the hot path free of atomics, and adds
-/// them here when it finishes a task. A stats line reads the sum, so what
-/// a helper fiber did is reported too (docs/reference/settings.md).
+/// them here when it finishes a task: the derivations always, the rest
+/// only with `IETS_STATS`. A stats line reads the sum, so what a helper
+/// fiber did is reported too (docs/reference/settings.md).
 #[derive(Default)]
 pub struct Totals {
     thunks: AtomicU64,
@@ -349,6 +369,11 @@ impl Totals {
             .fetch_add(c.compile.as_nanos() as u64, Ordering::Relaxed);
     }
 
+    /// The one count a run without stats reports (`--timings`).
+    pub fn add_derivations(&self, n: u64) {
+        self.derivations.fetch_add(n, Ordering::Relaxed);
+    }
+
     pub fn get(&self) -> Counts {
         Counts {
             thunks: self.thunks.load(Ordering::Relaxed),
@@ -383,5 +408,24 @@ impl Totals {
             counts: array::from_fn(|i| self.kind_counts.0[i].load(Ordering::Relaxed)),
             kind_bytes: array::from_fn(|i| self.kind_bytes.0[i].load(Ordering::Relaxed)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_span_includes_eof() {
+        assert_eq!(source_span(0), 1);
+        assert_eq!(source_span(u32::MAX as usize - 1), u32::MAX);
+    }
+
+    #[rstest::rstest]
+    #[case(u32::MAX as usize)]
+    #[case((u32::MAX as usize).saturating_add(1))]
+    #[should_panic(expected = "sources exceed 4 GiB")]
+    fn oversized_source_is_rejected(#[case] len: usize) {
+        source_span(len);
     }
 }

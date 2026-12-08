@@ -1,19 +1,78 @@
-# Known divergences from Nix 2.34
+# Known divergences from Nix 2.36
 
-iets aims to give you exactly what Nix 2.34.8 gives. This page lists every
+iets aims to give you exactly what Nix 2.36.0 gives. This page lists every
 place where it knowingly doesn't. Each entry says what differs, why, and how
 you can see it for yourself. Classic mode adds more, listed in
 `docs/reference/classic.md`.
 
-The reference is Nix 2.34.8, the `nixVersions.stable` of the nixpkgs in
-`flake.lock`. iets is not tested against a newer Nix: where Nix 2.35 or
-later changed a behavior, iets keeps the 2.34.8 one unless this page says
-otherwise.
+The reference is Nix 2.36.0, `nixVersions.nix_2_36` of the nixpkgs in
+`flake.lock`. The end-to-end tests, the cases of nix-conformance and the
+fuzz oracles all compare iets with it. iets is not tested against a newer
+Nix: where a later Nix changed a behavior, iets keeps the 2.36.0 one unless
+this page says otherwise.
+
+## What changed with the move from Nix 2.34
+
+Until version 0.3.0 the reference was Nix 2.34.8. In these places Nix
+changed between 2.34.8 and 2.36.0, and iets now gives the newer answer:
+
+- **A `.drv` file must be in canonical form** (the "Canonical form" part
+  of `doc/manual/source/protocols/derivation-aterm.md` in Nix). The
+  outputs, the input derivations, the input sources and the `env` entries
+  are in ascending order, with none twice. A newline, a carriage return,
+  a tab, `"` and `\` are written as an escape, and there is no other
+  escape. An output name, `system` and a store path have no escape at
+  all. The key of an input derivation ends in `.drv` and names an output.
+  The path of a fixed output is the one its hash gives. Nothing follows
+  the last `)`. Nix 2.34.8 read a file that broke these rules. Nix writes
+  only the canonical form, so a store made by Nix has no such file.
+- **`__json` is kept as written.** Nix 2.34.8 parsed the text and wrote
+  it again in its normal form. Nix 2.36.0 keeps the bytes, because they
+  are part of the hash (NixOS/nix#16284). So `{ "a" : 1 }` and `{"a":1}`
+  give two derivations.
+- **The options of a derivation are checked when it is made.** With
+  `__structuredAttrs`, Nix reads these options with a type:
+  `allowSubstitutes`, `preferLocalBuild`, `requiredSystemFeatures`,
+  `outputChecks`, `unsafeDiscardReferences`, `impureEnvVars`,
+  `__noChroot`, `__sandboxProfile`, `__impureHostDeps` and
+  `__darwinAllowLocalNetworking`. One of them with the wrong type is an
+  error: `allowSubstitutes = 0` gives `Expected JSON value to be of type
+  'boolean' but it is of type 'number': 0`. An `exportReferencesGraph`
+  that names no store path is an error with and without
+  `__structuredAttrs`. One difference stays: iets refuses one of these
+  options when its value is nested deeper than 128 levels, and Nix reads
+  it. The reason: the JSON reader that iets checks the options with stops
+  at that depth, and to let such a value pass is to skip the check. Only
+  a field that Nix ignores, such as an unknown one below `outputChecks`,
+  can be that deep and correct.
+- **A home path is canonical.** `~/a/../b` is `$HOME/b`. Nix 2.34.8 kept
+  the `..` (NixOS/nix#16651).
+- **A `github:`, `gitlab:` or `sourcehut:` reference with an unknown
+  query parameter is an error.** Nix 2.34.8 dropped the parameter
+  (NixOS/nix#15331).
+- **`builtins.nixVersion` is `"2.36.0"`.**
+- **`nix develop` and `nix print-dev-env`** give the environment that
+  Nix 2.36.0 builds. Its `get-env.sh` has another store path, so the
+  `-env` derivation and `NIX_GCROOT` differ from those of Nix 2.34.8.
+- **`nix search` prints colours only to a terminal**, or with
+  `CLICOLOR_FORCE` or `FORCE_COLOR`; `NO_COLOR` turns them off.
+- **In `--log-format internal-json`, the error of a missing attribute
+  has no position.** Nix 2.36.0 gives the place in a trace line.
+- **A download is tried again sooner** after a status that can pass:
+  408, 429 and the 5xx statuses other than 501, 505 and 511. The first
+  wait is at most 100 ms, and at most 5 s after 429 and 503. Each later
+  attempt of the same download has twice the limit of the one before it.
+  Nix 2.34.8 began at 250 ms, and at one minute for 429. The wait is a random part of that time, so many clients do
+  not all come back at one moment. When the server sends `Retry-After`,
+  the wait is that time plus the random part.
+- **The settings** are those of Nix 2.36.0. `download-attempts` is now an
+  alias of `filetransfer-retry-attempts`, and `impersonate-linux-26` is
+  gone.
 
 ## How parity is checked
 
 `checks.conformance` runs the cases of nix-conformance against the answers
-Nix 2.34.8 gave, including every entry of the regex and TOML corpora
+Nix 2.36.0 gave, including every entry of the regex and TOML corpora
 (`lang/corpora/`). `fuzz/conformance-known` lists the cases iets fails on
 purpose, each under its section of this page. The cases that need `--xml`
 output are skipped (`docs/reference/fuzz.md`).
@@ -80,10 +139,10 @@ recurses and a worker stack is 256 MiB. Nix has no limit.
 
 ## The `__json` derivation attribute
 
-iets parses the text with the `fromJSON` parser and writes it again, so
-the `.drv` holds the same normal form as Nix. That parser refuses a whole
-number above 9223372036854775807, which Nix keeps as an unsigned value and
-writes back unchanged. Only a hand-written `__json` can hold one:
+iets checks the text with the `fromJSON` parser and writes it to the
+`.drv` unchanged, as Nix does.
+That parser refuses a whole number above 9223372036854775807, which Nix
+reads as an unsigned value. Only a hand-written `__json` can hold one:
 `builtins.toJSON` cannot produce it.
 
 ## Bytes that are not UTF-8 in a derivation
@@ -123,7 +182,7 @@ in real stores, and `fuzz/conformance-known` lists the case.
 
 ## Reading a `.drv` file
 
-iets reads a `.drv` as Nix 2.34.8 does, with these exceptions. The
+iets reads a `.drv` as Nix 2.36.0 does, with these exceptions. The
 `drv-read` and `drv-gen` fuzz targets find each one; `fuzz/divergences.toml`
 names them.
 
@@ -147,15 +206,23 @@ names them.
   `/nix/store/<hash>Xname`: Nix's `StorePath` checks the length, the hash
   characters and the name, but not the byte between them (`path.cc`).
   iets refuses the path with `missing dash`. (`store-path-without-dash`)
-- **A store path that is not in canonical form**, such as
-  `/nix/store/<hash>-name/` or `/nix/store//<hash>-name`: Nix's
-  `parseStorePath` makes it canonical first (`canonPath`,
-  `store-dir-config.cc`), so it reads the path. iets refuses it with `is
-  not in the Nix store`. (`store-path-not-canonical`)
-- **Two outputs with one name:** Nix keeps the first
-  (`drv.outputs.emplace`, `derivations.cc`), iets keeps the last. This is
-  an iets bug. `drv-gen` gives each output its own name, and
-  the entry `drv-duplicate-output` hides every difference in the outputs.
+
+## A leftover tree at the path of a `fetchTarball`
+
+`builtins.fetchTarball` with a `sha256` knows its store path before the
+download. When a directory is at that path and the store has not
+registered it (a build or a copy that did not end), Nix 2.36.0 reads that
+directory and does not download. Its content is not checked against the
+hash. Nix 2.34.8 downloaded the archive.
+
+iets reads a path only when the store says it is valid, so it downloads
+the archive and gives the tree that the hash names. `fetchurl` is the same
+in both: neither takes such a file.
+
+The reason: the directory can be half of a tree, or a tree that someone
+changed. To read it gives a result that the `sha256` does not name, and
+the evaluation does not say so. iets keeps the rule that a store path is
+read only when it is valid.
 
 ## `builtins.genericClosure`
 
@@ -238,9 +305,9 @@ Both evaluators go through a set in symbol order, as in the entry "Which
 of several clashes an error names": a name's place is the time the
 evaluator first saw it.
 
-Nix 2.34.8 creates 52 symbols before any other (`StaticEvalSymbols`,
+Nix 2.36.0 creates 53 symbols before any other (`StaticEvalSymbols`,
 eval.hh), among them `""`, `key`, `system`, `builder`, `args`, `meta`,
-`self` and `description`. iets creates the same 52 first, in the same
+`self` and `description`. iets creates the same 53 first, in the same
 order, so both report `key` here:
 
 ```nix
@@ -249,7 +316,7 @@ order, so both report `key` here:
 
 iets creates the names `success`, `revCount` and `version` when it starts,
 and Nix only when it first needs them. With `success` in place of `key`,
-Nix reports `zz` and iets `success`. After the 52, each evaluator creates
+Nix reports `zz` and iets `success`. After the 53, each evaluator creates
 the names of its builtins in its own order. `builtins.toJSON` and
 `builtins.attrValues` go through the names in sorted order, so they agree.
 
@@ -261,7 +328,7 @@ identifier). The warning quotes the source and passes the text to
 `%` in the quoted text then fails in boost: `f "%" or` gives
 `error: boost::bad_format_string: format-string is ill-formed`, and
 `f "%d" or` gives `boost::too_few_args`. With more `%` signs a boost
-assertion fails and Nix aborts. This is a bug of Nix 2.34.8.
+assertion fails and Nix aborts. This is a bug of Nix, in 2.34.8 and in 2.36.0.
 iets parses both, as Nix does without the `%`.
 
 `fuzz/divergences.toml` holds this case as `percent-in-a-cursed-or` and
@@ -275,12 +342,14 @@ already evaluated variable (`Expr::maybeThunk`). iets keeps a value there
 instead of a thunk when it costs nothing to have it: a lambda, a folded
 `builtins.x`, a forced attribute of an attrset that is already forced
 (but not a function, see below), and `+` or `-` on ints that are
-already forced. The results are the same; only a
-printer that stops at thunks can see it. `nix-instantiate --eval` without
+already forced. A printer that stops at thunks can therefore show more
+of the value in iets. `nix-instantiate --eval` without
 `--strict` prints `[ builtins.nixPath (1 + 1) (x: x) ]` as
-`[ <CODE> <CODE> <CODE> ]`, and iets prints `[ [ ] 2 <LAMBDA> ]`. These are
-speed shortcuts, kept on purpose; `--strict`, `--json` and `nix eval`
-print the same.
+`[ <CODE> <CODE> <CODE> ]`, and iets prints `[ [ ] 2 <LAMBDA> ]`. These speed
+shortcuts are intentional. They can also change whether classic
+`nix-instantiate --eval --json` succeeds. For `[ (1 + 1) ]`, iets emits
+`[2]` and Nix reports that it cannot convert a thunk to JSON. Adding
+`--strict` gives `[2]` in both. Modern `nix eval --json` forces the value.
 
 `==` can see them too. In Nix, two elements that come from one slot are
 equal without a look inside, and a function equals only the function in
@@ -321,18 +390,6 @@ iets has no such `Value`, so it uses the slot. Using the list itself would
 turn the difference around, because Nix prints `let x = [ x ]; in x`
 as `[ [ «repeated» ] ]`, which needs two slots for one list.
 
-## The digits of a float in `toJSON`
-
-`builtins.toJSON` writes a float with the fewest digits that read back to
-the same double. Nix writes it with nlohmann's JSON library, whose Grisu2
-algorithm gives that shortest form for most doubles but not for all:
-`builtins.toJSON 4.200000000001e17` is `"4.2000000000009997e+17"` in Nix
-and `"4.200000000001e+17"` in iets. Both read back to the same double, but
-the bytes differ, so a JSON file that holds such a float has another hash.
-Matching Nix needs a port of Grisu2.
-
-`fuzz/divergences.toml` holds this case as `json-float-digits`.
-
 ## The limits of a run
 
 Both evaluators stop on a program that asks for too much, with the same
@@ -343,7 +400,8 @@ is the thread's, so `ulimit -s` sets the depth; iets gives the demand
 path 4 GiB and takes a much deeper recursion. A file of 400,000 `1 + 1`
 terms is an error in Nix and an answer in iets. A recursion that passes
 the call depth limit of 10000 gets `stack overflow; max-call-depth
-exceeded` instead.
+exceeded` instead. The [WebAssembly](../explanation/webassembly.md) build has
+much lower limits.
 
 `error: out of memory`, exit 1. Nix prints one or more
 `GC Warning: Out of Memory!` lines first, and iets adds its usual
@@ -362,11 +420,9 @@ code that branches on it (flake-compat) takes the `fetchTree` branch.
 
 The same holds for a derivation: `outputHashMode = "text"` needs
 `dynamic-derivations` in Nix, and `outputHashAlgo = "blake3"` needs
-`blake3-hashes`. iets gives the drvPath of each. Only with
-`dynamic-derivations` does Nix check `requiredSystemFeatures`. iets always
-does. The drv-eval fuzz target meets all three
-(`drv-eval-*-without-feature`). Its oracle has `ca-derivations` on,
-so `__contentAddressed` is compared.
+`blake3-hashes`. iets gives the drvPath of each. The drv-eval fuzz
+target meets both (`drv-eval-*-without-feature`). Its oracle has
+`ca-derivations` on, so `__contentAddressed` is compared.
 
 `builtins.outputOf` works. The one thing a run cannot do is read back a
 producer that it did not make and that is not in the store. Nix writes
@@ -396,10 +452,18 @@ nix. `fetchTarball` and `fetchTree` work for some inputs;
 
 `builtins.fetchurl` differs from Nix in these ways:
 
-- It needs a `sha256` in every mode. Nix needs one only in pure
-  evaluation, and keeps a file without one for `tarball-ttl`. In
-  classic mode an impure call without a `sha256` falls back to the real
-  nix. `iets prefetch URL` prints the hash.
+- A `Retry-After` header with a date is read only in the form
+  `Sun, 06 Nov 1994 08:49:37 GMT`. Nix reads every form that curl knows.
+  The reason: RFC 9110 (section 5.6.7) lets a server send only this form,
+  and a parser for the two obsolete forms is code with no known user. With
+  another form iets waits the time it had without the header.
+- `filetransfer-retry-jitter = false` has no effect: the wait is always
+  random. The reason: the transfer settings are the daemon's
+  (`docs/reference/settings.md`), and a fixed wait helps no one.
+- Without a `sha256`, an impure evaluation downloads the file each time.
+  Nix keeps it for `tarball-ttl`. The same holds for `fetchTarball` and
+  for a `tarball` input without a `narHash`. `iets prefetch URL` prints
+  the hash.
 - A hash mismatch exits with 1. Nix exits with 102.
 - A download error has iets's own text, not curl's.
 
@@ -427,6 +491,8 @@ ways:
 - A build copies the paths the builder lacks from the cache, with the
   cache's signatures. A NAR that does not match its narinfo fails the
   build, where Nix fails evaluation.
+- For a cached NAR, iets supports `none`, `br`, `bzip2`, `gzip`, `lz4`,
+  `lzip`, `xz` and `zstd` in the narinfo's `Compression` field.
 - A path that is not in the store yet cannot be read during evaluation.
 - `toPath` is not supported. In classic mode the call falls back to the
   real nix.
@@ -439,18 +505,29 @@ the revision without the real nix.
 
 ## Import from derivation
 
-iets never builds during evaluation. Reading a path whose string context
-names a derivation output (`import`, `readFile`, `pathExists` and the other
-builtins that read a file) fails when the output is not in the store. Nix
-builds the derivation first, unless `allow-import-from-derivation` is off.
-In classic mode iets falls back to the real nix, which applies that
-setting (`docs/reference/settings.md`). An output that is already in the
-store is read, as Nix reads it, and the `ifd-local-output` lint warns:
-another machine can give another result. Only an output whose path is known
-without a build counts, not a floating content-addressed one or one of a
-dynamic derivation. With `--no-tracing-cache`, iets does not keep the text
-of a `.drv` it made, so the output of such a derivation counts as missing
-unless the `.drv` is in the store. You can still `import` a `.drv` file.
+iets builds what an import needs and gets the same value as Nix. It
+differs in these cases:
+
+- A floating content-addressed or dynamic derivation is an error: iets
+  needs the output path before the build.
+- iets builds through a Nix daemon or a remote builder. With neither, an
+  import whose output is missing from the store fails, where Nix builds it
+  itself.
+- With more than one worker, iets starts the builds of several imports at
+  the same time, before the evaluation reaches them. If the evaluation
+  then fails, iets may have started a build that Nix would have skipped.
+  iets hides the output of such a build
+  (`docs/explanation/evaluation.md`).
+- With an `ssh-ng://` or `grpc://` builder, iets copies the output to
+  its cache (`~/.cache/iets/outputs` by default) and reads it there, where
+  Nix copies it into the local store (`docs/explanation/caching.md`). An
+  error about a file in the output shows its path in that directory.
+
+You can always `import` a `.drv` file.
+
+Observe it: `iets eval -E 'import (derivation { name = "x.nix"; system =
+builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "echo 42 > $out"
+]; })' --impure` prints `42` after it built `x.nix.drv`.
 
 ## An all-digit name in an `eval-jobs` attribute path
 
@@ -466,9 +543,9 @@ builder = "/bin/sh"; }; }` as the file of both tools.
 
 ## Flake references (`parseFlakeRef`, `flakeRefToString`, the command line)
 
-iets parses and renders the common schemes like Nix 2.34.8 (flakeref.cc,
+iets parses and renders the common schemes like Nix 2.36.0 (flakeref.cc,
 url.cc and the libfetchers schemes): indirect ids,
-`flake:`, `github:`, `gitlab:`, `path:` and absolute paths, `git:` and
+`flake:`, `github:`, `gitlab:`, `sourcehut:`, `path:` and absolute paths, `git:` and
 `git+…`, `tarball+…`, `file+…` and plain `http(s)`/`file` URLs, with the
 query parameters each scheme keeps. For valid input the output is Nix's.
 
@@ -492,7 +569,7 @@ Nix fails:
 Where iets errors, the wording is its own. Classic mode falls back
 to Nix for each of these:
 
-- `sourcehut:`, `hg+…` and any other scheme or type;
+- `hg+…` and any other scheme or type;
 - a URL authority with a character that is not unreserved (an IP literal
   `[::1]`, a `%XX` escape, a sub-delim), and a port that is not 1-65535;
 - a git `url` in `flakeRefToString` that is not a URL (scp-style
@@ -501,17 +578,6 @@ to Nix for each of these:
 `flakeRefToString` on a git input leaves out `keytype`, `publicKey` and
 `publicKeys`, which Nix renders only with the `verified-fetches`
 experimental feature on.
-
-## A root flake pinned by `rev`
-
-`git+file:///path?rev=SHA` is the tree of that commit, as it is in Nix
-(`docs/reference/flakes.md`). Its `flake.nix` and `flake.lock`, however,
-iets reads from the checkout at `/path`, not out of the commit: the lock
-decides what the evaluation fetches, so it is read before any tree is
-built. A checkout whose tracked `flake.nix` or `flake.lock` differs from
-the commit it is pinned to therefore evaluates against the files on disk,
-while Nix uses the commit's. CI pins a checkout to its own `HEAD`, where
-the two are the same file.
 
 ## `--reference-lock-file`
 
@@ -536,6 +602,14 @@ lock that only a full lock computation finds:
 
 nix-conformance's `flake/fail-*` cases refuse the stale locks the root's
 `flake.nix` can show.
+
+## A `flake.nix` that is not written as an attribute set
+
+Nix reads `flake.nix` without evaluating it: the file must be an attribute
+set as written, so `let … in { … }` is an error there. iets evaluates the
+file to an attribute set and accepts it. The attributes inside are checked
+as in Nix: an unknown top-level attribute, a `description` that is not a
+string, and an input attribute that needs evaluation are errors.
 
 ## Tarball inputs
 
@@ -564,18 +638,24 @@ Nix gives one: a clean tree with its full history. It differs in these ways:
   `revCount` of a locked input is silent unless `[lint.inputs.<node>]`
   gives the lint a level. Nix gives no warning. stdout, the `.drv` paths
   and the exit code do not change.
-- **The count is computed when the evaluation reads it.** Nix 2.34.8
-  counts the revisions of a git working tree before the evaluation
-  (git.cc:getAccessorFromWorkdir). iets counts when the evaluation reads
-  the attribute, as Nix 2.35 does (fetchTree.cc:emitLazyAttrThunk). So an
-  error of the count (a repository that lacks a commit) comes at the read.
-  An evaluation that does not read the attribute has no such error.
+- **The count is computed when the evaluation reads it**, as in Nix
+  (fetchTree.cc:emitLazyAttrThunk). So an error of the count (a repository
+  that lacks a commit) comes at the read. An evaluation that does not read
+  the attribute has no such error. Nix 2.34.8 counted the revisions of a
+  git working tree before the evaluation.
 
 Observe it: in a git repository, evaluate `toString self.revCount` from a
 flake with `iets eval` and with `nix eval`. stdout is the same, and only
 iets prints the `rev-count` warning. `--lint rev-count=off` removes it.
 `tests/e2e_flake.rs` compares the value with Nix on a clean tree, a dirty
 tree and a shallow clone.
+
+## A symlinked flake subdirectory
+
+Nix 2.36 rejects a local Git flake reference with `?dir=alias` when `alias`
+is a symlink. iets follows links within the source tree and uses the
+resolved directory in `self.outPath`. A link that leads outside the source
+tree fails evaluation.
 
 ## Pure evaluation of a project with no flake
 
@@ -628,6 +708,10 @@ outside its own tree therefore needs `--impure`. A relative `path:` input
 that stays in the root is not affected. The check comes before `/nix/store`
 and the input store are asked, so it does not depend on what a cache holds.
 
+A `path` input is fetched from outside the root in one case, as in Nix: its
+`path` is the store path named `source` that its `narHash` was made from.
+Any other store path is forbidden, whatever `narHash` is given.
+
 Inside the root two things differ:
 
 - A source below the root flake's directory is read through the root tree,
@@ -647,7 +731,7 @@ hash of the file. `tests/pure.rs` has the cases.
 
 ## Daemon protocol versions
 
-Nix 2.34.8's client talks to a daemon of protocol 1.18 or newer
+Nix 2.36.0's client talks to a daemon of protocol 1.18 or newer
 (`WorkerProto::minimum`, worker-protocol.cc). iets needs 1.35 and refuses
 an older daemon at the handshake with
 `the Nix daemon speaks protocol 1.N; this client needs 1.35 or newer`.
@@ -658,7 +742,7 @@ nix-conformance below 1.35 are in `fuzz/conformance-known`.
 
 ## Padding in a NAR from the daemon
 
-For `NarFromPath`, Nix 2.34.8's client copies the NAR with `copyNAR`
+For `NarFromPath`, Nix 2.36.0's client copies the NAR with `copyNAR`
 (src/libutil/archive.cc). It parses into a `NullFileSystemObjectSink`,
 which skips the contents of a file with their padding and does not check
 that the padding is zero. iets reads the NAR in full and refuses
@@ -668,7 +752,7 @@ that the padding is zero. iets reads the NAR in full and refuses
 
 ## A store path without a dash
 
-Nix 2.34.8 takes the name of a store path from the bytes after the 32
+Nix 2.36.0 takes the name of a store path from the bytes after the 32
 characters of the hash part, and does not check that the byte between them
 is `-` (path.cc:StorePath::StorePath). So `/nix/store/<hash>6n-` is a
 valid store path to Nix, with the name `n-`. iets refuses it with
@@ -685,7 +769,7 @@ own evaluation cache for flakes is keyed on the locked fingerprint and is
 off for a dirty tree, `-f` and `--expr`; iets's is keyed on the command and
 validated by what the run read. stdout and the exit code of a hit are those
 of the run that wrote the entry, which `tests/classic_cache.rs`
-compares with Nix 2.34.8.
+compares with Nix 2.36.0.
 
 On stderr:
 
@@ -745,8 +829,6 @@ Class 1 covers these flags:
 | `--indirect`, `--add-drv-link` | Nix does nothing with them either (`nix-build.cc`: "obsolete"; `nix-instantiate.cc`: an empty statement). |
 | `--no-gc-warning` on `nix-build`, `nix-shell` | Only `nix-instantiate` prints that warning. `nix-instantiate` implements the flag. |
 | `--no-location` | It changes `--xml` output only, and `--xml` falls back. |
-| `--readonly-mode` on `iets eval` | `iets eval` writes to no store. |
-| `-j`, `--cores`, `-k`, `-K` on `nix eval`, `nix-instantiate`, `nix derivation show`, `eval-jobs` | These commands build nothing: iets never builds during evaluation. The building commands send the four values to the daemon. |
 | `--experimental-features`, `--extra-experimental-features` | Every feature is always on (see "Experimental-feature builtins"). |
 | `--show-trace`, `--log-format bar` | iets always prints the full trace, and renders builds its own way; `docs/reference/classic.md` lists both. |
 
@@ -754,6 +836,12 @@ These flags are not ignored:
 
 - `nix develop -j N`, `--cores N`, `-k` reach the daemon that builds the
   shell.
+- `-j`, `--cores`, `-k`, `-K` on `nix eval`, `nix-instantiate`,
+  `nix derivation show` and `eval-jobs` reach the daemon that builds their
+  imports. `eval-jobs --no-instantiate` and read-only
+  `nix-instantiate --eval` build nothing.
+- `--readonly-mode` on `iets eval` turns off import builds, so it writes to
+  no store.
 - `nix-instantiate --store URL` falls back when `URL` names another
   daemon; `--eval` does not need a store and stays.
 
@@ -762,8 +850,9 @@ These flags are not ignored:
 `docs/reference/settings.md` has the rules. A setting that acts in the Nix
 client and that iets has nothing for falls back in classic mode and
 gives one `ignored-setting` warning in iets's own commands. A store setting
-given to `iets build`, `eval-jobs` or `print-dev-env` with `--option` gives
-one too, because those commands send a daemon no settings.
+given to `eval-jobs` or `print-dev-env` with `--option` gives one too,
+because those commands send a daemon no settings. For `iets build`, the
+warning depends on the builder transport (`docs/reference/builders.md`).
 
 ### A flake's `nixConfig`
 
@@ -860,7 +949,7 @@ stdout and the exit code are the same.
 ## Errors, exit codes and `--log-format internal-json`
 
 `docs/reference/errors.md` has the codes and the record format. These
-things differ from Nix 2.34:
+things differ from Nix 2.36:
 
 - **Build exit codes.** `iets build` exits 100, 101, 102 or 104 on a
   failed build (`failingExitStatus`) through a daemon, where Nix exits 1.

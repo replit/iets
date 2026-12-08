@@ -10,13 +10,14 @@ mod hermetic;
 
 use std::env;
 use std::fs;
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::symlink;
+use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, Output, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::{Child, Output};
+use std::time::Duration;
 
 use e2e::{Builder, Store, checks_flake, ok, stderr, stdout};
 use serde_json::Value;
@@ -60,43 +61,44 @@ fn start() -> Option<Grpc> {
     };
     let s = Store::start_with(&[])?;
     let b = s.builder("b", &[("max-jobs", "4")]);
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ready_path = s.dir().join("ready");
+    let ready = UnixDatagram::bind(&ready_path).unwrap();
+    ready
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
     let log = s.dir().join("grpc.log");
     let f = fs::File::create(&log).unwrap();
+    // The daemon accepts a bound listener on fd 3 using systemd socket activation.
+    let activate = r#"LISTEN_FDS=1 LISTEN_PID=$$ exec "$@" 3<&0 </dev/null"#;
+    let mut c = s.nix("sh");
+    c.args(["-c", activate, "sh", &bin]);
     // --proxy-store is what the native RPCs read and write: the chroot store
     // itself, since through the socket a LocalFSStore resolves real paths
     // under the store dir
-    let mut c = s.nix(&bin);
-    c.args(["--listen", &format!("127.0.0.1:{port}")])
+    c.args(["--listen", &addr.to_string()])
         .arg("--proxy-socket")
         .arg(b.socket())
         .args(["--proxy-store", &b.store()])
-        .stdin(Stdio::null())
+        .env("NOTIFY_SOCKET", ready_path)
+        .stdin(OwnedFd::from(listener))
         .stdout(f.try_clone().unwrap())
         .stderr(f)
         .process_group(0);
     let daemon = c.spawn().unwrap();
-    let mut g = Grpc {
-        url: format!("grpc://127.0.0.1:{port}?insecure=1"),
+    let g = Grpc {
+        url: format!("grpc://{addr}?insecure=1"),
         s,
         b,
         log,
         daemon,
     };
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        let exited = g.daemon.try_wait().unwrap().is_some();
-        assert!(
-            !exited && Instant::now() < deadline,
-            "nix-grpc-daemon did not start: {}",
-            g.log()
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
+    let mut message = [0; 32];
+    let n = ready
+        .recv(&mut message)
+        .unwrap_or_else(|e| panic!("{e}: {}", g.log()));
+    assert_eq!(&message[..n], b"READY=1");
     Some(g)
 }
 
@@ -214,6 +216,49 @@ fn classic_nix_build() {
     }
 }
 
+/// Each build request carries `max-silent-time` (4a194545), and the daemon
+/// enforces it: a build silent for 20 s, with a limit of 2 s, gets the
+/// farm's own `TimedOut` verdict, and no warning that the setting is ignored.
+#[test]
+fn the_farm_enforces_the_build_limits() {
+    let Some(g) = start() else { return };
+    let s = &g.s;
+    let nix = farm(s);
+    let mut classic = s.iets_as(&nix);
+    classic.env("IETS_NIX_FALLBACK", "never").args([
+        "build",
+        "--store",
+        &g.url,
+        "--eval-store",
+        "auto",
+        "--no-link",
+    ]);
+    let mut native = s.iets();
+    native.args(["build", "--builder", &g.url, "--no-tracing-cache"]);
+    for (mode, mut cmd) in [("classic", classic), ("native", native)] {
+        let quiet = s.write(
+            &format!("c8/{mode}.nix"),
+            &format!("derivation {{ name = \"iets-grpc-e2e-quiet-{mode}-@NONCE@\"; system = \"@SYSTEM@\"; builder = \"@SHELL@\"; args = [ \"-c\" \"end=$((SECONDS + 20)); while [ $SECONDS -lt $end ]; do :; done; echo > $out\" ]; }}\n"),
+        );
+        let o = cmd
+            .args(["--option", "max-silent-time", "2", "-f"])
+            .arg(&quiet)
+            .output()
+            .unwrap();
+        let err = stderr(&o);
+        assert!(!o.status.success(), "{err}\n{}", g.log());
+        assert!(
+            err.contains("timed out after 2 seconds"),
+            "{err}\n{}",
+            g.log()
+        );
+        assert!(
+            !err.contains("setting 'max-silent-time' is ignored"),
+            "{err}"
+        );
+    }
+}
+
 /// A set of checks gets the same verdicts over grpc as over the worker
 /// protocol on the same store.
 #[test]
@@ -252,6 +297,45 @@ fn the_same_verdicts_as_the_worker_protocol() {
     assert!(gerr.contains(&format!("{}.bad", e2e::system())), "{gerr}");
     assert!(gerr.contains("about to fail"), "{gerr}");
     assert!(gerr.contains("building fb-chain"), "{gerr}");
+}
+
+/// An import builds on the farm and is read from the outputs cache.
+#[test]
+fn an_import_builds_on_the_farm() {
+    let Some(g) = start() else { return };
+    let s = &g.s;
+    // the scripts end in a builtin (tests/e2e_ifd.rs says why)
+    s.write(
+        "ifd.nix",
+        r#"let
+  drv = name: script: derivation {
+    inherit name;
+    system = "@SYSTEM@";
+    builder = "@SHELL@";
+    PATH = (import ./pkgs/env.nix).path;
+    args = [ "-c" "echo building ${name} @NONCE@; ${script}" ];
+  };
+  dep = drv "grpc-dep" "echo dep > $out";
+  out = drv "grpc-far" "mkdir $out; echo ${dep} > $out/refs; echo '{ a = 6 * 7; }' > $out/default.nix";
+in {
+  path = out.outPath;
+  value = (import out).a;
+  refs = builtins.attrNames (builtins.getContext (builtins.readFile "${out}/refs"));
+}
+"#,
+    );
+    let o = (s.iets().args(["eval", "--builder", &g.url]))
+        .args(["--json", "--strict", "--no-tracing-cache", "ifd.nix"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}\n{}", stderr(&o), g.log());
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["value"], 42);
+    let refs = v["refs"].as_array().unwrap();
+    assert_eq!(refs.len(), 1, "{refs:?}");
+    assert!(refs[0].as_str().unwrap().ends_with("-grpc-dep"), "{refs:?}");
+    let out = v["path"].as_str().unwrap();
+    assert!(!fs::exists(out).unwrap(), "the output stays on the farm");
 }
 
 #[test]

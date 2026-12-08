@@ -11,13 +11,16 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::ptr;
 use std::str::from_utf8;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use std::{fs, mem, ptr};
+use std::{fs, io, mem};
 
 pub use error::{Error, ErrorKind, EvalResult, Pos};
 
+use crate::build::outputs::Pulled;
+use crate::build::realise::{self, Realiser};
 use crate::builtins::derivation::DrvState;
 use crate::builtins::{self, store_hooks};
 use crate::compile::cache::{self, IrCache};
@@ -31,6 +34,7 @@ use crate::lint::coerce::{or_non_attrs, read_through_copy};
 use crate::lint::{self, Diag, Lints, purity};
 use crate::parallel::shared::{ArenaUse, Counts, Files, SharedMap, SymWords, Totals};
 use crate::profile::{self, Stack};
+use crate::remote::worker::{Options, Transport};
 use crate::runtime::arena::{self, STAT_NAMES, Stat};
 #[cfg(feature = "stats2")]
 use crate::runtime::census;
@@ -49,7 +53,16 @@ use crate::syntax::symbol::{FxHashMap, FxHashSet, Interner, Sym};
 use crate::trace::{self, Trace, store};
 use crate::{argv, config, parallel, syntax};
 
+#[cfg(not(target_os = "wasi"))]
 pub const MAX_CALL_DEPTH: u32 = 10000;
+/// A page cannot set the stack of WebAssembly, and what runs out of it ends
+/// the instance: stop while that can still be an error. This value holds in
+/// the web workers of Firefox 158 and Chromium 156 with the most stack that
+/// parsing, `fromJSON` or a regex can add at the limit. Chromium trapped at
+/// 1250. On this target `deeper` counts more than calls, so plain recursion
+/// stops at about 250 Nix calls.
+#[cfg(target_os = "wasi")]
+pub const MAX_CALL_DEPTH: u32 = 1000;
 
 /// Virtual path prefix for the embedded corepkgs (`<nix/fetchurl.nix>`).
 pub struct CorePkgs;
@@ -57,18 +70,9 @@ impl CorePkgs {
     pub const PREFIX: &[u8] = b"/__corepkgs__/";
 }
 
-/// Where a compiled text comes from, which decides its `Files` entry.
-#[derive(Clone, Copy, PartialEq)]
-enum Origin {
-    /// A file: one entry per path.
-    File,
-    /// A text a pseudo-path names (`«string»`, `«arg»`): one entry per text.
-    Text,
-    /// An embedded text: one entry per text, never linted.
-    Internal,
-}
-
 pub struct FileInfo {
+    #[cfg(feature = "stats2")]
+    census_id: usize,
     pub path: Vec<u8>,
     pub base: u32,
     pub line_starts: Vec<u32>,
@@ -84,6 +88,8 @@ impl FileInfo {
     pub(crate) fn new(path: Vec<u8>, src: &[u8], base: u32) -> FileInfo {
         let line_starts = newline_starts(src).unwrap_or_else(|| syntax::line_starts(src));
         FileInfo {
+            #[cfg(feature = "stats2")]
+            census_id: census::next_file_id(),
             path,
             base,
             line_starts,
@@ -130,13 +136,13 @@ impl FileInfo {
 fn newline_starts(src: &[u8]) -> Option<Vec<u32>> {
     let mut starts = Vec::with_capacity(src.len() / 32 + 2);
     starts.push(0u32);
-    let mut cr = 0u64;
     let (blocks, rest) = src.as_chunks::<64>();
     let mut off = 0u32;
     for b in blocks {
         let (mut nl, r) = masks64(b);
-        cr |= r;
-        starts.reserve(nl.count_ones() as usize);
+        if r {
+            return None;
+        }
         while nl != 0 {
             starts.push(off + nl.trailing_zeros() + 1);
             nl &= nl - 1;
@@ -150,24 +156,25 @@ fn newline_starts(src: &[u8]) -> Option<Vec<u32>> {
             _ => {}
         }
     }
-    (cr == 0).then_some(starts)
+    Some(starts)
 }
 
-/// The bits of the `\n` and of the `\r` bytes of a block.
+/// The newline positions and whether the block needs CR-aware handling.
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn masks64(b: &[u8; 64]) -> (u64, u64) {
-    let (mut nl, mut cr) = (0u64, 0u64);
+fn masks64(b: &[u8; 64]) -> (u64, bool) {
+    let mut nl = 0u64;
     // SAFETY: SSE2 is part of x86_64, and each load reads 16 bytes of `b`.
     unsafe {
         let (n, r) = (_mm_set1_epi8(b'\n' as i8), _mm_set1_epi8(b'\r' as i8));
+        let mut cr = _mm_setzero_si128();
         for i in 0..4 {
             let v = _mm_loadu_si128(b.as_ptr().add(16 * i).cast::<__m128i>());
             nl |= u64::from(_mm_movemask_epi8(_mm_cmpeq_epi8(v, n)) as u16) << (16 * i);
-            cr |= u64::from(_mm_movemask_epi8(_mm_cmpeq_epi8(v, r)) as u16) << (16 * i);
+            cr = _mm_or_si128(cr, _mm_cmpeq_epi8(v, r));
         }
+        (nl, _mm_movemask_epi8(cr) != 0)
     }
-    (nl, cr)
 }
 
 /// As on x86_64, with NEON. NEON has no movemask: each compare is anded
@@ -176,7 +183,7 @@ fn masks64(b: &[u8; 64]) -> (u64, u64) {
 /// at 2.8 GB/s on hackage-packages.nix, this at 7.2 (Apple M4).
 #[cfg(target_arch = "aarch64")]
 #[inline]
-fn masks64(b: &[u8; 64]) -> (u64, u64) {
+fn masks64(b: &[u8; 64]) -> (u64, bool) {
     // SAFETY: NEON is part of aarch64, and the load reads the 64 bytes of `b`.
     unsafe {
         let v = vld1q_u8_x4(b.as_ptr());
@@ -187,19 +194,17 @@ fn masks64(b: &[u8; 64]) -> (u64, u64) {
             vceqq_u8(v.2, n),
             vceqq_u8(v.3, n),
         ]);
-        let cr = bits64([
-            vceqq_u8(v.0, r),
-            vceqq_u8(v.1, r),
-            vceqq_u8(v.2, r),
-            vceqq_u8(v.3, r),
-        ]);
-        (nl, cr)
+        let cr = vorrq_u8(
+            vorrq_u8(vceqq_u8(v.0, r), vceqq_u8(v.1, r)),
+            vorrq_u8(vceqq_u8(v.2, r), vceqq_u8(v.3, r)),
+        );
+        (nl, vmaxvq_u8(cr) != 0)
     }
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline]
-fn masks64(b: &[u8; 64]) -> (u64, u64) {
+fn masks64(b: &[u8; 64]) -> (u64, bool) {
     masks64_scalar(b)
 }
 
@@ -220,22 +225,22 @@ fn bits64(m: [uint8x16_t; 4]) -> u64 {
 /// `masks64` a byte at a time: the other targets', and the tests' reference.
 #[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 #[inline]
-fn masks64_scalar(b: &[u8; 64]) -> (u64, u64) {
-    let (mut nl, mut cr) = (0u64, 0u64);
+fn masks64_scalar(b: &[u8; 64]) -> (u64, bool) {
+    let (mut nl, mut cr) = (0u64, false);
     for (j, &c) in b.iter().enumerate() {
         nl |= u64::from(c == b'\n') << j;
-        cr |= u64::from(c == b'\r') << j;
+        cr |= c == b'\r';
     }
     (nl, cr)
 }
 
-/// The symbols Nix 2.34.8 creates before any other, in its order
+/// The symbols Nix 2.36.0 creates before any other, in its order
 /// (eval.hh, `StaticEvalSymbols::preallocate`). A set's attributes are in
 /// symbol order, and `==` on two sets compares them in that order, so
 /// which of a differing and a throwing attribute it meets first depends on
 /// it: `{ a = 1; meta = throw "t"; } == { a = 2; meta = 1; }` throws in
 /// Nix. The names must stay first and in this order.
-const NIX_STATIC_SYMBOLS: [&[u8]; 52] = [
+const NIX_STATIC_SYMBOLS: [&[u8]; 53] = [
     b"<with>",
     b"outPath",
     b"drvPath",
@@ -280,6 +285,7 @@ const NIX_STATIC_SYMBOLS: [&[u8]; 52] = [
     b"path",
     b"prefix",
     b"outputSpecified",
+    b"requiredSystemFeatures",
     b"__sub",
     b"__lessThan",
     b"__mul",
@@ -318,6 +324,8 @@ pub struct WellKnown {
 pub struct Evaluator {
     pub(crate) arena: Arena,
     pub interner: Interner,
+    /// The symbol prefix every evaluator with these builtins starts with.
+    initial_symbols: usize,
     pub files: Files,
     pub globals: Globals,
     pub root_env: &'static EnvObj,
@@ -331,6 +339,9 @@ pub struct Evaluator {
     /// `(prefix, path)` entries, `-I` first then `NIX_PATH`.
     search_path: Vec<(Vec<u8>, Vec<u8>)>,
     pub call_depth: u32,
+    /// `__toString` calls this fiber made coercing a value, for
+    /// `derivationStrict` to tell which attributes ran one.
+    pub to_string_calls: u32,
     /// `MAX_CALL_DEPTH`, or 0 in a profiled run: the call path's one
     /// compare picks the profiled copy.
     call_limit: u32,
@@ -341,13 +352,15 @@ pub struct Evaluator {
     current_system: &'static str,
     pub nr_thunks: u64,
     pub nr_function_calls: u64,
+    conditional_set: Option<(&'static LambdaIr, IrRef)>,
     pub nr_store_adds: u64,
     pub t_compile: Duration,
-    /// Where those counters and `drv.nr_derivations` go when this fiber
-    /// finishes a task. Shared, so a stats line covers every fiber.
+    /// Where `drv.nr_derivations`, and with `IETS_STATS` those counters, go
+    /// when this fiber finishes a task. Shared, so a count covers every fiber.
     totals: Arc<Totals>,
-    /// `IETS_STATS`: a stats line will read the arena totals, so a switch
-    /// folds into them. Nothing else does, so a normal run skips the fold.
+    /// `IETS_STATS`: a stats line will read the arena totals and the
+    /// counters, so a switch folds them. Nothing else does, so a normal run
+    /// skips the fold (`fold_counters` keeps the derivations).
     fold_arenas: bool,
     /// One shared context-free string per symbol, made on first use.
     sym_strings: SymWords,
@@ -364,9 +377,12 @@ pub struct Evaluator {
     pub project_markers: SharedMap<Vec<u8>, bool>,
     /// Lint levels (docs/reference/lints.md).
     lint_config: lint::Config,
+    pub(crate) lint_enabled: lint::allow::Mask,
     /// The warnings emitted so far.
     pub lints: Lints,
     pub drv: DrvState,
+    /// Import-from-derivation builds.
+    pub realise: Realiser,
     pub par: parallel::Ctx,
     /// This fiber's shadow stack for the sampled profile.
     prof: Stack,
@@ -401,12 +417,12 @@ pub struct Evaluator {
 }
 
 /// A position in a record, `file:line:column`, the way an error names one.
-pub enum At {
-    Known(&'static [u8], u32, u32),
+pub enum At<'a> {
+    Known(&'a [u8], u32, u32),
     None,
 }
 
-impl Field for At {
+impl Field for At<'_> {
     fn write(self, out: &mut Vec<u8>) {
         let start = out.len();
         match self {
@@ -441,6 +457,9 @@ pub struct Known {
     pub root: bool,
     /// From `builtins.fetchClosure`: a build sends it to a store that lacks it.
     pub fetched: Option<Arc<Fetched>>,
+    /// A realised output read from the outputs cache. Not an origin: the
+    /// builder has it, so no upload ships it.
+    pub pulled: Option<Arc<Pulled>>,
 }
 
 impl SharedMap<StorePath, Known> {
@@ -448,12 +467,32 @@ impl SharedMap<StorePath, Known> {
         self.lock().get(p)?.origin.clone()
     }
 
+    /// Where a read under `p` goes instead of the store. The flag is true for
+    /// a copied output.
+    pub fn at(&self, p: &StorePath) -> Option<(SrcPath, bool)> {
+        let t = self.lock();
+        let k = t.get(p)?;
+        match (&k.origin, &k.pulled) {
+            (Some(o), _) => Some((o.at.clone(), false)),
+            (None, Some(p)) => Some((SrcPath::fs(p.root.clone(), None), true)),
+            (None, None) => None,
+        }
+    }
+
+    /// The copy reads under `p` go to.
+    pub fn pulled(&self, p: &StorePath) -> Option<Arc<Pulled>> {
+        self.lock().get(p)?.pulled.clone()
+    }
+
+    pub fn add_pulled(&self, p: StorePath, pulled: Arc<Pulled>) {
+        self.lock().entry(p).or_default().pulled = Some(pulled);
+    }
+
     pub fn add(&self, p: StorePath, o: SourceOrigin) {
         self.lock().entry(p).or_default().origin = Some(o);
     }
 
-    /// A path that is simply on disk, such as a realised derivation output:
-    /// pure evaluation may read it (primops.cc:realiseContext's `allowPath`).
+    /// A path that is simply on disk: pure evaluation may read it.
     pub fn add_on_disk(&self, p: StorePath) {
         self.lock().entry(p).or_default();
     }
@@ -464,7 +503,7 @@ impl SharedMap<StorePath, Known> {
 
     pub fn all_fetched(&self) -> HashMap<StorePath, Arc<Fetched>> {
         (self.lock().iter())
-            .filter_map(|(p, k)| Some((p.clone(), k.fetched.clone()?)))
+            .filter_map(|(p, k)| k.fetched.clone().map(|v| (p.clone(), v)))
             .collect()
     }
 
@@ -513,7 +552,7 @@ impl SharedMap<StorePath, Known> {
         self.lock()
             .iter()
             .filter(|(_, k)| k.origin.as_ref().and_then(|o| o.at.local()).is_none())
-            .filter_map(|(p, k)| Some((p.clone(), k.flake.clone()?)))
+            .filter_map(|(p, k)| k.flake.clone().map(|v| (p.clone(), v)))
             .collect()
     }
 
@@ -521,7 +560,7 @@ impl SharedMap<StorePath, Known> {
     pub fn origins(&self) -> HashMap<StorePath, SourceOrigin> {
         self.lock()
             .iter()
-            .filter_map(|(p, k)| Some((p.clone(), k.origin.clone()?)))
+            .filter_map(|(p, k)| k.origin.clone().map(|v| (p.clone(), v)))
             .collect()
     }
 }
@@ -532,15 +571,17 @@ macro_rules! bail {
     };
 }
 use crate::sys;
+use crate::trace::Kind as FileKind;
 pub(crate) use bail;
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::{
-    uint8x16_t, vandq_u8, vceqq_u8, vdupq_n_u8, vgetq_lane_u64, vld1q_u8, vld1q_u8_x4, vpaddq_u8,
-    vreinterpretq_u64_u8,
+    uint8x16_t, vandq_u8, vceqq_u8, vdupq_n_u8, vgetq_lane_u64, vld1q_u8, vld1q_u8_x4, vmaxvq_u8,
+    vorrq_u8, vpaddq_u8, vreinterpretq_u64_u8,
 };
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
-    __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+    __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
+    _mm_setzero_si128,
 };
 use std::hint;
 
@@ -572,10 +613,14 @@ pub struct EvalConfig {
     lints: lint::Config,
     ir_cache: Option<Arc<IrCache>>,
     keep_aterm: bool,
+    drv_source: bool,
     keep_site: bool,
     dump_dir: Option<PathBuf>,
     trace: bool,
     trace_store: Option<store::Store>,
+    builds: bool,
+    builder: realise::Builder,
+    builder_options: Option<Options>,
 }
 
 impl Default for EvalConfig {
@@ -590,10 +635,14 @@ impl Default for EvalConfig {
             lints: Default::default(),
             ir_cache: None,
             keep_aterm: true,
+            drv_source: false,
             keep_site: true,
             dump_dir: None,
             trace: false,
             trace_store: None,
+            builds: false,
+            builder: realise::Builder::Configured,
+            builder_options: None,
         }
     }
 }
@@ -663,6 +712,14 @@ impl EvalConfig {
         self
     }
 
+    pub(crate) fn configured_search_path(&self) -> &[(Vec<u8>, Vec<u8>)] {
+        &self.search_path
+    }
+
+    pub(crate) fn configured_lints(&self) -> &lint::Config {
+        &self.lints
+    }
+
     pub fn lint_root(mut self, dir: &[u8]) -> EvalConfig {
         self.lints.add_root(dir);
         self
@@ -674,11 +731,47 @@ impl EvalConfig {
         self
     }
 
+    /// Build what an import from derivation needs (`build::realise`). Off,
+    /// only an output already in the store is read.
+    pub fn builds(mut self, on: bool) -> EvalConfig {
+        self.builds = on;
+        self
+    }
+
+    /// `--builder`. `None` falls back to the `builder` setting, then to
+    /// nix.conf's `store`.
+    pub fn builder(mut self, url: Option<String>) -> EvalConfig {
+        self.builder = url.map_or(realise::Builder::Configured, realise::Builder::Url);
+        self
+    }
+
+    /// The command's own store as the builder, with every parameter of its
+    /// URL.
+    pub fn builder_transport(mut self, transport: Transport) -> EvalConfig {
+        self.builder = realise::Builder::Transport(transport);
+        self
+    }
+
+    /// The command's `SetOptions`, so an import builds with the same
+    /// settings as its roots. `None` takes them from nix.conf.
+    pub fn builder_options(mut self, options: Option<Options>) -> EvalConfig {
+        self.builder_options = options;
+        self
+    }
+
     /// Keep the ATerm text of every derivation for instantiation, the
     /// cache, `--dump-drvs` and `build`. Off for runs that only print
     /// paths: 331 MB on the outpaths chunk (docs/explanation/evaluation.md).
     pub fn keep_aterm(mut self, keep: bool) -> EvalConfig {
         self.keep_aterm = keep;
+        self
+    }
+
+    /// Without `keep_aterm`: keep what each derivation was made of, so an
+    /// import from derivation can render the ATerms it uploads
+    /// (`builtins::derivation::materialize`).
+    pub fn keep_drv_source(mut self, keep: bool) -> EvalConfig {
+        self.drv_source = keep;
         self
     }
 
@@ -721,12 +814,19 @@ impl EvalConfig {
         &self.session
     }
 
-    /// `system` and `pure-eval` shape the builtins, so they are fixed
-    /// before `builtins::install` (docs/reference/settings.md).
-    pub fn build(self) -> Evaluator {
+    /// Start the native store lookups shared by subsequent uses of this session.
+    pub(crate) fn prefetch_search_path(&self) {
         if !self.pure {
             prefetch_store_entries(&self.search_path, &self.session);
         }
+    }
+
+    /// `system` and `pure-eval` shape the builtins, so they are fixed
+    /// before `builtins::install` (docs/reference/settings.md).
+    pub fn build(self) -> Evaluator {
+        self.prefetch_search_path();
+        // the evaluator's session, which a stats line reads too
+        let fold_arenas = self.session.settings().stats >= 1;
         let mut arena = Arena::in_heap(self.session.heap.clone());
         let mut interner = Interner::in_heap(self.session.heap.clone());
         for name in NIX_STATIC_SYMBOLS {
@@ -755,6 +855,7 @@ impl EvalConfig {
         let mut ev = Evaluator {
             arena,
             interner,
+            initial_symbols: 0,
             files: Files::in_heap(self.session.heap.clone()),
             globals: Globals {
                 table: FxHashMap::default(),
@@ -770,6 +871,7 @@ impl EvalConfig {
                 self.search_path
             },
             call_depth: 0,
+            to_string_calls: 0,
             call_limit: if self.session.profile.on() {
                 0
             } else {
@@ -781,18 +883,26 @@ impl EvalConfig {
             current_system: self.system,
             nr_thunks: 0,
             nr_function_calls: 0,
+            conditional_set: None,
             nr_store_adds: 0,
             t_compile: Duration::ZERO,
             totals: Default::default(),
-            fold_arenas: Session::current().settings().stats >= 1,
+            fold_arenas,
             sym_strings: SymWords::new(),
             src_to_store: Default::default(),
             known: Default::default(),
             input_names: Default::default(),
             project_markers: Default::default(),
+            lint_enabled: self.lints.enabled_anywhere(),
             lint_config: self.lints,
             lints: Default::default(),
-            drv: DrvState::new(self.keep_aterm, self.keep_site, self.dump_dir),
+            drv: DrvState::new(
+                self.keep_aterm,
+                self.keep_site,
+                self.dump_dir,
+                self.drv_source,
+            ),
+            realise: Realiser::new(self.builds, self.builder, self.builder_options),
             par: Default::default(),
             prof: Default::default(),
             trace: if self.trace {
@@ -810,6 +920,7 @@ impl EvalConfig {
             session: self.session,
         };
         builtins::install(&mut ev);
+        ev.initial_symbols = ev.interner.len();
         if ev.session.profile.on() {
             ev.prof = Stack::sampling();
             ev.session.profile.names(&ev.files, &ev.interner);
@@ -889,6 +1000,16 @@ impl Evaluator {
         &self.trace
     }
 
+    /// Runs `f` with no lint and no read set: work the run did once already.
+    pub(crate) fn muted<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let lints = mem::replace(&mut self.lint_enabled, 0);
+        let trace = mem::take(&mut self.trace);
+        let r = f(self);
+        self.lint_enabled = lints;
+        self.trace = trace;
+        r
+    }
+
     #[inline]
     pub fn ir_cache(&self) -> Option<&Arc<IrCache>> {
         self.ir_cache.as_ref()
@@ -901,7 +1022,7 @@ impl Evaluator {
     }
 
     /// The file holding `pos` and the offset inside it.
-    pub fn file_of(&self, pos: Pos) -> Option<(&'static FileInfo, u32)> {
+    pub fn file_of(&self, pos: Pos) -> Option<(&FileInfo, u32)> {
         self.files.file_of(pos)
     }
 
@@ -920,11 +1041,14 @@ impl Evaluator {
     pub fn compile_source(
         &mut self,
         path: &[u8],
-        src: Vec<u8>,
+        src: impl AsRef<[u8]>,
         base_dir: &[u8],
         extra_scope: Option<&[Sym]>,
     ) -> EvalResult<IrRef> {
-        self.compile_source_inner(path, src, base_dir, extra_scope, Origin::Text)
+        let src = src.as_ref();
+        let file = self.files.add_text(path, src);
+        let lints = self.compile_lints(path);
+        self.compile_source_inner(file, src, base_dir, extra_scope, Some(&lints))
             .map(|(ir, _, _)| ir)
     }
 
@@ -936,38 +1060,37 @@ impl Evaluator {
         base_dir: &[u8],
         extra_scope: Option<&[Sym]>,
     ) -> EvalResult<IrRef> {
-        self.compile_source_inner(path, src, base_dir, extra_scope, Origin::File)
+        let file = self.add_file(path, &src);
+        let lints = self.compile_lints(path);
+        self.compile_source_inner(file, &src, base_dir, extra_scope, Some(&lints))
             .map(|(ir, _, _)| ir)
     }
 
     /// `compile_source` for an embedded source (corepkgs, `call-flake.nix`):
     /// never linted.
     pub fn compile_internal(&mut self, path: &[u8], src: &[u8]) -> EvalResult<IrRef> {
-        self.compile_source_inner(path, src.to_vec(), b"/", None, Origin::Internal)
+        let file = self.files.add_text(path, src);
+        self.compile_source_inner(file, src, b"/", None, None)
             .map(|(ir, _, _)| ir)
     }
 
-    /// `compile_source` plus whether a `~/` path literal was compiled and
-    /// the lint diagnostics, already reported.
+    /// `compile_source` plus whether to bypass the IR cache and the lint
+    /// diagnostics, already reported.
     fn compile_source_inner(
         &mut self,
-        path: &[u8],
-        src: Vec<u8>,
+        file: FileId,
+        src: &[u8],
         base_dir: &[u8],
         extra_scope: Option<&[Sym]>,
-        origin: Origin,
+        lints: Option<&lint::Config>,
     ) -> EvalResult<(IrRef, bool, Vec<Diag>)> {
-        let file = match origin {
-            Origin::File => self.add_file(path, &src),
-            Origin::Text | Origin::Internal => self.files.add_text(path, &src),
-        };
         let base = self.files[file.0 as usize].base;
-        let ast = syntax::parse(&src, file, &mut self.interner)
+        let ast = syntax::parse(src, file, &mut self.interner)
             .map_err(|e| Error::boxed(ErrorKind::Parse, e.msg, Pos(base + e.span.start)))?;
+        let parsed = self.interner.file_symbols.as_ref().map_or(0, |s| s.len());
         self.files[file.0 as usize].set_allows(ast.allows.clone());
         let t0 = Instant::now();
         let before = self.arena.bytes_allocated;
-        let lints = (origin != Origin::Internal).then(|| self.config_for_file(path));
         let mut c = Compiler::new(
             &ast,
             &mut self.arena,
@@ -975,7 +1098,7 @@ impl Evaluator {
             &self.globals,
             base,
             base_dir,
-            lints.as_ref(),
+            lints,
         );
         let r = c.compile_root(extra_scope);
         let used_home = c.used_home.get();
@@ -998,7 +1121,19 @@ impl Evaluator {
             self.session.profile.note_ir(ir);
         }
         self.report_diags(&diags);
-        Ok((ir, used_home, diags))
+        // Recursive bindings and formal defaults compile in symbol order.
+        // If folding them interns a name the parser never saw, which name
+        // comes first can depend on the imports preceding this file.
+        // The same compilation order can also change the order of warnings.
+        let bypass_ir = used_home
+            || diags.len() > 1
+            || self.interner.file_symbols.as_ref().is_some_and(|symbols| {
+                symbols
+                    .iter()
+                    .skip(parsed)
+                    .any(|s| s.0 as usize >= self.initial_symbols)
+            });
+        Ok((ir, bypass_ir, diags))
     }
 
     /// `compile_source` for an imported file, through the IR cache when it is on.
@@ -1006,7 +1141,8 @@ impl Evaluator {
     /// gets after the scope rule, so a store file under `scope = "root"` keys like
     /// an unlinted one. It carries the compile's lint warnings, which a load
     /// reports again, and the file's `# iets: allow` table for the runtime lints.
-    /// Files with `~/` paths bypass it. Embedded corepkgs are never linted.
+    /// Files with `~/` paths or an explicit base other than `dir_of(path)` bypass
+    /// it. Embedded corepkgs are never linted.
     pub fn compile_file(
         &mut self,
         path: &[u8],
@@ -1019,17 +1155,17 @@ impl Evaluator {
         let Some(cache) = self.ir_cache.clone() else {
             return self.compile_path(path, src, base_dir, None);
         };
-        if src.len() < cache.min_size {
+        if src.len() < cache.min_size || base_dir != dir_of(path) {
             return self.compile_path(path, src, base_dir, None);
         }
         let t0 = Instant::now();
-        let lint_key = self.config_for_file(path).compile_key();
+        let lints = self.compile_lints(path);
         let key = cache.key(
             path,
             &src,
             self.current_system,
             &self.store_dir,
-            &lint_key,
+            &lints.compile_key(),
             self.pure(),
         );
         let file = self.add_file(path, &src);
@@ -1042,7 +1178,7 @@ impl Evaluator {
                 .stats
                 .note(Stat::Ir, self.arena.bytes_allocated - before);
             if loaded.is_none() {
-                cache.discard(&key);
+                cache.discard_rejected(&key, Some(&bytes));
             }
             if let Some((ir, diags, allows)) = loaded {
                 self.files[file.0 as usize].set_allows(allows);
@@ -1061,16 +1197,23 @@ impl Evaluator {
                 return Ok(ir);
             }
         }
-        let (ir, used_home, diags) =
-            self.compile_source_inner(path, src, base_dir, None, Origin::File)?;
+        self.interner.file_symbols = Some(Box::default());
+        let compiled = self.compile_source_inner(file, &src, base_dir, None, Some(&lints));
+        let symbols = self.interner.file_symbols.take().expect("compiling a file");
+        let (ir, bypass_ir, diags) = compiled?;
         let t1 = Instant::now();
         let allows = self.files[file.0 as usize].allows();
-        if !used_home && let Some(bytes) = cache::serialize(self, ir, base, &diags, allows) {
-            cache.write(&key, &bytes);
-        }
+        let stored = !bypass_ir
+            && cache::serialize_file(self, ir, base, &diags, allows, *symbols)
+                .is_some_and(|bytes| cache.store(&key, &bytes));
         if cache.stats {
+            let (action, phase) = if stored {
+                ("store", "write")
+            } else {
+                ("compile", "cache")
+            };
             errln!(
-                "ir-cache store {} {}us (write {}us)",
+                "ir-cache {action} {} {}us ({phase} {}us)",
                 String::from_utf8_lossy(path),
                 (t1 - t0).as_micros(),
                 t1.elapsed().as_micros()
@@ -1081,8 +1224,11 @@ impl Evaluator {
 
     /// Evaluate a string expression (`-E`), in `crate::argv`'s encoding.
     pub fn eval_string(&mut self, src: &str, base_dir: &[u8]) -> EvalResult<Word> {
-        let ir =
-            self.compile_source(b"\xc2\xabstring\xc2\xbb", argv::bytes(src), base_dir, None)?;
+        self.eval_bytes(&argv::bytes(src), base_dir)
+    }
+
+    pub(crate) fn eval_bytes(&mut self, src: &[u8], base_dir: &[u8]) -> EvalResult<Word> {
+        let ir = self.compile_source(b"\xc2\xabstring\xc2\xbb", src, base_dir, None)?;
         let root = self.root_env;
         self.eval(root, ir)
     }
@@ -1133,37 +1279,57 @@ impl Evaluator {
             return Ok(p);
         }
         store_hooks::confine(self, &p, store_hooks::Follow::Full, pos)?;
-        let mut at = store_hooks::open(self, &p, pos)?;
-        read_through_copy(self, &p, pos)?;
-        // eval.cc:resolveExprPath follows a symlink on the last component,
-        // so a relative path in the file resolves against the directory of
-        // the target. The `lstat` is what it costs; a path inside a copied
-        // tree keeps `store_hooks`' own resolution.
-        if let Some(local) = at.local()
-            && fs::symlink_metadata(&local).is_ok_and(|m| m.is_symlink())
-            && store_hooks::locate(self, &p).is_none()
-        {
-            for _ in 0..1024 {
-                let Ok(target) = fs::read_link(sys::path_from_internal(&p)) else {
-                    break;
-                };
-                let t = sys::path_to_internal(&target);
-                let joined = if t.starts_with(b"/") {
-                    t
-                } else {
-                    let mut d = dir_of(&p).to_vec();
-                    d.push(b'/');
-                    d.extend_from_slice(&t);
-                    d
-                };
-                p = compile::canon_path(&joined);
+        // Only a final host link changes the base of relative imports
+        // (eval.cc:resolveExprPath). Ancestors keep their lexical spelling.
+        let mut hops = 0;
+        let is_dir = loop {
+            let located = store_hooks::locate(self, &p);
+            let virtual_tree = located.is_some();
+            let at = store_hooks::check(self, located, &p, store_hooks::Follow::Full, pos)?;
+            if hops == 0 {
+                read_through_copy(self, &p, pos)?;
             }
-            let full = sys::fs::canonicalize(&local);
-            self.trace()
-                .canon(&sys::path_to_internal(&local), full.ok().as_deref());
-            at = store_hooks::open(self, &p, pos)?;
-        }
-        match at.is_dir(self) {
+            if virtual_tree {
+                break at.is_dir(self);
+            }
+            match at.stat(self, false) {
+                Ok(FileKind::Symlink) => {}
+                kind => break kind.map(|k| k == FileKind::Directory),
+            }
+            let Some(target) = self.trace().read_link(&p).map_err(|e| {
+                Error::boxed(
+                    ErrorKind::Io,
+                    format!(
+                        "resolving import '{}': {}",
+                        String::from_utf8_lossy(&p),
+                        crate::error::io_text(&e)
+                    ),
+                    pos,
+                )
+            })?
+            else {
+                break at.is_dir(self);
+            };
+            if hops == 1024 {
+                bail!(
+                    ErrorKind::Eval,
+                    pos,
+                    "infinite symlink recursion in path '{}'",
+                    String::from_utf8_lossy(path)
+                );
+            }
+            hops += 1;
+            let joined = if target.starts_with(b"/") {
+                target
+            } else {
+                let mut dir = dir_of(&p).to_vec();
+                dir.push(b'/');
+                dir.extend_from_slice(&target);
+                dir
+            };
+            p = compile::canon_path(&joined);
+        };
+        match is_dir {
             Ok(true) => p.extend_from_slice(b"/default.nix"),
             Ok(false) => {}
             Err(e) => bail!(
@@ -1242,8 +1408,11 @@ impl Evaluator {
         {
             return Ok(src.to_vec());
         }
-        match store_hooks::resolve(self, resolved).read(self, false) {
+        match store_hooks::resolve(self, resolved).read_import(self) {
             Ok(s) => Ok(s),
+            Err((_, e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                Err(Error::boxed(ErrorKind::Io, e.to_string(), pos))
+            }
             Err((_, e)) => bail!(
                 ErrorKind::Io,
                 pos,
@@ -1294,6 +1463,10 @@ impl Evaluator {
             );
         }
         if !w.thunk_unforced(st) {
+            if st == Word::SPECULATED_FX {
+                state.set(Word::EMPTY);
+                parallel::force::release(self, state);
+            }
             return Ok(w.thunk_value());
         }
         state.set(Word::BLACKHOLE);
@@ -1307,7 +1480,7 @@ impl Evaluator {
             }] += 1;
             self.arena.stats.census.note_thunk_forced(w.bits());
         }
-        let v = self.run_thunk(w, st);
+        let v = self.deeper(Pos::NONE, |ev| ev.run_thunk(w, st));
         match v {
             Ok(v) => {
                 debug_assert!(!v.is_thunk());
@@ -1395,12 +1568,7 @@ impl Evaluator {
         match ir {
             Ir::Const(w) => *w,
             Ir::Local { depth, idx } => {
-                let mut e = env;
-                for _ in 0..*depth {
-                    e = e.up().expect("compile-time depth is valid");
-                }
-                e.mark_read();
-                let w = e.slot(*idx as usize).get();
+                let w = env.local_slot(*depth, *idx).get();
                 // a slot of the env under construction (`let x = x;`): thunk it
                 // so forcing reports infinite recursion instead of reading EMPTY
                 if w == Word::EMPTY {
@@ -1498,14 +1666,7 @@ impl Evaluator {
     fn peek(env: &'static EnvObj, ir: IrRef) -> Option<Word> {
         match ir {
             Ir::Const(w) => Some(*w),
-            Ir::Local { depth, idx } => {
-                let mut e = env;
-                for _ in 0..*depth {
-                    e = e.up()?;
-                }
-                e.mark_read();
-                Some(e.slot(*idx as usize).get())
-            }
+            Ir::Local { depth, idx } => Some(env.try_local_slot(*depth, *idx)?.get()),
             _ => None,
         }
     }
@@ -1539,26 +1700,33 @@ impl Evaluator {
                     return Ok(());
                 }
                 for attr in a.iter() {
-                    let v = self.force_cell(&attr.cell).map_err(|mut e| {
-                        e.add_trace(
-                            attr.pos,
-                            format!(
-                                "while evaluating the attribute '{}'",
-                                self.interner.name_str(attr.sym)
-                            ),
-                        );
-                        e
-                    })?;
-                    self.force_deep_inner(v, seen)?;
+                    // the frame is for an error anywhere below the attribute,
+                    // as in Nix's `forceValueDeep` and the parallel walk
+                    self.force_cell(&attr.cell)
+                        .and_then(|v| self.deeper(Pos::NONE, |ev| ev.force_deep_inner(v, seen)))
+                        .map_err(|mut e| {
+                            e.add_trace(
+                                attr.pos,
+                                format!(
+                                    "while evaluating the attribute '{}'",
+                                    self.interner.name_str(attr.sym)
+                                ),
+                            );
+                            e
+                        })?;
                 }
             }
             Value::List(l) => {
                 if !seen.insert(w.bits()) {
                     return Ok(());
                 }
-                for c in l.cells() {
-                    let v = self.force_cell(c)?;
-                    self.force_deep_inner(v, seen)?;
+                for (i, c) in l.cells().iter().enumerate() {
+                    self.force_cell(c)
+                        .and_then(|v| self.deeper(Pos::NONE, |ev| ev.force_deep_inner(v, seen)))
+                        .map_err(|mut e| {
+                            e.add_list_trace(Pos::NONE, i);
+                            e
+                        })?;
                 }
             }
             _ => {}
@@ -1763,18 +1931,17 @@ impl Evaluator {
 
     /// `{ file, line, column }` for `__curPos` and `unsafeGetAttrPos`.
     pub fn mk_pos_attrs(&mut self, pos: Pos) -> Word {
-        let Some((f, off)) = self.file_of(pos) else {
+        let Some((f, off)) = self.files.file_of(pos) else {
             return Word::NULL;
         };
         if f.path.starts_with(b"\xc2\xab") {
             return Word::NULL;
         }
         let (line, col) = f.line_col(off);
-        let path = f.path.clone();
-        let file = self.mk_string(&path);
+        let file = self.arena.mk_string(&f.path);
         let line = self.mk_int(line as i64);
         let col = self.mk_int(col as i64);
-        let mut entries = vec![
+        let mut entries = [
             (self.s.file, Pos::NONE, file),
             (self.s.line, Pos::NONE, line),
             (self.s.column, Pos::NONE, col),
@@ -1790,6 +1957,26 @@ impl Evaluator {
             return Err(Error::stack_overflow(pos));
         }
         Ok(())
+    }
+
+    /// Run `f` one level deeper. Most targets leave this recursion out of the
+    /// call depth, as Nix does, and have a stack that can hold it. A browser's
+    /// cannot: there, it counts as calls do. So does each `eval`, because
+    /// expressions nested in one function body use stack with no call
+    /// between them.
+    #[inline(always)]
+    pub(crate) fn deeper<T>(
+        &mut self,
+        pos: Pos,
+        f: impl FnOnce(&mut Self) -> EvalResult<T>,
+    ) -> EvalResult<T> {
+        if !cfg!(target_os = "wasi") {
+            return f(self);
+        }
+        self.enter_call(pos)?;
+        let r = f(self);
+        self.call_depth -= 1;
+        r
     }
 
     /// Apply `func` to `args` left to right. Returns a forced value.
@@ -2072,14 +2259,14 @@ impl Evaluator {
         pos: Pos,
     ) -> EvalResult<()> {
         let base = lam.base as usize;
-        let slots = &env2.slots_n(base + lam.nslots())[base..];
         match &lam.param {
-            ParamIr::Ident => slots[0].set(arg),
+            ParamIr::Ident => env2.slot(base).set(arg),
             ParamIr::Formals {
                 has_bind,
                 formals,
                 ellipsis,
             } => {
+                let slots = &env2.slots_n(base + lam.nslots())[base..];
                 let attrs = self
                     .force_attrs(
                         arg,
@@ -2180,12 +2367,7 @@ impl Evaluator {
         match ir {
             Ir::Const(w) => return Ok(*w),
             Ir::Local { depth, idx } => {
-                let mut e = env;
-                for _ in 0..*depth {
-                    e = e.up().expect("compile-time depth is valid");
-                }
-                e.mark_read();
-                let w = e.slot(*idx as usize).get();
+                let w = env.local_slot(*depth, *idx).get();
                 if !w.is_thunk() {
                     return Ok(w);
                 }
@@ -2196,9 +2378,17 @@ impl Evaluator {
     }
 
     /// Evaluate `ir` in `env` to weak head normal form.
+    pub fn eval(&mut self, env: &'static EnvObj, ir: IrRef) -> EvalResult<Word> {
+        if cfg!(target_os = "wasi") {
+            return self.deeper(Pos::NONE, |ev| ev.dispatch(env, ir));
+        }
+        self.dispatch(env, ir)
+    }
+
     /// One small handler per node kind, tail-called: each recursion pays
     /// for its own kind's frame, not for the largest arm's.
-    pub fn eval(&mut self, env: &'static EnvObj, ir: IrRef) -> EvalResult<Word> {
+    #[inline(always)]
+    fn dispatch(&mut self, env: &'static EnvObj, ir: IrRef) -> EvalResult<Word> {
         match ir {
             Ir::Const(w) => Ok(*w),
             Ir::Local { .. } => self.eval_k_local(env, ir),
@@ -2214,6 +2404,7 @@ impl Evaluator {
             Ir::List(..) => self.eval_k_list(env, ir),
             Ir::Lambda(..) => self.eval_k_lambda(env, ir),
             Ir::Apply { .. } => self.eval_k_apply(env, ir),
+            Ir::ApplyConditionalSet { .. } => self.eval_k_conditional_set(env, ir),
             Ir::Let(..) => self.eval_k_let(env, ir),
             Ir::With { .. } => self.eval_k_with(env, ir),
             Ir::If { .. } => self.eval_k_if(env, ir),
@@ -2238,12 +2429,7 @@ impl Evaluator {
     #[inline(never)]
     fn eval_k_local(&mut self, env: &'static EnvObj, ir: IrRef) -> EvalResult<Word> {
         node!(Ir::Local { depth, idx } = ir);
-        let mut e = env;
-        for _ in 0..*depth {
-            e = e.up().expect("compile-time depth is valid");
-        }
-        e.mark_read();
-        self.force_cell(e.slot(*idx as usize))
+        self.force_cell(env.local_slot(*depth, *idx))
     }
 
     #[inline(never)]
@@ -2310,8 +2496,8 @@ impl Evaluator {
         node!(Ir::HasAttr { subject, path } = ir);
         let mut v = self.eval_fast(env, subject)?;
         for elem in path.iter() {
-            let name = self.attr_name(env, elem)?;
             let attrs = self.force(v)?;
+            let name = self.attr_name(env, elem)?;
             match attrs.as_attrs().and_then(|a| a.get(name)) {
                 Some(a) => v = a.cell.get(),
                 None => return Ok(Word::FALSE),
@@ -2330,7 +2516,7 @@ impl Evaluator {
     fn eval_k_list(&mut self, env: &'static EnvObj, ir: IrRef) -> EvalResult<Word> {
         node!(Ir::List(items) = ir);
         let l = self.arena.alloc_list_as(items.len(), Stat::ListLit);
-        for (c, item) in l.cells().iter().zip(items.iter()) {
+        for (c, item) in l.cells_for_init().iter().zip(items.iter()) {
             let w = self.maybe_thunk(env, item);
             c.set(w);
         }
@@ -2347,15 +2533,111 @@ impl Evaluator {
     fn eval_k_apply(&mut self, env: &'static EnvObj, ir: IrRef) -> EvalResult<Word> {
         node!(Ir::Apply { func, args, pos } = ir);
         let f = self.eval_fast(env, func)?;
+        self.apply_args(env, f, args, *pos)
+    }
+
+    #[inline(never)]
+    fn eval_k_conditional_set(&mut self, env: &'static EnvObj, ir: IrRef) -> EvalResult<Word> {
+        node!(Ir::ApplyConditionalSet { func, args, pos } = ir);
+        node!(
+            [
+                Ir::HasAttr {
+                    subject,
+                    path: [AttrElemIr::Static(key)]
+                },
+                selected
+            ] = *args
+        );
+        let f = self.eval_fast(env, func)?;
+        // An ordinary read of a boxed local updates its slot. The update is
+        // visible even if the thunk was already forced through an alias.
+        if self.call_limit.saturating_sub(self.call_depth) > 2
+            && let Some(source) = Self::peek(env, subject)
+            && matches!(source.heap_kind(), Some(Kind::Attrs | Kind::AttrsUnion))
+            && let Some(receiver) = source.as_attrs()
+            && let Some(empty) = self.conditional_set_else(f)
+        {
+            self.nr_function_calls += 2;
+            return self.eval_fast(
+                env,
+                if receiver.get(*key).is_some() {
+                    selected
+                } else {
+                    empty
+                },
+            );
+        }
+        self.apply_args(env, f, args, *pos)
+    }
+
+    #[inline]
+    fn apply_args(
+        &mut self,
+        env: &'static EnvObj,
+        f: Word,
+        args: &[IrRef],
+        pos: Pos,
+    ) -> EvalResult<Word> {
         if args.len() <= 8 {
             let mut buf: [Word; 8] = [Word::EMPTY; 8];
             for (i, a) in args.iter().enumerate() {
                 buf[i] = self.maybe_thunk(env, a);
             }
-            self.apply(f, &buf[..args.len()], *pos)
+            self.apply(f, &buf[..args.len()], pos)
         } else {
             let v: Vec<Word> = args.iter().map(|a| self.maybe_thunk(env, a)).collect();
-            self.apply(f, &v, *pos)
+            self.apply(f, &v, pos)
+        }
+    }
+
+    /// The fallback of a closed `c: a: if c then a else {}` on the actual callee.
+    fn conditional_set_else(&mut self, word: Word) -> Option<IrRef> {
+        let Value::Lambda(closure) = word.view() else {
+            return None;
+        };
+        let outer = closure.lam;
+        if let Some((lambda, empty)) = self.conditional_set
+            && ptr::eq(lambda, outer)
+        {
+            return Some(empty);
+        }
+        let Ir::Lambda(inner) = outer.body else {
+            return None;
+        };
+        if !outer.closed
+            || outer.no_env
+            || outer.base != 0
+            || inner.no_env
+            || !matches!(outer.param, ParamIr::Ident)
+            || !matches!(inner.param, ParamIr::Ident)
+        {
+            return None;
+        }
+        let Ir::If {
+            cond, then, else_, ..
+        } = inner.body
+        else {
+            return None;
+        };
+        let empty = match else_ {
+            Ir::Attrs(a) => {
+                a.binds.is_empty()
+                    && a.dynamic.is_empty()
+                    && !a.rec
+                    && a.from.is_empty()
+                    && a.overrides.is_none()
+            }
+            Ir::Const(w) => !w.is_thunk() && w.as_attrs().is_some_and(|a| a.is_empty()),
+            _ => false,
+        };
+        if empty
+            && matches!(cond, Ir::Local { depth, idx: 0 } if *depth == u32::from(inner.base == 0))
+            && matches!(then, Ir::Local { depth: 0, idx } if *idx == inner.base)
+        {
+            self.conditional_set = Some((outer, *else_));
+            Some(*else_)
+        } else {
+            None
         }
     }
 
@@ -2509,8 +2791,6 @@ impl Evaluator {
         #[cfg(feature = "stats2")]
         let before = (
             census::upd_path(a, b),
-            a.flags,
-            b.flags,
             self.arena.bytes_allocated,
             matches!(r, Ir::Update(..)),
         );
@@ -2535,7 +2815,7 @@ impl Evaluator {
             *pos,
             "in the right operand of the list concatenation operator",
         )?;
-        Ok(self.concat_lists(&[a, b]))
+        self.concat_lists(&[a, b], *pos)
     }
 
     #[inline(never)]
@@ -2604,7 +2884,7 @@ impl Evaluator {
             }
         }
         if let Some(w) = self.globals.table.get(&sym) {
-            return Ok(*w);
+            return self.force(*w);
         }
         bail!(
             ErrorKind::UndefinedVar,
@@ -2634,8 +2914,9 @@ impl Evaluator {
         pos: Pos,
     ) -> EvalResult<Word> {
         let mut v = self.eval_fast(env, subject)?;
-        for elem in path {
-            let name = self.attr_name(env, elem)?;
+        let mut elems = path.iter();
+        let mut next = elems.next().map(|e| self.attr_name(env, e)).transpose()?;
+        while let Some(name) = next {
             let attr = match default {
                 Some(d) => match v.as_attrs().and_then(|a| a.get(name)) {
                     Some(a) => a,
@@ -2659,6 +2940,9 @@ impl Evaluator {
                     }
                 }
             };
+            // Nix evaluates the next name before forcing the selected value,
+            // but only after this lookup succeeds (a default can stop here).
+            next = elems.next().map(|e| self.attr_name(env, e)).transpose()?;
             v = self.force_cell(&attr.cell).map_err(|mut e| {
                 e.add_trace(
                     attr.pos,
@@ -2680,8 +2964,9 @@ impl Evaluator {
     #[inline(never)]
     fn eval_select_count(&mut self, env: &'static EnvObj, s: &SelectIr) -> EvalResult<Word> {
         let mut v = self.eval(env, s.subject)?;
-        for elem in s.path {
-            let name = self.attr_name(env, elem)?;
+        let mut elems = s.path.iter();
+        let mut next = elems.next().map(|e| self.attr_name(env, e)).transpose()?;
+        while let Some(name) = next {
             let Some(a) = v.as_attrs().and_then(|a| a.get(name)) else {
                 let Some(d) = s.default else {
                     self.force_attrs(v, s.pos, "while selecting an attribute")?;
@@ -2693,6 +2978,8 @@ impl Evaluator {
                 }
                 return self.eval(env, d);
             };
+            // Keep the same name/force order as eval_select, including defaults.
+            next = elems.next().map(|e| self.attr_name(env, e)).transpose()?;
             let read = match name == self.s.rev_count {
                 true => purity::count_read(self, &a.cell, s.pos),
                 false => self.force_cell(&a.cell),
@@ -2967,7 +3254,8 @@ impl Evaluator {
     ) -> EvalResult<Word> {
         let (mut n, mut nf, mut float) = match v.view() {
             Value::Int(i) => (i, 0.0, false),
-            Value::Float(f) => (0, f, true),
+            // Nix starts the + accumulator at positive zero, even for -0.0.
+            Value::Float(f) => (0, 0.0 + f, true),
             _ => unreachable!("concat_numbers starts at a number"),
         };
         for part in rest {
@@ -3027,8 +3315,7 @@ impl Evaluator {
         // Interpolations have few parts and coerce to borrowed slices: keep
         // them on the stack and spill to a Vec only past the buffer.
         let mut buf: [&'static [u8]; 16] = [&[]; 16];
-        let mut nbuf = 0usize;
-        let mut spill: Vec<Cow<'static, [u8]>> = Vec::new();
+        let mut spill = Vec::new();
         let mut ctx: Vec<Ctx> = Vec::new();
         for (k, part) in parts.iter().enumerate() {
             let v = match pre {
@@ -3050,26 +3337,24 @@ impl Evaluator {
                 first_type == ValueType::String,
                 !first,
             )?;
-            match s {
-                Cow::Borrowed(b) if spill.is_empty() && nbuf < buf.len() => {
-                    buf[nbuf] = b;
-                    nbuf += 1;
+            let bytes = match s {
+                Cow::Borrowed(bytes) => bytes,
+                Cow::Owned(bytes) => self.arena.alloc_bytes(&bytes),
+            };
+            if k < buf.len() {
+                buf[k] = bytes;
+            } else {
+                if spill.is_empty() {
+                    spill.extend_from_slice(&buf);
                 }
-                s => {
-                    if spill.is_empty() {
-                        spill.extend(buf[..nbuf].iter().map(|b| Cow::Borrowed(*b)));
-                        nbuf = 0;
-                    }
-                    spill.push(s);
-                }
+                spill.push(bytes);
             }
             first = false;
         }
-        let spilled: Vec<&[u8]> = spill.iter().map(|s| s.as_ref()).collect();
-        let pieces: &[&[u8]] = if spill.is_empty() {
-            &buf[..nbuf]
+        let pieces = if spill.is_empty() {
+            &buf[..parts.len()]
         } else {
-            &spilled
+            &spill
         };
         if first_type == ValueType::Path {
             if ctx.iter().any(Ctx::is_store) {
@@ -3158,9 +3443,8 @@ impl Evaluator {
         Word::from_ref(out)
     }
 
-    /// Census of one `//`. The update flattens union operands, which marks
-    /// them iterated; their marks are put back so a use counts once, as
-    /// an operand.
+    /// Census of one `//`. Merging the operands marks neither of them as
+    /// iterated, so each use counts once, as an operand.
     #[cfg(feature = "stats2")]
     fn note_upd(
         &mut self,
@@ -3168,26 +3452,32 @@ impl Evaluator {
         b: &'static AttrsObj,
         out: Word,
         pos: Pos,
-        (path, fa, fb, bytes, nested): (usize, u8, u8, usize, bool),
+        (path, bytes, nested): (usize, usize, bool),
     ) {
-        a.set_flags(fa);
-        b.set_flags(fb);
         let file = self
+            .files
             .file_of(pos)
-            .map(|(f, _)| (f as *const FileInfo as usize, &f.path[..]));
+            .map(|(f, _)| (f.census_id, &f.path[..]));
         let bytes = (self.arena.bytes_allocated - bytes) as u64;
         let census = &mut self.arena.stats.census;
         census.upd.nested_right += nested as u64;
         census.note_upd(path, a, b, out, bytes, file);
     }
 
-    pub fn concat_lists(&mut self, lists: &[&'static ListObj]) -> Word {
-        let total: usize = lists.iter().map(|l| l.len as usize).sum();
-        if let Some(l) = lists.iter().find(|l| l.len as usize == total) {
-            return Word::from_ref(*l);
+    /// Each list fits a `ListObj`; their sum need not.
+    pub fn concat_lists(&mut self, lists: &[&'static ListObj], pos: Pos) -> EvalResult<Word> {
+        let total: u64 = lists.iter().map(|l| u64::from(l.len)).sum();
+        if let Some(l) = lists.iter().find(|l| u64::from(l.len) == total) {
+            return Ok(Word::from_ref(*l));
         }
+        let Some(total) = usize::try_from(total)
+            .ok()
+            .filter(|&n| Arena::list_bytes(n).is_some())
+        else {
+            bail!(ErrorKind::Eval, pos, "out of memory");
+        };
         let out = self.arena.alloc_list_as(total, Stat::ListConcat);
-        let cells = out.cells();
+        let cells = out.cells_for_init();
         let mut k = 0;
         for l in lists {
             for c in l.cells() {
@@ -3195,7 +3485,7 @@ impl Evaluator {
                 k += 1;
             }
         }
-        Word::from_ref(out)
+        Ok(Word::from_ref(out))
     }
 
     pub fn arith(&mut self, a: Word, b: Word, op: ArithOp, pos: Pos) -> EvalResult<Word> {
@@ -3297,6 +3587,7 @@ pub fn ir_pos(ir: &Ir) -> Pos {
         | Ir::SearchPath { pos, .. }
         | Ir::Select1 { pos, .. }
         | Ir::Apply { pos, .. }
+        | Ir::ApplyConditionalSet { pos, .. }
         | Ir::With { pos, .. }
         | Ir::If { pos, .. }
         | Ir::Assert { pos, .. }
@@ -3332,8 +3623,8 @@ pub fn dir_of(path: &[u8]) -> &[u8] {
 
 impl Evaluator {
     /// `--arg`/`--argstr` handling: call a formals lambda with the matching
-    /// subset of `args`, unwrapping `__functor` sets first. Anything else
-    /// is returned unchanged.
+    /// subset of `args`, unwrapping `__functor` sets first. The result is
+    /// in weak head normal form, including when no call is needed.
     pub fn auto_call(&mut self, fun: Word, args: Word) -> EvalResult<Word> {
         let mut fun = self.force(fun)?;
         // As eval.cc:autoCallFunction. Bounded like `apply`.
@@ -3371,7 +3662,7 @@ impl Evaluator {
                 None if f.default.is_some() => {}
                 None => bail!(
                     ErrorKind::Eval,
-                    l.lam.pos,
+                    f.pos,
                     "cannot evaluate a function that has an argument without a value ('{}')",
                     self.interner.name_str(f.sym)
                 ),
@@ -3385,7 +3676,8 @@ impl Evaluator {
 impl Evaluator {
     /// Thunks, calls, derivations and compile time of the whole run: this
     /// fiber's own counters plus every fiber that folded into the totals.
-    /// Read it, not the fields, to report a number.
+    /// Read it, not the fields, to report a number. Without `IETS_STATS`
+    /// only the derivations are folded, so only they cover the whole run.
     pub fn counts(&self) -> Counts {
         let t = self.totals.get();
         Counts {
@@ -3421,7 +3713,7 @@ impl Evaluator {
 
     /// `pos` as a record field, without the `String` [`Self::describe_pos`]
     /// builds.
-    pub fn at(&self, pos: Pos) -> At {
+    pub fn at(&self, pos: Pos) -> At<'_> {
         match self.file_of(pos) {
             Some((f, off)) => {
                 let (line, col) = f.line_col(off);
@@ -3460,9 +3752,19 @@ impl Evaluator {
     }
 
     /// Move this fiber's counters into the run's totals. The scheduler
-    /// calls it when a fiber finishes a task, which is why the counters
-    /// themselves need no atomics.
+    /// calls it when a fiber finishes a task or parks, which is why the
+    /// counters themselves need no atomics. Only a stats line reads the
+    /// thunks, calls, store adds and compile time, so a run without stats
+    /// folds the derivations alone, and only when there are any: the totals
+    /// are one line every worker writes, on every fiber switch.
     pub fn fold_counters(&mut self) {
+        if !self.fold_arenas {
+            if self.drv.nr_derivations != 0 {
+                self.totals.add_derivations(self.drv.nr_derivations);
+                self.drv.nr_derivations = 0;
+            }
+            return;
+        }
         self.totals.add(Counts {
             thunks: self.nr_thunks,
             calls: self.nr_function_calls,
@@ -3470,6 +3772,10 @@ impl Evaluator {
             store_adds: self.nr_store_adds,
             compile: self.t_compile,
         });
+        self.clear_local_counts();
+    }
+
+    pub(crate) fn clear_local_counts(&mut self) {
         self.nr_thunks = 0;
         self.nr_function_calls = 0;
         self.nr_store_adds = 0;
@@ -3495,7 +3801,7 @@ impl Evaluator {
             std::fs::read_to_string("/proc/self/statm")
                 .ok()
                 .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
-                .map_or(0, |pages| pages * 4),
+                .map_or(0, |pages| pages * (sys::vm::page_size() as u64 / 1024)),
             c.compile,
             size_of::<Ir>()
         );
@@ -3518,11 +3824,15 @@ impl Evaluator {
         for i in 0..self.interner.len() {
             sym_bytes += self.interner.name(Sym(i as u32)).len();
         }
-        let (mut drvs, mut aterm_bytes) = (0usize, 0usize);
-        for (_, d) in self.drv.drvs.iter() {
-            drvs += 1;
-            aterm_bytes += d.aterm.as_ref().map_or(0, |a| a.len());
-        }
+        let (drvs, aterm_bytes) = {
+            let drvs = self.drv.drvs.lock();
+            let bytes: usize = drvs
+                .values()
+                .filter_map(|d| d.aterm.as_ref())
+                .map(|a| a.len())
+                .sum();
+            (drvs.len(), bytes)
+        };
         errln!(
             "non-arena: line_tables={line_table} file_paths={file_paths} symbols={} (name bytes {sym_bytes}, map entries ~{}) import_cache={} drvs={drvs} (aterm bytes {aterm_bytes}) regex_cache={}",
             self.interner.len(),
@@ -3531,7 +3841,10 @@ impl Evaluator {
             crate::builtins::text::regex_cache_len()
         );
         // SAFETY: a null argument prints to stderr.
-        unsafe { libmimalloc_sys::mi_stats_print(ptr::null_mut()) };
+        #[cfg(not(target_os = "wasi"))]
+        unsafe {
+            libmimalloc_sys::mi_stats_print(ptr::null_mut())
+        };
         if self.session.settings().stats >= 2 {
             #[cfg(feature = "stats2")]
             {

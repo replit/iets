@@ -1,14 +1,17 @@
 //! `iets` as a function, for `main` and for in-process tests.
 
 use std::ffi::{OsStr, OsString};
+use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::thread::Builder;
 
 use crate::api::MAIN_STACK;
+use crate::argv::WORKER_ARGS_FROM_PIPE;
 use crate::cli::{self, help};
 use crate::env::Env;
+use crate::error::Error;
 use crate::session::{self, Exit, Session, exit};
 use crate::{log, profile, settings};
 
@@ -17,8 +20,12 @@ pub fn classic_name(argv0: &OsStr) -> Option<String> {
     cli::classic::NAMES.contains(&base.as_str()).then_some(base)
 }
 
-/// An `exit` on the evaluator thread has to end the command here too.
+/// An `exit` on the evaluator thread has to end the command here too. WASI
+/// has one thread, and the host sets the size of its stack.
 fn on_big_stack(f: impl FnOnce() -> i32 + Send + 'static) -> i32 {
+    if cfg!(target_os = "wasi") {
+        return f();
+    }
     let joined = Builder::new()
         .stack_size(MAIN_STACK)
         .spawn(session::bind(f))
@@ -33,7 +40,24 @@ fn on_big_stack(f: impl FnOnce() -> i32 + Send + 'static) -> i32 {
     }
 }
 
-pub fn dispatch(session: &Session, argv: Vec<String>, classic: Option<String>) -> i32 {
+pub fn dispatch(session: &Session, mut argv: Vec<String>, classic: Option<String>) -> i32 {
+    // on macOS `current_exe` is the classic link the collector ran as, so
+    // its worker comes back under that name
+    let classic = classic.filter(|_| !argv.starts_with(&["eval-jobs".into(), "--worker".into()]));
+    // Decode the collector's startup frame before interpreter-wide options.
+    // The rest of stdin remains the worker's ordinary request stream.
+    if argv == ["eval-jobs", "--worker", WORKER_ARGS_FROM_PIPE] {
+        let mut frame = String::new();
+        if let Err(e) = io::stdin().read_line(&mut frame) {
+            return Error::io("reading worker arguments", e).report();
+        }
+        let args: Vec<String> = match serde_json::from_str(&frame) {
+            Ok(args) => args,
+            Err(e) => return Error::Protocol(format!("invalid worker arguments: {e}")).report(),
+        };
+        argv.pop();
+        argv.extend(args);
+    }
     // a classic fallback execs the real nix with what is left
     let (argv, options) = match settings::take_options(&argv) {
         Ok(a) => a,

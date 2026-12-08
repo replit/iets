@@ -11,9 +11,10 @@ use super::word::{
 };
 use crate::compile::ir::{Ir, LambdaIr};
 use crate::eval::{self, Evaluator, Pos};
+use crate::store::path::strip_store_dir;
 use crate::syntax::symbol::{self, Sym};
 #[cfg(feature = "stats2")]
-use std::sync::atomic::{AtomicU8, AtomicUsize};
+use std::sync::atomic::{AtomicPtr, AtomicU8};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::{ptr, slice};
 
@@ -126,7 +127,11 @@ pub enum Ctx {
 pub fn split_built(drv: &[u8]) -> (Vec<&[u8]>, &[u8]) {
     let mut names = Vec::new();
     let mut rest = drv;
-    while let Some(i) = rest.iter().position(|&b| b == b'!') {
+    while let Some(i) = memchr::memchr(b'!', rest) {
+        // Only output layers use '!' as a separator. The store directory can contain it.
+        if strip_store_dir(rest).is_some_and(|tail| i < rest.len() - tail.len()) {
+            break;
+        }
         names.push(&rest[..i]);
         rest = &rest[i + 1..];
     }
@@ -152,7 +157,23 @@ impl Taint {
     }
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Ctx>() == 40);
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<StringObj>() == 40);
+
+const _: () = assert!(size_of::<ListObj>() == 8);
+const _: () = assert!(size_of::<AttrsObj>() == 8);
+const _: () = assert!(size_of::<EnvObj>() == 8);
+const _: () = assert!(size_of::<Attr>() == 16);
+const _: () = assert!(size_of::<ThunkObj>() == 16);
+const _: () = assert!(size_of::<ThunkAppObj>() == 16);
+const _: () = assert!(size_of::<ThunkApp2Obj>() == 24);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<MapDesc>() == 24);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<LambdaObj>() == 16);
 
 impl Ctx {
     /// A store reference, as Nix's context holds: not an `Impure` marker.
@@ -162,10 +183,13 @@ impl Ctx {
     }
 }
 
-#[repr(C)]
+#[repr(C, align(8))]
 pub struct StringObj {
     pub kind: Kind,
     /// Census only (`stats2`): set once the string was viewed.
+    #[cfg(feature = "stats2")]
+    pub flags: AtomicU8,
+    #[cfg(not(feature = "stats2"))]
     pub flags: u8,
     /// The symbol of `bytes` plus one, 0 until first asked for
     /// (`Evaluator::force_sym`); it fills padding, the object stays 5 words.
@@ -173,8 +197,6 @@ pub struct StringObj {
     pub bytes: &'static [u8],
     pub ctx: &'static [Ctx],
 }
-
-const _: () = assert!(size_of::<StringObj>() == 40);
 
 impl StringObj {
     #[inline]
@@ -190,7 +212,7 @@ impl StringObj {
     }
 }
 
-#[repr(C)]
+#[repr(C, align(8))]
 pub struct PathObj {
     pub kind: Kind,
     pub path: &'static [u8],
@@ -200,6 +222,9 @@ pub struct PathObj {
 pub struct ListObj {
     pub kind: Kind,
     /// Census only (`stats2`): set once the cells were read.
+    #[cfg(feature = "stats2")]
+    pub flags: AtomicU8,
+    #[cfg(not(feature = "stats2"))]
     pub flags: u8,
     pub len: u32,
     // followed by `len` Cells
@@ -221,6 +246,9 @@ pub struct AttrsObj {
     pub origin: u8,
     /// Census only (`stats2`): selections (low 7 bits, saturating) and
     /// bit 7 once the entries were iterated.
+    #[cfg(feature = "stats2")]
+    pub flags: AtomicU8,
+    #[cfg(not(feature = "stats2"))]
     pub flags: u8,
     /// Flat slices an iteration merges: 1 for a flat set.
     pub leaves: u8,
@@ -233,7 +261,7 @@ pub struct AttrsObj {
 /// priority first. Lookups probe the leaves from the last; an iteration
 /// merges them; `flat` caches the copy once someone needs the entries as
 /// one slice.
-#[repr(C)]
+#[repr(C, align(8))]
 pub struct UnionTail {
     pub flat: Cell,
     // followed by `leaves` pointers to flat sets
@@ -273,15 +301,18 @@ pub(crate) fn leaf_count(a: &'static AttrsObj) -> usize {
 /// Envs are reached only through `up`, lambdas and thunks, never through a
 /// `Word`, so they carry no `Kind`; slot indices come from the compiler, so
 /// they carry no length either. Header is one word.
-#[repr(C)]
+#[repr(C, align(8))]
 pub struct EnvObj {
+    #[cfg(not(feature = "stats2"))]
     pub up: *const EnvObj,
+    #[cfg(feature = "stats2")]
+    pub up: AtomicPtr<EnvObj>,
     // followed by the slots
 }
 
 /// Closures are the third most common object; `TAG_LAMBDA` on the word
 /// replaces the Kind byte so the object is two words.
-#[repr(C)]
+#[repr(C, align(8))]
 pub struct LambdaObj {
     pub env: &'static EnvObj,
     pub lam: &'static LambdaIr,
@@ -289,7 +320,7 @@ pub struct LambdaObj {
 
 pub type PrimFn = fn(&mut Evaluator, &[Word], Pos) -> Result<Word, Box<eval::Error>>;
 
-#[repr(C)]
+#[repr(C, align(8))]
 pub struct PrimOpObj {
     pub kind: Kind,
     pub arity: u8,
@@ -300,7 +331,7 @@ pub struct PrimOpObj {
     pub f: PrimFn,
 }
 
-#[repr(C)]
+#[repr(C, align(8))]
 pub struct PrimOpAppObj {
     pub kind: Kind,
     pub op: &'static PrimOpObj,
@@ -378,16 +409,6 @@ impl MapDesc {
     }
 }
 
-const _: () = assert!(size_of::<ListObj>() == 8);
-const _: () = assert!(size_of::<AttrsObj>() == 8);
-const _: () = assert!(size_of::<EnvObj>() == 8);
-const _: () = assert!(size_of::<Attr>() == 16);
-const _: () = assert!(size_of::<ThunkObj>() == 16);
-const _: () = assert!(size_of::<ThunkAppObj>() == 16);
-const _: () = assert!(size_of::<ThunkApp2Obj>() == 24);
-const _: () = assert!(size_of::<MapDesc>() == 24);
-const _: () = assert!(size_of::<LambdaObj>() == 16);
-
 impl ThunkObj {
     /// The IR, valid while `state` is not EMPTY.
     #[inline]
@@ -405,22 +426,17 @@ impl ThunkObj {
     }
 }
 
-/// Census marks (`stats2`): a byte in header padding is written through a
-/// raw pointer. Single-worker measurement runs only.
-#[cfg(feature = "stats2")]
-#[inline]
-fn mark_byte(p: *const u8, f: impl Fn(u8) -> u8) {
-    // SAFETY: `p` is a flags byte inside a live arena object, viewed as an
-    // atomic byte.
-    let a = unsafe { &*(p as *const AtomicU8) };
-    let _ = a.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(f(v)));
-}
-
 impl ListObj {
     #[inline]
     pub(crate) fn cells(&self) -> &'static [Cell] {
         #[cfg(feature = "stats2")]
-        mark_byte(&self.flags, |_| 1);
+        self.flags.store(1, Ordering::Relaxed);
+        self.cells_for_init()
+    }
+
+    /// Filling a fresh list does not count as reading its elements.
+    #[inline]
+    pub(crate) fn cells_for_init(&self) -> &'static [Cell] {
         // SAFETY: the allocator placed `len` cells directly after the header.
         unsafe {
             let p = (self as *const ListObj).add(1) as *const Cell;
@@ -430,12 +446,30 @@ impl ListObj {
 }
 
 impl AttrsObj {
+    fn flat_bytes(entries: usize) -> usize {
+        size_of::<Self>() + entries * size_of::<Attr>()
+    }
+
+    fn union_bytes(leaves: usize) -> usize {
+        size_of::<Self>() + size_of::<UnionTail>() + leaves * size_of::<&Self>()
+    }
+
+    /// Initialized header and payload bytes, excluding a union's unused allocation tail.
+    #[cfg(feature = "stats2")]
+    pub(crate) fn initialized_bytes(&self) -> usize {
+        if self.is_union() {
+            Self::union_bytes(self.leaves as usize)
+        } else {
+            Self::flat_bytes(self.len_raw() as usize)
+        }
+    }
+
     /// The entries as one sorted slice. A union must have been flattened
     /// (`Arena::flat`) by the caller; iteration without a copy is `iter()`.
     #[inline]
     pub(crate) fn attrs(&self) -> &'static [Attr] {
         #[cfg(feature = "stats2")]
-        mark_byte(&self.flags, |f| f | 0x80);
+        self.flags.fetch_or(0x80, Ordering::Relaxed);
         self.attrs_raw()
     }
 
@@ -524,15 +558,13 @@ impl AttrsObj {
     /// `len` for the census, which must not count as a use.
     #[cfg(feature = "stats2")]
     pub(crate) fn len_unmarked(&self) -> usize {
-        let f = self.flags;
-        let n = self.len();
-        self.set_flags(f);
+        let n = self.len_raw();
+        if n != u32::MAX {
+            return n as usize;
+        }
+        let n = self.iter_raw().count();
+        self.len.store(n as u32, Ordering::Relaxed);
         n
-    }
-
-    #[cfg(feature = "stats2")]
-    pub(crate) fn set_flags(&self, f: u8) {
-        mark_byte(&self.flags, |_| f);
     }
 
     #[inline]
@@ -547,7 +579,11 @@ impl AttrsObj {
     #[inline]
     pub(crate) fn get(&self, sym: Sym) -> Option<&'static Attr> {
         #[cfg(feature = "stats2")]
-        mark_byte(&self.flags, |f| if f & 0x7f < 0x7f { f + 1 } else { f });
+        let _ = self
+            .flags
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |f| {
+                Some(if f & 0x7f < 0x7f { f + 1 } else { f })
+            });
         if self.kind == Kind::Attrs {
             #[cfg(feature = "stats2")]
             census::note_get(0, 0);
@@ -558,27 +594,16 @@ impl AttrsObj {
             census::note_get(1, 0);
             return flat.get_flat(sym);
         }
+        let mut leaves = self.leaf_sets().iter().rev();
         #[cfg(feature = "stats2")]
-        {
-            let (probes, hit) = self.probes(sym);
-            census::note_get(if hit { 2 } else { 4 }, probes);
-        }
-        for leaf in self.leaf_sets().iter().rev() {
-            if let Some(a) = leaf.get_flat(sym) {
-                return Some(a);
-            }
-        }
-        None
-    }
-
-    /// Leaves a lookup of `sym` on this union probes, and whether it hits.
-    #[cfg(feature = "stats2")]
-    fn probes(&self, sym: Sym) -> (u64, bool) {
-        let leaves = self.leaf_sets().iter().rev();
-        match leaves.clone().position(|l| l.get_flat(sym).is_some()) {
-            Some(i) => (i as u64 + 1, true),
-            None => (leaves.len() as u64, false),
-        }
+        let count = leaves.len();
+        let hit = leaves.find_map(|leaf| leaf.get_flat(sym));
+        #[cfg(feature = "stats2")]
+        census::note_get(
+            if hit.is_some() { 2 } else { 4 },
+            (count - leaves.len()) as u64,
+        );
+        hit
     }
 
     #[inline]
@@ -598,9 +623,15 @@ impl AttrsObj {
     #[inline]
     pub(crate) fn iter(&self) -> AttrIter {
         #[cfg(feature = "stats2")]
-        mark_byte(&self.flags, |f| f | 0x80);
+        self.flags.fetch_or(0x80, Ordering::Relaxed);
+        self.iter_raw()
+    }
+
+    /// `iter` without the census mark, for the merge of a `//` and the census itself.
+    #[inline]
+    pub(crate) fn iter_raw(&self) -> AttrIter {
         let mut it = AttrIter {
-            leaves: [&[]; SENTINEL + 1],
+            leaves: [&[]; MAX_LEAVES as usize],
             keys: [u64::MAX; SENTINEL + 1],
             tree: [0; MAX_LEAVES as usize],
             n: 1,
@@ -621,7 +652,7 @@ impl AttrsObj {
     }
 }
 
-/// The leaf slot that stands for an exhausted stream while the tree is built.
+/// The extra key slot used while the tree is built.
 const SENTINEL: usize = MAX_LEAVES as usize;
 
 /// Merging iterator over the flat leaves of a set, lowest priority first; on
@@ -632,7 +663,7 @@ const SENTINEL: usize = MAX_LEAVES as usize;
 /// `(sym + 1) << 3 | (7 - i)`, which puts the last leaf first on equal syms. Key
 /// 0 is the sentinel and `u64::MAX` an exhausted leaf, so neither ties with a head.
 pub struct AttrIter {
-    leaves: [&'static [Attr]; SENTINEL + 1],
+    leaves: [&'static [Attr]; MAX_LEAVES as usize],
     keys: [u64; SENTINEL + 1],
     tree: [u8; MAX_LEAVES as usize],
     n: usize,
@@ -676,7 +707,6 @@ impl AttrIter {
         for s in (0..self.n).rev() {
             self.adjust(s);
         }
-        self.keys[SENTINEL] = u64::MAX;
     }
 }
 
@@ -698,10 +728,11 @@ impl Iterator for AttrIter {
         let sym = (item.sym.0 as u64 + 1) << 3;
         loop {
             let v = self.tree[0] as usize;
+            let leaf = &mut self.leaves[v];
             if self.keys[v] & !7 != sym {
                 break;
             }
-            self.leaves[v] = &self.leaves[v][1..];
+            *leaf = &leaf[1..];
             self.set_key(v);
             self.adjust(v);
         }
@@ -710,6 +741,23 @@ impl Iterator for AttrIter {
 }
 
 impl EnvObj {
+    /// The slot of a lexical local, if the environment chain reaches its binder.
+    #[inline]
+    pub(crate) fn try_local_slot(&self, depth: u32, idx: u32) -> Option<&Cell> {
+        let mut env = self;
+        for _ in 0..depth {
+            env = env.up()?;
+        }
+        env.mark_read();
+        Some(env.slot(idx as usize))
+    }
+
+    #[inline]
+    pub(crate) fn local_slot(&self, depth: u32, idx: u32) -> &Cell {
+        self.try_local_slot(depth, idx)
+            .expect("compile-time depth is valid")
+    }
+
     /// Slot `i`. The compiler resolved `i` against this env's binder, so it
     /// is in range by construction.
     #[inline]
@@ -732,7 +780,7 @@ impl EnvObj {
     #[inline]
     pub(crate) fn up(&self) -> Option<&'static EnvObj> {
         #[cfg(feature = "stats2")]
-        let up = ((self.up as usize) & !7) as *const EnvObj;
+        let up = self.up.load(Ordering::Relaxed).map_addr(|a| a & !7);
         #[cfg(not(feature = "stats2"))]
         let up = self.up;
         // SAFETY: `up` is either null or an arena env that lives forever.
@@ -754,14 +802,18 @@ impl EnvObj {
     }
 
     #[cfg(feature = "stats2")]
+    pub(crate) fn marks(&self) -> usize {
+        self.up.load(Ordering::Relaxed).addr() & 7
+    }
+
+    #[cfg(feature = "stats2")]
     #[inline]
     fn mark_bit(&self, bit: usize) {
-        // SAFETY: `up` is a pointer-sized, pointer-aligned word viewed as an
-        // atomic; the low bits are free (8-byte aligned) and masked by `up()`.
-        unsafe {
-            let a = &*(&self.up as *const *const EnvObj as *const AtomicUsize);
-            a.fetch_or(bit, Ordering::Relaxed);
-        }
+        let _ = self
+            .up
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |p| {
+                Some(p.map_addr(|addr| addr | bit))
+            });
     }
 }
 
@@ -808,7 +860,7 @@ impl Word {
                         Kind::Float => Value::Float((*(p as *const FloatObj)).val),
                         Kind::String => {
                             #[cfg(feature = "stats2")]
-                            mark_byte(&(*(p as *const StringObj)).flags, |_| 1);
+                            (*(p as *const StringObj)).flags.store(1, Ordering::Relaxed);
                             Value::String(&*(p as *const StringObj))
                         }
                         Kind::Path => Value::Path(&*(p as *const PathObj)),
@@ -1013,7 +1065,7 @@ impl Arena {
         self.stats.note(Stat::StrObj, size_of::<StringObj>());
         let s = self.alloc(StringObj {
             kind: Kind::String,
-            flags: 0,
+            flags: Default::default(),
             sym: AtomicU32::new(0),
             bytes,
             ctx,
@@ -1046,7 +1098,7 @@ impl Arena {
     /// (about 1 in 2^64 per pair) just skips the sharing.
     #[inline]
     fn str_hash(bytes: &[u8]) -> u64 {
-        symbol::fx_bytes(bytes)
+        symbol::fx_bytes(bytes).max(1)
     }
 
     /// The recorded content equal to `bytes`, if any.
@@ -1081,11 +1133,7 @@ impl Arena {
         Interned {
             bytes: b,
             word: Word::EMPTY,
-            hash: if e.bytes.as_ptr() == b.as_ptr() {
-                hash
-            } else {
-                0
-            },
+            hash: if ptr::eq(e.bytes, b) { hash } else { 0 },
         }
     }
 
@@ -1179,7 +1227,7 @@ impl Arena {
         }))
     }
 
-    /// Allocate a list of `n` cells, all EMPTY. Fill through `cells()`.
+    /// Allocate a list of `n` cells, all EMPTY. Fill through `cells_for_init()`.
     pub(crate) fn alloc_list(&mut self, n: usize) -> &'static ListObj {
         self.alloc_list_as(n, Stat::List)
     }
@@ -1209,7 +1257,7 @@ impl Arena {
         unsafe {
             p.write(ListObj {
                 kind: Kind::List,
-                flags: 0,
+                flags: Default::default(),
                 len: n as u32,
             });
             let cells = p.add(1) as *mut u64;
@@ -1223,44 +1271,44 @@ impl Arena {
         }
     }
 
-    pub(crate) fn mk_list(&mut self, items: &[Word]) -> Word {
-        self.mk_list_as(items, Stat::List)
+    /// The IR cache identifies a named global by its address, including
+    /// when its value is an empty list.
+    pub(crate) fn mk_global_list(&mut self, items: &[Word]) -> Word {
+        if !items.is_empty() {
+            return self.mk_list(items);
+        }
+        let literal = self.empty_list.take();
+        let global = self.mk_list(items);
+        self.empty_list = literal;
+        global
     }
 
-    pub(crate) fn mk_list_as(&mut self, items: &[Word], bucket: Stat) -> Word {
-        let l = self.alloc_list_as(items.len(), bucket);
-        // SAFETY: `alloc_list_as` placed `len` cells after the header; this
-        // is the fill, not a read, so the census read mark stays clear.
-        let cells = unsafe {
-            slice::from_raw_parts((l as *const ListObj).add(1) as *const Cell, items.len())
-        };
-        for (c, w) in cells.iter().zip(items) {
-            c.set(*w);
-        }
-        Word::from_ref(l)
+    pub(crate) fn mk_list(&mut self, items: &[Word]) -> Word {
+        self.mk_list_filled(items.len(), |cells| {
+            for (c, w) in cells.iter().zip(items) {
+                c.set(*w);
+            }
+        })
     }
 
     /// A list of `n` cells that `fill` sets before anything else sees it.
     pub(crate) fn mk_list_filled(&mut self, n: usize, fill: impl FnOnce(&[Cell])) -> Word {
         let l = self.alloc_list_as(n, Stat::List);
-        // SAFETY: as in `mk_list_as`.
-        let cells =
-            unsafe { slice::from_raw_parts((l as *const ListObj).add(1) as *const Cell, n) };
-        fill(cells);
+        fill(l.cells_for_init());
         Word::from_ref(l)
     }
 
     /// `alloc_attrs` with a stats bucket naming the producer.
     pub(crate) fn alloc_attrs_as(&mut self, n: usize, bucket: Stat) -> &'static mut AttrsObj {
-        self.stats
-            .note(bucket, size_of::<AttrsObj>() + n * size_of::<Attr>());
-        let p = self.alloc_raw(size_of::<AttrsObj>() + n * size_of::<Attr>(), 8) as *mut AttrsObj;
+        let size = AttrsObj::flat_bytes(n);
+        self.stats.note(bucket, size);
+        let p = self.alloc_raw(size, 8) as *mut AttrsObj;
         // SAFETY: fresh allocation sized for header plus n attrs.
         unsafe {
             p.write(AttrsObj {
                 kind: Kind::Attrs,
                 origin: bucket.attrs_origin(),
-                flags: 0,
+                flags: Default::default(),
                 leaves: 1,
                 len: AtomicU32::new(n as u32),
             });
@@ -1273,17 +1321,44 @@ impl Arena {
     /// `a // b` as a union over the flat leaves of both sides; the caller
     /// checked the leaf budget (`leaf_count`).
     pub(crate) fn alloc_union(&mut self, a: &'static AttrsObj, b: &'static AttrsObj) -> Word {
-        let n = leaf_count(a) + leaf_count(b);
+        Word::from_ref(self.alloc_layers([a, b], Stat::AttrsUpd, || {}))
+    }
+
+    /// Fresh outer bindings with the same member slots, as for a no-op removeAttrs.
+    pub(crate) fn copy_attr_bindings(&mut self, a: &'static AttrsObj) -> Word {
+        if a.is_empty() {
+            return Word::from_ref(a);
+        }
+        let out = self.alloc_layers([a], Stat::AttrsRemove, || {});
+        out.len.store(a.len_raw(), Ordering::Relaxed);
+        if let [flat] = out.leaf_sets() {
+            out.union().flat.set(Word::from_ref(*flat));
+        }
+        Word::from_ref(out)
+    }
+
+    /// `hook` runs between counting the leaves and copying them, where
+    /// another worker can flatten an operand. Only the test passes one.
+    #[inline]
+    fn alloc_layers<const N: usize>(
+        &mut self,
+        sets: [&'static AttrsObj; N],
+        bucket: Stat,
+        hook: impl FnOnce(),
+    ) -> &'static AttrsObj {
+        let n = sets.iter().map(|s| leaf_count(s)).sum();
         debug_assert!(n <= MAX_LEAVES as usize);
-        let size = size_of::<AttrsObj>() + size_of::<UnionTail>() + n * size_of::<&AttrsObj>();
-        self.stats.note(Stat::AttrsUpd, size);
+        hook();
+        let size = AttrsObj::union_bytes(n);
+        self.stats.note(bucket, size);
         let p = self.alloc_raw(size, 8) as *mut AttrsObj;
-        // SAFETY: fresh allocation sized for header, tail and n pointers.
+        // SAFETY: fresh allocation sized for header, tail and n pointers. An
+        // operand flattened since then has fewer leaves, never more.
         unsafe {
             p.write(AttrsObj {
                 kind: Kind::AttrsUnion,
-                origin: Stat::AttrsUpd.attrs_origin(),
-                flags: 0,
+                origin: bucket.attrs_origin(),
+                flags: Default::default(),
                 leaves: n as u8,
                 len: AtomicU32::new(u32::MAX),
             });
@@ -1292,19 +1367,21 @@ impl Arena {
                 flat: Cell::new(Word::EMPTY),
             });
             let mut leaves = tail.add(1) as *mut &'static AttrsObj;
-            for side in [a, b] {
+            for side in sets {
                 for_each_leaf(side, |leaf| {
                     leaves.write(leaf);
                     leaves = leaves.add(1);
                 });
             }
+            // fewer than `n` when a worker flattened an operand since the count
+            (*p).leaves = leaves.offset_from(tail.add(1).cast()) as u8;
             #[cfg(feature = "stats2")]
             self.stats.census.note_attrs(
                 p,
-                Stat::AttrsUpd.attrs_origin(),
-                a.len_unmarked() + b.len_unmarked(),
+                bucket.attrs_origin(),
+                sets.iter().map(|s| s.len_unmarked()).sum(),
             );
-            Word::from_ref(&*p)
+            &*p
         }
     }
 
@@ -1349,7 +1426,7 @@ impl Arena {
                 n += 1;
             }
         } else {
-            for e in a.iter() {
+            for e in a.iter_raw() {
                 out.init_from(n, e);
                 n += 1;
             }
@@ -1395,19 +1472,8 @@ impl Arena {
             return w;
         }
         let a = self.alloc_attrs_as(entries.len(), bucket);
-        let slots = a.attrs_mut();
-        for (slot, (sym, pos, w)) in slots.iter_mut().zip(entries) {
-            // SAFETY: writing into uninitialised arena memory of the right type.
-            unsafe {
-                ptr::write(
-                    slot,
-                    Attr {
-                        sym: *sym,
-                        pos: *pos,
-                        cell: Cell::new(*w),
-                    },
-                )
-            };
+        for (i, &(sym, pos, w)) in (0..a.len_raw() as usize).zip(entries) {
+            a.init(i, sym, pos, w);
         }
         Word::from_ref(a)
     }
@@ -1424,7 +1490,10 @@ impl Arena {
         // SAFETY: fresh allocation sized for header plus n cells.
         unsafe {
             p.write(EnvObj {
+                #[cfg(not(feature = "stats2"))]
                 up: up.map_or(ptr::null(), |e| e as *const EnvObj),
+                #[cfg(feature = "stats2")]
+                up: AtomicPtr::new(up.map_or(ptr::null_mut(), |e| (e as *const EnvObj).cast_mut())),
             });
             // A relaxed store per slot: LLVM folds plain stores of a
             // run-time count, however unrolled, into a memset call, a sixth
@@ -1509,7 +1578,12 @@ impl Arena {
         }
         for (i, a) in src.attrs_raw().iter().enumerate() {
             // SAFETY: exclusive access to the fresh set during the fill.
-            unsafe { (*out).init(i, a.sym, a.pos, Word::thunk_map_from_ref(&*desc, i)) };
+            unsafe {
+                let w = Word::thunk_map_from_ref(&*desc, i);
+                (*out).init(i, a.sym, Pos::NONE, w);
+                #[cfg(feature = "stats2")]
+                self.stats.census.note_thunk_created(w.bits());
+            }
         }
         Word::from_ref(out_ref)
     }
@@ -1545,17 +1619,6 @@ impl Arena {
             op,
             args,
         }))
-    }
-}
-
-impl AttrsObj {
-    #[inline]
-    pub(crate) fn attrs_mut(&mut self) -> &'static mut [Attr] {
-        // SAFETY: see `attrs`; exclusive access through `&mut self`.
-        unsafe {
-            let p = (self as *mut AttrsObj).add(1) as *mut Attr;
-            slice::from_raw_parts_mut(p, self.len_raw() as usize)
-        }
     }
 }
 
@@ -1600,7 +1663,10 @@ impl AttrsObj {
 mod tests {
     use super::*;
 
+    use hegel::generators as gs;
     use std::collections::BTreeMap;
+    #[cfg(feature = "stats2")]
+    use std::{sync::Barrier, thread};
 
     /// The leaves of `sets`, folded left to right: the last set holding a sym
     /// wins, as `//` does.
@@ -1639,61 +1705,186 @@ mod tests {
             .collect()
     }
 
-    /// Every leaf count the budget allows, over syms that overlap between
-    /// leaves, against a fold of the same sets.
+    #[cfg(feature = "stats2")]
     #[test]
-    fn union_iteration_merges_like_a_fold() {
-        let mut seed = 0x2545f4914f6cdd1du64;
-        let mut rng = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        for n in 1..=MAX_LEAVES as usize {
-            for round in 0..40 {
-                let mut arena = Arena::new();
-                let mut sets: Vec<Vec<(u32, i64)>> = Vec::new();
-                for leaf in 0..n {
-                    let len = 1 + (rng() % 12) as usize;
-                    let mut syms: Vec<u32> = (0..len).map(|_| (rng() % 20) as u32).collect();
-                    syms.sort_unstable();
-                    syms.dedup();
-                    sets.push(
-                        syms.into_iter()
-                            .map(|s| (s, (leaf * 1000 + s as usize) as i64))
-                            .collect(),
-                    );
-                }
-                let a = build(&mut arena, &sets);
-                let want = reference(&sets);
-                assert_eq!(observed(a), want, "n={n} round={round} sets={sets:?}");
-                assert_eq!(a.len(), want.len(), "len n={n} round={round}");
-                let flat = arena.flat(a);
-                assert_eq!(observed(flat), want, "flat n={n} round={round}");
-                assert_eq!(flat.len_raw() as usize, want.len());
+    fn census_queries_preserve_intervening_marks() {
+        let mut arena = Arena::new();
+        let a = build(&mut arena, &[vec![(1, 1), (3, 3)], vec![(2, 2), (3, 4)]]);
+        assert_eq!(a.len_raw(), u32::MAX);
+        assert_eq!(a.flags.load(Ordering::Relaxed), 0);
+        let begin = Barrier::new(2);
+        let marked = Barrier::new(2);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                begin.wait();
+                assert!(a.get(Sym(1)).is_some());
+                a.iter();
+                marked.wait();
+            });
+            // an unmarked view, held while another worker uses the set
+            let entries = a.iter_raw();
+            begin.wait();
+            marked.wait();
+            assert_eq!(entries.count(), 3);
+            assert_eq!(a.len_unmarked(), 3);
+            arena.flat(a);
+        });
+        assert_eq!(a.flags.load(Ordering::Relaxed), 0x81);
+    }
+
+    #[cfg(feature = "stats2")]
+    #[test]
+    fn reporting_unknown_union_does_not_mark_it_used() {
+        let mut arena = Arena::new();
+        let a = build(&mut arena, &[vec![(1, 1)], vec![(1, 2)]]);
+        assert_eq!(a.len_raw(), u32::MAX);
+        let mut first = String::new();
+        arena.stats.census.report(&mut first);
+        let mut row = first
+            .lines()
+            .map(str::split_whitespace)
+            .find(|r| r.clone().next() == Some("upd"))
+            .unwrap();
+        // The overlapping leaves contribute one distinct key.
+        assert_eq!(row.nth(2), Some("1"));
+        let bytes = arena.stats.bytes[Stat::AttrsUpd as usize].to_string();
+        let usage = first
+            .lines()
+            .find(|line| line.trim_start().starts_with("upd:"))
+            .unwrap();
+        assert_eq!(usage.split_whitespace().nth(1), Some(bytes.as_str()));
+        assert_eq!(a.flags.load(Ordering::Relaxed), 0);
+        let mut second = String::new();
+        arena.stats.census.report(&mut second);
+        assert_eq!(a.flags.load(Ordering::Relaxed), 0);
+        // the lookup counters after it are global, and other tests move them
+        assert_eq!(
+            first.split("attrset lookups:").next(),
+            second.split("attrset lookups:").next()
+        );
+    }
+
+    #[cfg(feature = "stats2")]
+    #[test]
+    fn selection_saturation_preserves_iteration_mark() {
+        let mut arena = Arena::new();
+        for mark_first in [false, true] {
+            let a = build(&mut arena, &[vec![(1, 1)]]);
+            if mark_first {
+                a.iter();
             }
+            for _ in 0..130 {
+                assert!(a.get(Sym(1)).is_some());
+            }
+            assert_eq!(a.flags.load(Ordering::Relaxed) & 0x7f, 0x7f);
+            a.iter();
+            assert!(a.get(Sym(1)).is_some());
+            assert_eq!(a.flags.load(Ordering::Relaxed), 0xff);
         }
     }
 
-    /// A lookup must see the same winner an iteration emits.
+    /// Three leaves or more take a branch of `flat` that two do not.
+    #[cfg(feature = "stats2")]
     #[test]
-    fn union_lookup_agrees_with_iteration() {
+    fn flattening_many_leaves_sets_no_mark() {
         let mut arena = Arena::new();
-        let sets: Vec<Vec<(u32, i64)>> = (0..MAX_LEAVES as usize)
-            .map(|leaf| {
-                (0u32..10)
-                    .filter(|s| !(s + leaf as u32).is_multiple_of(3))
-                    .map(|s| (s, (leaf * 100 + s as usize) as i64))
+        let a = build(&mut arena, &[vec![(1, 1)], vec![(2, 2)], vec![(3, 3)]]);
+        let flat = arena.flat(a);
+        assert_eq!(a.flags.load(Ordering::Relaxed), 0);
+        assert_eq!(flat.flags.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(feature = "stats2")]
+    #[test]
+    fn marked_root_env_keeps_null_parent() {
+        let mut arena = Arena::new();
+        let root = arena.alloc_env(None, 0);
+        root.mark_read();
+        root.mark_captured();
+        assert_eq!(root.marks(), 3);
+        assert!(root.up().is_none());
+    }
+
+    #[cfg(feature = "stats2")]
+    #[test]
+    fn concurrent_env_marks_preserve_parent_pointer() {
+        let mut arena = Arena::new();
+        let parent = arena.alloc_env(None, 0);
+        let child = arena.alloc_env(Some(parent), 0);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..1000 {
+                    child.mark_read();
+                    assert!(ptr::eq(child.up().unwrap(), parent));
+                }
+            });
+            scope.spawn(|| {
+                for _ in 0..1000 {
+                    child.mark_captured();
+                    assert!(ptr::eq(child.up().unwrap(), parent));
+                }
+            });
+        });
+        assert_eq!(child.marks(), 3);
+        assert!(ptr::eq(child.up().unwrap(), parent));
+    }
+
+    #[test]
+    fn union_header_uses_written_leaves_when_flattening_changes_capacity() {
+        let mut arena = Arena::new();
+        let sets = vec![vec![(1, 10)], vec![(2, 20)], vec![(3, 30)]];
+        let a = build(&mut arena, &sets);
+        let b = build(&mut arena, &[vec![(2, 99)]]);
+        let capacity = leaf_count(a) + leaf_count(b);
+        assert_eq!(capacity, 4);
+        // a second arena stands for the other worker
+        let mut worker = Arena::new();
+        #[cfg(feature = "stats2")]
+        let bytes_before = arena.stats.bytes[Stat::AttrsUpd as usize];
+        let out = arena.alloc_layers([a, b], Stat::AttrsUpd, || {
+            worker.flat(a);
+        });
+        // before any traversal, which would read uninitialized slots
+        assert_eq!(out.leaves, 2);
+        assert_eq!(observed(out), vec![(1, 10), (2, 99), (3, 30)]);
+        #[cfg(feature = "stats2")]
+        {
+            assert_eq!(
+                arena.stats.bytes[Stat::AttrsUpd as usize] - bytes_before,
+                AttrsObj::union_bytes(capacity) as u64
+            );
+            assert_eq!(out.initialized_bytes(), AttrsObj::union_bytes(2));
+        }
+    }
+
+    /// A union of up to `MAX_LEAVES` sets with any overlap, against a fold of
+    /// the same sets: iteration, the flat copy and lookup all give the fold.
+    #[hegel::test(test_cases = 500)]
+    fn a_union_reads_like_a_fold(tc: hegel::TestCase) {
+        let syms = || gs::btree_sets(gs::integers::<u32>().max_value(19)).max_size(12);
+        let leaves = tc.draw(gs::vecs(syms()).min_size(1).max_size(MAX_LEAVES as usize));
+        let sets: Vec<Vec<(u32, i64)>> = leaves
+            .iter()
+            .enumerate()
+            .map(|(leaf, syms)| {
+                syms.iter()
+                    .map(|s| (*s, (leaf * 1000 + *s as usize) as i64))
                     .collect()
             })
             .collect();
+        let mut arena = Arena::new();
         let a = build(&mut arena, &sets);
-        for (sym, want) in reference(&sets) {
-            let got = a.get(Sym(sym)).expect("present");
-            assert_eq!(got.cell.get().imm_int_value(), want);
+        let want = reference(&sets);
+        assert_eq!(observed(a), want);
+        assert_eq!(a.len(), want.len());
+        for sym in 0..21 {
+            let got = a.get(Sym(sym)).map(|e| e.cell.get().imm_int_value());
+            let want = want.iter().find(|(s, _)| *s == sym).map(|(_, v)| *v);
+            assert_eq!(got, want, "lookup of {sym}");
         }
-        assert!(a.get(Sym(999)).is_none());
+        let flat = arena.flat(a);
+        assert_eq!(observed(flat), want);
+        assert_eq!(flat.len_raw() as usize, want.len());
     }
 }
 
@@ -1715,12 +1906,12 @@ mod alloc_tests {
     #[test]
     fn a_full_string_table_records_no_more_but_still_shares() {
         let mut arena = Arena::new();
-        let first = arena.mk_string(b"s0");
+        let first = arena.mk_string(b"");
         for i in 1..STRINGS_CAP + 10 {
             arena.mk_string(format!("s{i}").as_bytes());
         }
         assert_eq!(arena.strings.len(), STRINGS_CAP);
-        assert_eq!(arena.mk_string(b"s0"), first);
+        assert_eq!(arena.mk_string(b""), first);
         let late = format!("s{}", STRINGS_CAP + 5);
         let w = arena.mk_string(late.as_bytes());
         assert_eq!(w.as_string().unwrap().bytes, late.as_bytes());

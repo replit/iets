@@ -10,15 +10,16 @@ pub mod shared;
 pub mod thunk;
 
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use std::{ptr, thread};
 
+use crate::build::realise::Want;
 use crate::eval::Evaluator;
-use crate::runtime::Arena;
 use crate::session::Session;
 
 pub use force::{
-    defer, fanout_attrs_coerce, fanout_list, fanout_list_coerce, force_deep, force_thunk,
-    import_thunk, journal,
+    await_build, defer, fanout_attrs_coerce, fanout_attrs_json, fanout_list, fanout_list_coerce,
+    fanout_list_json, force_deep, force_thunk, import_thunk, journal, resubmit, wake_helpers,
 };
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -29,6 +30,7 @@ pub struct Ctx {
     /// Claimer id of the fiber running this evaluator.
     pub id: u32,
     pub is_main: bool,
+    timeline_start: Option<Instant>,
     pub cancelled: bool,
     /// Lowest stack address this fiber may use. Zero on the sequential
     /// path, which runs on the thread stack and never checks.
@@ -39,6 +41,16 @@ pub struct Ctx {
     /// The effects of the thunks this helper is forcing, innermost last.
     pub fx: force::Log,
     pub slot: *mut sched::Slot,
+    /// This fiber computes only what the sequential run computes too: the
+    /// demand path, or a helper on a fan-out from a certain fiber whose
+    /// consumer forces every cell. Only a certain fiber starts a build.
+    pub certain: bool,
+    /// The helper gave up a cell for a build it posted. Cleared at the next
+    /// cell (`force::resume`).
+    pub pending: bool,
+    /// The builds this task gave cells up for: it runs again when they
+    /// are built (`Realiser::retry`).
+    pub awaited: Vec<Want>,
 }
 
 impl Default for Ctx {
@@ -47,22 +59,16 @@ impl Default for Ctx {
             on: false,
             id: 0,
             is_main: true,
+            timeline_start: None,
             cancelled: false,
             stack_lo: 0,
             frames: 0,
             fx: force::Log::default(),
             slot: ptr::null_mut(),
+            certain: true,
+            pending: false,
+            awaited: Vec::new(),
         }
-    }
-}
-
-/// A cloned evaluator starts with a placeholder arena; the worker swaps
-/// its own in on every resume, so this one is never allocated from. It
-/// reserves nothing: a prewarmed string table here cost 210 KB for every
-/// parked fiber.
-impl Clone for Arena {
-    fn clone(&self) -> Arena {
-        Arena::placeholder()
     }
 }
 
@@ -76,11 +82,16 @@ pub fn default_workers() -> usize {
     thread::available_parallelism().map_or(1, |n| n.get().min(4))
 }
 
-fn stack_size() -> usize {
-    Session::current()
-        .settings()
-        .fiber_stack_mb
-        .map_or(fiber::DEFAULT_STACK, |mb| mb << 20)
+pub(crate) fn helper_stack_size(workers: usize, session: &Session) -> Option<usize> {
+    if workers <= 1 || cfg!(target_os = "wasi") {
+        return None;
+    }
+    Some(
+        session
+            .settings()
+            .fiber_stack_mb
+            .map_or(fiber::DEFAULT_STACK, |mb| mb.saturating_mul(1 << 20)),
+    )
 }
 
 /// Run `f` with `ev` as the main fiber on `workers` threads. With one
@@ -98,16 +109,16 @@ pub fn try_run<R: Send + 'static>(
     // the input store reads the current session, and the workers inherit it
     // so their arenas map into its heap
     let _entered = ev.session().clone().enter();
-    if workers <= 1 {
+    // WASI has one thread, whatever `--workers` asks for
+    let Some(stack_size) = helper_stack_size(workers, ev.session()) else {
         let r = f(&mut ev);
         ev.lints.flush();
         return Ok(r);
-    }
-    let mut template = ev.clone();
-    // every fiber's evaluator borrows its worker's interner cache
-    template.interner.drop_cache();
-    let template = force::SyncEv(template);
-    let rt = sched::Runtime::start(workers, Box::new(template), stack_size())?;
+    };
+    // Every fiber, including the main one, borrows its worker's interner cache.
+    ev.interner.drop_cache();
+    let template = force::SyncEv(ev.clone());
+    let rt = sched::Runtime::start(workers, Box::new(template), stack_size)?;
     let user = Box::into_raw(Box::new(ev)) as *mut ();
     let out = Arc::new(Mutex::new(None));
     let put = out.clone();
@@ -142,7 +153,7 @@ pub fn try_run<R: Send + 'static>(
                     "parallel: fibers={} tasks={} effect-bails={} steals={} parks={} fiber-parks={} main-parks={} main-wait={}ms busy={}ms deadlocks={} main-stack-resident={}K",
                     rt.stats_fibers(),
                     rt.stat_tasks(),
-                    force::EFFECT_BAILS.load(Relaxed),
+                    rt.effect_bails.load(Relaxed),
                     rt.stat_steals.load(Relaxed),
                     rt.stat_parks.load(Relaxed),
                     rt.stat_fiber_parks.load(Relaxed),

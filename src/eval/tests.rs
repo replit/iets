@@ -1,9 +1,18 @@
 use std::collections::HashSet;
+#[cfg(target_os = "linux")]
+use std::fs;
 
 use super::{ErrorKind, EvalConfig, Evaluator, Pos};
+use hegel::generators as gs;
 use rstest::rstest;
 
+use crate::compile::Compiler;
+use crate::lint::{Config, Level};
+use crate::parallel::try_run;
 use crate::print;
+use crate::runtime::Value;
+use crate::store::json::normalise_structured_attrs;
+use crate::syntax::{self, ast::FileId};
 
 fn eval_with(mut ev: Evaluator, src: &str) -> Result<String, String> {
     let v = ev
@@ -21,6 +30,41 @@ fn eval_str(src: &str) -> String {
 
 fn eval_err(src: &str) -> String {
     eval_with(Evaluator::new(), src).expect_err("expected an error")
+}
+
+#[test]
+fn float_plus_starts_at_positive_zero() {
+    assert_eq!(
+        eval_str(
+            r#"let x = builtins.fromJSON "-0.0"; in [ (toString (x + x)) (toString (builtins.add x x)) ]"#
+        ),
+        r#"[ "0.000000" "-0.000000" ]"#
+    );
+}
+
+#[rstest]
+#[case(1)]
+#[case(4)]
+fn deep_force_traces_list_indices(#[case] workers: usize) {
+    let error = try_run(workers, Evaluator::new(), |ev| {
+        let v = ev.eval_string(r#"[ 0 [ (throw "sentinel") ] ]"#, b"/")?;
+        ev.force_deep(v).map(|_| ())
+    })
+    .unwrap()
+    .unwrap_err();
+    let indices: Vec<_> = error
+        .trace
+        .iter()
+        .filter(|(_, m)| m.starts_with("while evaluating list element"))
+        .map(|(pos, m)| (*pos, m.as_str()))
+        .collect();
+    assert_eq!(
+        indices,
+        [
+            (Pos::NONE, "while evaluating list element at index 0"),
+            (Pos::NONE, "while evaluating list element at index 1")
+        ]
+    );
 }
 
 #[rstest]
@@ -181,6 +225,12 @@ fn scoping() {
 }
 
 #[test]
+fn has_attr_forces_the_intermediate_value_before_the_next_name() {
+    let src = r#"(builtins.tryEval ({ a = throw "value"; } ? a.${builtins.abort "name"})).success"#;
+    assert_eq!(eval_str(src), "false");
+}
+
+#[test]
 fn attrs_and_lists() {
     assert_eq!(
         eval_str("{ b = 2; a = 1; } // { a = 3; }"),
@@ -211,6 +261,28 @@ fn equality() {
         "true"
     );
     assert_eq!(eval_str("\"a\" < \"b\" && [ 1 2 ] < [ 1 3 ]"), "true");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn short_sysfs_reads_fail_for_import_read_file_and_hash_file() {
+    let path = "/sys/kernel/uevent_seqnum";
+    let Ok(bytes) = fs::read(path) else {
+        return;
+    };
+    if bytes.len() as u64 >= fs::metadata(path).unwrap().len() {
+        return;
+    }
+    for expression in [
+        format!("import {path}"),
+        format!("builtins.readFile {path}"),
+        format!("builtins.hashFile \"sha256\" {path}"),
+    ] {
+        assert_eq!(
+            eval_err(&format!("builtins.tryEval ({expression})")),
+            format!("unexpected end-of-file reading from {path:?}")
+        );
+    }
 }
 
 #[test]
@@ -319,7 +391,7 @@ fn eval_pure(src: &str) -> Result<String, String> {
     eval_with(EvalConfig::new().pure(true).build(), src)
 }
 
-/// The answers of `nix-instantiate --pure-eval --read-write-mode` (Nix 2.34.8).
+/// The answers of `nix-instantiate --pure-eval --read-write-mode` (Nix 2.36.0).
 #[test]
 fn pure_eval_answers_like_nix() {
     let ok = |src: &str, want: &str| assert_eq!(eval_pure(src), Ok(want.to_string()), "{src}");
@@ -375,8 +447,8 @@ fn pure_eval_answers_like_nix() {
         "in pure evaluation mode, 'fetchTree' doesn't fetch unlocked input 'gitlab:o/r?host=x.org'",
     );
     err(
-        r#"builtins.fetchTree { type = "file"; url = "https://example.com/x"; narHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="; }"#,
-        "an unlocked 'file' input 'https://example.com/x' in pure evaluation mode is not supported",
+        r#"builtins.fetchTree { type = "file"; url = "https://example.com/x"; rev = "0000000000000000000000000000000000000001"; }"#,
+        "in pure evaluation mode, 'fetchTree' doesn't fetch unlocked input 'https://example.com/x'",
     );
     err(
         r#"builtins.fetchTree { type = "indirect"; id = "nixpkgs"; }"#,
@@ -384,7 +456,7 @@ fn pure_eval_answers_like_nix() {
     );
     err(
         r#"builtins.fetchTree { type = "sourcehut"; owner = "o"; repo = "r"; }"#,
-        "an unlocked 'sourcehut' input in pure evaluation mode is not supported",
+        "in pure evaluation mode, 'fetchTree' doesn't fetch unlocked input 'sourcehut:o/r'",
     );
     for (src, want) in [
         (
@@ -437,11 +509,22 @@ fn pure_eval_answers_like_nix() {
     );
 }
 
-/// Nix fetches without a `sha256` in impure evaluation; iets refuses in every
-/// mode, as unsupported where Nix would fetch.
 #[rstest]
-fn fetchurl_needs_a_sha256_in_every_mode(
-    #[values(true, false)] pure: bool,
+fn an_unhashed_fetch_of_a_scheme_iets_cannot_fetch_is_unsupported(
+    #[values(
+        r#"builtins.fetchurl "s3://b/k""#,
+        r#"builtins.fetchTarball "s3://b/k.tar""#,
+        r#"builtins.fetchTree { type = "tarball"; url = "s3://b/k.tar"; }"#
+    )]
+    src: &str,
+) {
+    let mut ev = EvalConfig::new().pure(false).build();
+    let e = ev.eval_string(src, b"/").unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Unsupported, "{}", e.msg);
+}
+
+#[rstest]
+fn fetchurl_needs_a_sha256_in_pure_evaluation(
     #[values(
         r#"builtins.fetchurl "https://example.com/x""#,
         r#"builtins.fetchurl { url = "https://example.com/x"; name = "y"; }"#
@@ -449,20 +532,15 @@ fn fetchurl_needs_a_sha256_in_every_mode(
     src: &str,
 ) {
     let want = "'fetchurl' requires a 'sha256' argument: run 'iets prefetch https://example.com/x' and pass the hash as 'sha256'";
-    let mut ev = EvalConfig::new().pure(pure).build();
+    let mut ev = EvalConfig::new().pure(true).build();
     let e = ev.eval_string(src, b"/").unwrap_err();
-    let kind = if pure {
-        ErrorKind::Eval
-    } else {
-        ErrorKind::Unsupported
-    };
-    assert_eq!((e.kind, e.msg.as_str()), (kind, want));
+    assert_eq!((e.kind, e.msg.as_str()), (ErrorKind::Eval, want));
 }
 
 /// A hash locks what a fetch gives, not where a pure evaluation takes it
 /// from. A source on this machine is a read, so the allow list judges it, and
 /// the error holds neither the hash of the file nor whether it is there. Nix
-/// 2.34.8 reads each of these
+/// 2.36.0 reads each of these
 /// (docs/explanation/pure-eval-and-local-sources.md).
 #[rstest]
 #[case::fetchurl(
@@ -521,7 +599,7 @@ fn a_local_fetch_is_a_read_in_pure_evaluation(#[case] src: &str, #[case] path: &
 }
 
 /// The errors `nix-instantiate --eval` gives before `fetchurl` downloads
-/// anything (Nix 2.34.8, primops/fetchTree.cc:fetch).
+/// anything (Nix 2.36.0, primops/fetchTree.cc:fetch).
 #[test]
 fn fetchurl_checks_its_argument_like_nix() {
     let h = "113a52l57f2jv9fh9igj2xh2mi0is40flxbkqi69wbh7nlybkcbm";
@@ -573,6 +651,21 @@ fn fetchurl_checks_its_argument_like_nix() {
     );
 }
 
+// The same JSON goes through the language builtin and the structured .drv reader.
+// Locations are those of nix-instantiate 2.36.0 and count bytes.
+#[rstest]
+#[case(r#"{"x":"\ude80"}"#, "line 1, column 12:")]
+#[case(r#"{"x":"\ud800\u0030"}"#, "line 1, column 18:")]
+#[case(r#"{"x":"\ud800\x"}"#, "line 1, column 14:")]
+#[case(r#"{"x":"\ud800\"#, "line 1, column 14:")]
+#[case("{\"x\":\"\\ud800\n\"}", "line 2, column 0:")]
+fn invalid_unicode_escape_points_at_the_observed_byte(#[case] text: &str, #[case] location: &str) {
+    let eval_error = eval_err(&format!("builtins.fromJSON ''{text}''"));
+    let drv_error = normalise_structured_attrs(text.as_bytes()).unwrap_err();
+    assert!(eval_error.contains(location), "{eval_error}");
+    assert!(drv_error.0.contains(location), "{drv_error}");
+}
+
 #[test]
 fn from_json_and_toml_reject_null_bytes() {
     let msg = |s: &str| {
@@ -595,7 +688,7 @@ fn from_json_and_toml_reject_null_bytes() {
     );
 }
 
-/// The `.drvPath` answers of `nix-instantiate --eval --strict` (Nix 2.34.8). A
+/// The `.drvPath` answers of `nix-instantiate --eval --strict` (Nix 2.36.0). A
 /// Nix string is bytes, and the `.drv` path hashes them as they are.
 /// `byte` is a string that is not UTF-8.
 #[rstest]
@@ -613,13 +706,110 @@ fn derivation_keeps_env_and_args_that_are_not_utf8(#[case] attrs: &str, #[case] 
 }
 
 /// `nix-instantiate --eval --arg a $'\n\n1' --arg b '  throw "b"'` names
-/// `«string»:1:3` for the throw (Nix 2.34.8).
+/// `«string»:1:3` for the throw (Nix 2.36.0).
 #[test]
 fn a_second_pseudo_file_keeps_its_own_positions() {
     let mut ev = Evaluator::new();
     ev.eval_string("\n\n1", b"/").expect("eval");
     let e = ev.eval_string("  throw \"b\"", b"/").unwrap_err();
     assert_eq!(ev.describe_pos(e.pos), "«string»:1:3");
+}
+
+#[rstest]
+#[case("true", true)]
+#[case("y", false)]
+fn only_dynamic_names_capture_with(#[case] name: &str, #[case] closed: bool) {
+    let mut ev = Evaluator::new();
+    let src = format!("with {{ true = false; y = 1; }}; x: {name}");
+    let Value::Lambda(lambda) = ev.eval_string(&src, b"/").unwrap().view() else {
+        panic!("expected a lambda");
+    };
+    assert_eq!(lambda.lam.closed, closed);
+}
+
+#[rstest]
+#[case::discarded("builtins.true or [ outer ~/discarded ]", true, false)]
+#[case::retained(
+    "[ outer ~/kept (builtins.true or [ outer ~/discarded ]) ]",
+    false,
+    true
+)]
+fn folded_builtin_select_records_only_retained_reads(
+    #[case] body: &str,
+    #[case] closed: bool,
+    #[case] home: bool,
+) {
+    let mut ev = Evaluator::new();
+    let src = format!("let outer = 42; in x: {body}");
+    let file = ev.files.add_text(b"test", src.as_bytes());
+    let (ir, used_home, _) = ev
+        .compile_source_inner(file, src.as_bytes(), b"/", None, None)
+        .unwrap();
+    let Value::Lambda(lambda) = ev.eval(ev.root_env, ir).unwrap().view() else {
+        panic!("expected a lambda");
+    };
+    assert_eq!((lambda.lam.closed, used_home), (closed, home));
+}
+
+#[test]
+fn folded_builtin_select_binds_its_fallback() {
+    assert!(eval_err("builtins.true or missingAbc").contains("undefined variable 'missingAbc'"));
+}
+
+#[test]
+fn folded_builtin_select_keeps_the_selections_position() {
+    let mut ev = Evaluator::new();
+    let e = ev
+        .eval_string(
+            "let unrelated = 123; in\n  builtins.langVersion.missing",
+            b"/",
+        )
+        .unwrap_err();
+    assert_eq!(ev.describe_pos(e.pos), "«string»:2:3");
+}
+
+#[rstest]
+#[case::flag(
+    r#"verifyCommit = "true";"#,
+    "input attribute 'verifyCommit' is not a Boolean"
+)]
+#[case::key("publicKey = false;", "input attribute 'publicKey' is not a string")]
+#[case::unknown("foo = 1;", "input attribute 'foo' not supported by scheme 'git'")]
+fn fetch_tree_checks_the_attributes_of_a_git_input(#[case] attr: &str, #[case] expected: &str) {
+    let src = format!(r#"builtins.fetchTree {{ type = "git"; url = "file:///x"; {attr} }}"#);
+    let mut ev = EvalConfig::new().pure(false).build();
+    let e = ev.eval_string(&src, b"/").unwrap_err();
+    assert_eq!(e.msg, expected);
+}
+
+#[rstest]
+#[case::missing("", "argument 'type' is missing in call to 'fetchTree'")]
+#[case::integer("type = 17;", "expected a string but found an integer: 17")]
+#[case::context(
+    r#"type = builtins.toFile "fetch-kind" "path";"#,
+    "is not allowed to refer to a store path"
+)]
+fn fetch_tree_checks_type_before_forcing_other_attributes(
+    #[case] ty: &str,
+    #[case] expected: &str,
+) {
+    let expr =
+        format!(r#"builtins.tryEval (builtins.fetchTree {{ {ty} operand = throw "caught"; }})"#);
+    let error = eval_err(&expr);
+    assert!(error.contains(expected), "{error}");
+}
+
+#[cfg(feature = "stats2")]
+#[test]
+fn replacing_files_keeps_distinct_update_census_entries() {
+    let mut ev = Evaluator::new();
+    for _ in 0..16 {
+        ev.files = Default::default();
+        ev.eval_string("{ a = 1; } // { b = 2; }", b"/").unwrap();
+    }
+    let entries = &ev.arena.stats.census.upd.by_file;
+    assert_eq!(entries.len(), 16);
+    assert!(entries.values().all(|(_, count, _)| *count == 1));
 }
 
 #[test]
@@ -742,16 +932,116 @@ fn newline_starts_matches_line_starts() {
 
 #[test]
 fn masks64_matches_the_scalar_masks() {
-    // every lane of a block once `\n`, `\r`, a high byte and a plain one
-    let mut x = 0x9e37_79b9_7f4a_7c15u64;
-    for _ in 0..20_000 {
-        let mut b = [0u8; 64];
-        for c in &mut b {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            *c = [b'\n', b'\r', 0xff, b'x'][(x % 4) as usize];
-        }
-        assert_eq!(super::masks64(&b), super::masks64_scalar(&b), "{b:?}");
+    for i in 0..64 {
+        let mut b = [b'\n'; 64];
+        b[i] = b'\r';
+        assert_eq!(super::masks64(&b), super::masks64_scalar(&b));
     }
+}
+
+/// Every lane of a block `\n`, `\r`, a high byte or a plain one.
+#[hegel::test(test_cases = 2000)]
+fn masks64_matches_the_scalar_masks_on_any_block(tc: hegel::TestCase) {
+    let b: [u8; 64] = tc.draw(gs::arrays(gs::sampled_from(&b"\n\r\xffx"[..])));
+    assert_eq!(super::masks64(&b), super::masks64_scalar(&b));
+}
+
+#[test]
+fn failed_builtin_selection_tail_is_bound_once() {
+    let mut ev = Evaluator::new();
+    let source = b"builtins.langVersion.${if builtins.currentTime then missing else 1}";
+    let ast = syntax::parse(source, FileId(0), &mut ev.interner).unwrap();
+    let mut lints = Config::default();
+    lints.set("impure-builtin", Level::Warn).unwrap();
+    let mut compiler = Compiler::new(
+        &ast,
+        &mut ev.arena,
+        &mut ev.interner,
+        &ev.globals,
+        0,
+        b"/",
+        Some(&lints),
+    );
+    assert!(compiler.compile_root(None).is_err());
+    assert_eq!(compiler.diags.len(), 1);
+}
+
+// Exercise both Select and the separate SelectCount path.
+#[rstest]
+fn selection_evaluates_the_next_name_before_the_selected_value(
+    #[values("a", "revCount")] field: &str,
+    #[values("", " or 0")] default: &str,
+) {
+    let src = format!(
+        r#"builtins.tryEval (({{ {field} = throw "value"; }}).{field}.${{builtins.abort "name"}}{default})"#
+    );
+    let err = Evaluator::new().eval_string(&src, b"/").unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Abort);
+    assert_eq!(
+        err.msg,
+        "evaluation aborted with the following error message: 'name'"
+    );
+
+    let src = format!(
+        r#"builtins.tryEval (({{ {field} = builtins.abort "value"; }}).{field}.${{throw "name"}}{default})"#
+    );
+    assert_eq!(eval_str(&src), "{ success = false; value = false; }");
+}
+
+#[rstest]
+fn selection_stops_before_later_names_and_forces_the_final_value(
+    #[values("a", "revCount")] field: &str,
+) {
+    for subject in ["{ }", "1", &format!("{{ {field} = {{ }}; }}")] {
+        let src = format!(r#"({subject}).{field}.missing.${{builtins.abort "unused"}} or 42"#);
+        assert_eq!(eval_str(&src), "42");
+    }
+    let src = format!(r#"builtins.tryEval (({{ {field}.b = throw "final"; }}).{field}.${{"b"}})"#);
+    assert_eq!(eval_str(&src), "{ success = false; value = false; }");
+    // The subject is still evaluated before the first name.
+    let src = r#"builtins.tryEval ((throw "subject").${builtins.abort "name"})"#;
+    assert_eq!(eval_str(src), "{ success = false; value = false; }");
+}
+
+#[cfg(feature = "stats2")]
+#[test]
+fn scope_census_counts_only_preexisting_map_thunks_as_escapes() {
+    let mut ev = Evaluator::new();
+    let f = ev.eval_string("_: _: true", b"/").unwrap();
+    let src = ev.eval_string("{ a = true; b = true; }", b"/").unwrap();
+    let src = src.as_attrs().unwrap();
+
+    ev.arena
+        .stats
+        .census
+        .scope_enter(ev.arena.bytes_allocated, false);
+    let mapped = ev.arena.mk_map_attrs(f, src);
+    let entries = mapped.as_attrs().unwrap().attrs_raw();
+    ev.force(entries[1].cell.get()).unwrap();
+    let (_, escapes) = ev.arena.stats.census.scope_leave(ev.arena.bytes_allocated);
+    assert_eq!(escapes, 0);
+
+    ev.arena
+        .stats
+        .census
+        .scope_enter(ev.arena.bytes_allocated, false);
+    ev.force(entries[0].cell.get()).unwrap();
+    let (_, escapes) = ev.arena.stats.census.scope_leave(ev.arena.bytes_allocated);
+    assert_eq!(escapes, 1);
+}
+
+#[rstest]
+#[case("[]")]
+#[case(r#"["missing"]"#)]
+fn remove_attrs_keeps_members_but_returns_new_bindings(#[case] names: &str) {
+    let pairs = format!("let a = {{ x = {{ y = 1; }}; }}; in [ a (removeAttrs a {names}) ]");
+    assert_eq!(
+        eval_str(&pairs),
+        "[ { x = { y = 1; }; } { x = «repeated»; } ]"
+    );
+
+    let comparison = format!(
+        r#"let a = {{ x = throw "demand"; }}; in (builtins.tryEval (a == removeAttrs a {names})).success"#
+    );
+    assert_eq!(eval_str(&comparison), "false");
 }

@@ -8,9 +8,9 @@
 use crate::sys::{self, OsStrExt};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::io::Write;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
 use std::{fs, iter, str, thread};
 
 use super::{Commit, Entry, Scm, Snapshot};
@@ -64,8 +64,13 @@ fn git_in(root: &Path) -> Command {
 
 /// `git ARGS` in `root` with `stdin` as its input; the exit status and the
 /// output. No observation.
-fn piped(root: &Path, args: &[&str], stdin: Vec<u8>) -> Result<(i32, Vec<u8>), String> {
-    let fail = |e: String| {
+fn piped<T>(
+    root: &Path,
+    args: &[&str],
+    stdin: Vec<u8>,
+    read: impl FnOnce(ChildStdout) -> io::Result<T>,
+) -> Result<(i32, T), String> {
+    let fail = |e: io::Error| {
         format!(
             "iets: `git {}` failed in '{}': {e}",
             args[0],
@@ -79,28 +84,34 @@ fn piped(root: &Path, args: &[&str], stdin: Vec<u8>) -> Result<(i32, Vec<u8>), S
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
-        .map_err(|e| fail(e.to_string()))?;
+        .map_err(fail)?;
     let mut input = child.stdin.take().expect("piped");
     let writer = thread::spawn(move || input.write_all(&stdin));
-    let out = child.wait_with_output().map_err(|e| fail(e.to_string()))?;
+    let out = read(child.stdout.take().expect("piped"));
+    let status = child.wait();
     let _ = writer.join();
-    Ok((out.status.code().unwrap_or(-1), out.stdout))
+    Ok((
+        status.map_err(fail)?.code().unwrap_or(-1),
+        out.map_err(fail)?,
+    ))
 }
 
 /// A file that changes an answer and that git tracks nowhere: its bytes, or
 /// its absence, become an observation.
 fn observe(trace: &Trace, p: &Path) -> Option<Vec<u8>> {
     let path = p.as_os_str().as_bytes();
-    match (fs::metadata(p), fs::read(p)) {
-        (Ok(meta), Ok(bytes)) if meta.is_file() => {
-            trace.file(path, &meta, &bytes);
-            Some(bytes)
+    let bytes = (|| {
+        let file = sys::fs::open_nonblocking(p).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
         }
-        _ => {
-            trace.stat_now(path, true);
-            None
-        }
+        trace.read_open_file(p, &file, &meta).ok()
+    })();
+    if bytes.is_none() {
+        trace.stat_now(path, true);
     }
+    bytes
 }
 
 /// The attribute files that libgit2 reads beside the `.gitattributes` of
@@ -126,30 +137,27 @@ fn attr_files(trace: &Trace, root: &Path) -> Result<String, String> {
     Ok(format!("core.attributesFile={global}"))
 }
 
-/// The paths of `paths`, relative to the root, that `export-ignore` drops.
+/// Paths with a given attribute value, relative to the repository root.
 /// `source` is `--cached` for the index or `--source=REV` for a revision.
-fn check_export(
+pub(crate) fn attribute_paths(
     trace: &Trace,
     root: &Path,
     source: &str,
-    paths: impl Iterator<Item = Vec<u8>>,
+    attr: (&str, &[u8]),
+    paths: impl Iterator<Item = impl AsRef<[u8]>>,
 ) -> Result<Option<HashSet<Vec<u8>>>, String> {
     let config = attr_files(trace, root)?;
     let mut stdin = Vec::new();
     for p in paths {
-        stdin.extend_from_slice(&p);
+        stdin.extend_from_slice(p.as_ref());
         stdin.push(0);
     }
-    let args = [
-        "-c",
-        &config,
-        "check-attr",
-        source,
-        "-z",
-        "--stdin",
-        "export-ignore",
-    ];
-    let (status, out) = piped(root, &args, stdin)?;
+    let args = ["-c", &config, "check-attr", source, "-z", "--stdin", attr.0];
+    let (status, out) = piped(root, &args, stdin, |mut pipe| {
+        let mut out = Vec::new();
+        pipe.read_to_end(&mut out)?;
+        Ok(out)
+    })?;
     if status != 0 {
         return Ok(None);
     }
@@ -159,7 +167,7 @@ fn check_export(
             .as_chunks::<3>()
             .0
             .iter()
-            .filter(|[_, _, info]| *info == b"set")
+            .filter(|[_, _, info]| *info == attr.1)
             .map(|[path, _, _]| path.to_vec())
             .collect(),
     ))
@@ -177,8 +185,8 @@ fn export_ignored(
     let rel = paths
         .iter()
         .filter_map(|p| p.strip_prefix(root).ok())
-        .map(|p| p.as_os_str().as_bytes().to_vec());
-    let dropped = check_export(trace, root, "--cached", rel)?
+        .map(|p| p.as_os_str().as_bytes());
+    let dropped = attribute_paths(trace, root, "--cached", ("export-ignore", b"set"), rel)?
         .ok_or_else(|| format!("iets: `git check-attr` failed in '{}'", root.display()))?;
     Ok(dropped
         .iter()
@@ -244,6 +252,50 @@ fn is_bare(root: &Path) -> bool {
     !root.join(".git").exists() && root.join("HEAD").is_file()
 }
 
+/// Reads exactly the requested batch frames directly into their owning buffers.
+fn read_blobs(out: &mut impl BufRead, count: usize) -> io::Result<Option<Vec<Vec<u8>>>> {
+    let mut header = Vec::new();
+    let mut blobs = Vec::with_capacity(count);
+    for _ in 0..count {
+        header.clear();
+        out.read_until(b'\n', &mut header)?;
+        let Some(size) = header
+            .strip_suffix(b"\n")
+            .and_then(|h| h.rsplit(|&b| b == b' ').next())
+            .and_then(|s| str::from_utf8(s).ok()?.parse::<usize>().ok())
+        else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::with_capacity(size.min(64 << 10));
+        out.by_ref().take(size as u64).read_to_end(&mut bytes)?;
+        if bytes.len() != size || out.by_ref().bytes().next().transpose()? != Some(b'\n') {
+            return Ok(None);
+        }
+        blobs.push(bytes);
+    }
+    Ok(Some(blobs))
+}
+
+/// A linked work tree has a `.git` file that names its git directory.
+fn git_dir(root: &Path) -> Option<PathBuf> {
+    let dot = root.join(".git");
+    if dot.is_dir() {
+        return Some(dot);
+    }
+    let text = fs::read_to_string(&dot).ok()?;
+    Some(root.join(text.strip_prefix("gitdir: ")?.trim_end()))
+}
+
+/// The directory a linked work tree shares with its main one, which holds
+/// `shallow`; its `commondir` file names it.
+fn common_dir(root: &Path) -> Option<PathBuf> {
+    let dir = git_dir(root)?;
+    match fs::read_to_string(dir.join("commondir")) {
+        Ok(text) => Some(dir.join(text.trim_end())),
+        Err(_) => Some(dir),
+    }
+}
+
 /// The bytes of each blob in `oids`, in order, read by several `git cat-file
 /// --batch` at once: inflating them is the cost, and it is per blob.
 fn cat_blobs(root: &Path, oids: &[&[u8]]) -> Result<Option<Vec<Vec<u8>>>, String> {
@@ -256,25 +308,11 @@ fn cat_blobs(root: &Path, oids: &[&[u8]]) -> Result<Option<Vec<Vec<u8>>>, String
             stdin.extend_from_slice(oid);
             stdin.push(b'\n');
         }
-        let (status, out) = piped(root, &["cat-file", "--batch"], stdin)?;
-        if status != 0 {
-            return Ok(None);
-        }
-        let mut out = &out[..];
-        let mut blobs = Vec::with_capacity(chunk.len());
-        for _ in chunk {
-            let Some(nl) = out.iter().position(|&b| b == b'\n') else {
-                return Ok(None);
-            };
-            let size = out[..nl].rsplit(|&b| b == b' ').next();
-            let size = size.and_then(|s| str::from_utf8(s).ok()?.parse::<usize>().ok());
-            let Some(size) = size.filter(|s| nl + 1 + s < out.len()) else {
-                return Ok(None);
-            };
-            blobs.push(out[nl + 1..nl + 1 + size].to_vec());
-            out = &out[nl + 2 + size..];
-        }
-        Ok(Some(blobs))
+        let (status, blobs) = piped(root, &["cat-file", "--batch"], stdin, |pipe| {
+            let mut out = BufReader::new(pipe);
+            read_blobs(&mut out, chunk.len())
+        })?;
+        Ok(if status == 0 { blobs } else { None })
     };
     let parts: Vec<_> = thread::scope(|s| {
         let handles: Vec<_> = oids.chunks(per).map(|c| s.spawn(move || read(c))).collect();
@@ -430,7 +468,7 @@ fn tree_at(trace: &Trace, root: &Path, rev: &str, export: bool) -> Result<Option
             continue;
         }
         let bytes = read.next().expect("one blob per entry");
-        if path.ends_with(b".gitattributes") {
+        if export && path.ends_with(b".gitattributes") {
             oids.insert(path.clone(), oid);
             blobs.insert(path.clone(), bytes.clone());
         }
@@ -442,26 +480,33 @@ fn tree_at(trace: &Trace, root: &Path, rev: &str, export: bool) -> Result<Option
         };
         entries.push((path, e));
     }
-    let dirs: HashSet<Vec<u8>> = entries
-        .iter()
-        .flat_map(|(p, _)| parents(p))
-        .map(<[u8]>::to_vec)
-        .collect();
     // a bare repository has no working tree or index with more attributes
     if export {
+        let dirs: HashSet<Vec<u8>> = entries
+            .iter()
+            .flat_map(|(p, _)| parents(p))
+            .map(<[u8]>::to_vec)
+            .collect();
         if !is_bare(root) && !same_attributes(trace, root, &dirs, &oids, &blobs)? {
             return Ok(None);
         }
-        let asked = entries.iter().map(|(p, _)| p.clone());
-        let asked = asked.chain(dirs.iter().filter(|d| !d.is_empty()).cloned());
-        let Some(dropped) = check_export(trace, root, &format!("--source={rev}"), asked)? else {
+        let asked = entries.iter().map(|(p, _)| p);
+        let asked = asked.chain(dirs.iter().filter(|d| !d.is_empty()));
+        let Some(dropped) = attribute_paths(
+            trace,
+            root,
+            &format!("--source={rev}"),
+            ("export-ignore", b"set"),
+            asked,
+        )?
+        else {
             return Ok(None);
         };
         let kept = |p: &[u8]| !dropped.contains(p) && !parents(p).any(|d| dropped.contains(d));
         entries.retain(|(p, _)| kept(p));
         // an export keeps a directory whose entries it all drops
-        for d in dirs.iter().filter(|d| !d.is_empty() && kept(d)) {
-            entries.push((d.clone(), Entry::Empty));
+        for d in dirs.into_iter().filter(|d| !d.is_empty() && kept(d)) {
+            entries.push((d, Entry::Empty));
         }
     }
     Ok(Some(Commit {
@@ -527,8 +572,10 @@ impl Scm for Git {
             Some(h) => of_rev(root, &["log", "-1", "--format=%ct", h])?,
             None => 0,
         };
-        let shallow = root.join(".git/shallow");
-        let shallow = trace.stat_now(shallow.as_os_str().as_bytes(), true) != Kind::Missing;
+        let shallow = common_dir(root).is_some_and(|d| {
+            let shallow = d.join("shallow");
+            trace.stat_now(shallow.as_os_str().as_bytes(), true) != Kind::Missing
+        });
         Ok(Snapshot {
             files,
             dirty,
@@ -615,10 +662,10 @@ impl Scm for Git {
             return Ok(0);
         }
         let shallow = match is_bare(root) {
-            true => root.join("shallow"),
-            false => root.join(".git/shallow"),
+            true => Some(root.join("shallow")),
+            false => common_dir(root).map(|d| d.join("shallow")),
         };
-        if !shallow.exists() {
+        if !shallow.is_some_and(|s| s.exists()) {
             return of_rev(root, &["rev-list", "--count", rev]);
         }
         if !clone::is_cached(root) {
@@ -655,18 +702,9 @@ impl Scm for Git {
     }
 
     /// `git ls-files`, `git status` and the `HEAD` queries all change with
-    /// the index: a commit, a checkout and `git add` rewrite it. A linked
-    /// work tree has a `.git` file that names its git directory.
+    /// the index: a commit, a checkout and `git add` rewrite it.
     fn watch(&self, root: &Path) -> Option<PathBuf> {
-        let dot = root.join(".git");
-        if dot.is_dir() {
-            return Some(dot.join("index"));
-        }
-        let text = fs::read_to_string(&dot).ok()?;
-        Some(
-            root.join(text.strip_prefix("gitdir: ")?.trim_end())
-                .join("index"),
-        )
+        Some(git_dir(root)?.join("index"))
     }
 }
 
@@ -677,10 +715,29 @@ mod tests {
     use crate::source::SourceRef;
     use crate::store::nar::tests::{Tree, tree};
     use crate::sys::internal_string;
+    use crate::trace::watch::watched;
     use rstest::rstest;
 
     #[cfg(unix)]
     use crate::sys::fs::make_executable;
+
+    #[test]
+    fn batch_frames_keep_binary_bytes_and_reject_incomplete_blobs() {
+        let mut ok = &b"aa blob 3\n\0\nX\nbb blob 0\n\n"[..];
+        assert_eq!(
+            read_blobs(&mut ok, 2).unwrap(),
+            Some(vec![b"\0\nX".to_vec(), vec![]])
+        );
+        for mut broken in [
+            &b"aa missing\n"[..],
+            b"aa blob 3\nXY",
+            b"aa blob 3\nXYZ",
+            b"aa blob 3\nXYZ!",
+            b"aa blob 0",
+        ] {
+            assert_eq!(read_blobs(&mut broken, 1).unwrap(), None);
+        }
+    }
 
     /// A repository's config may name programs; reading it runs none.
     #[cfg(unix)]
@@ -702,6 +759,46 @@ mod tests {
         git(&["config", "core.fsmonitor", hook.to_str().unwrap()]);
         Git.snapshot(&Trace::default(), root).unwrap();
         assert!(!marker.exists(), "the fsmonitor ran");
+    }
+
+    #[test]
+    fn a_linked_work_tree_of_a_shallow_clone_is_shallow() {
+        let d = tempfile::tempdir().unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .status();
+            assert!(ok.unwrap().success(), "git {args:?}");
+        };
+        let (src, clone, wt) = (
+            d.path().join("src"),
+            d.path().join("clone"),
+            d.path().join("wt"),
+        );
+        fs::create_dir(&src).unwrap();
+        git(&src, &["init", "-q"]);
+        for n in ["a", "b"] {
+            fs::write(src.join(n), n).unwrap();
+            git(&src, &["add", n]);
+            git(&src, &["commit", "-qm", n]);
+        }
+        let url = format!("file://{}", src.display());
+        git(d.path(), &["clone", "-q", "--depth", "1", &url, "clone"]);
+        git(&clone, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+
+        let trace = Trace::enabled();
+        let snap = Git.snapshot(&trace, &wt).unwrap();
+        assert!(!snap.countable, "a shallow work tree counts its revisions");
+        let dot = wt.join(".git");
+        let bad: Vec<_> = watched(&trace.take(), &[])
+            .into_iter()
+            .map(|w| w.path)
+            .filter(|p| Path::new(p).starts_with(&dot))
+            .collect();
+        assert!(bad.is_empty(), "watches below the .git file: {bad:?}");
     }
 
     #[rstest]

@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{self, SystemTime};
-use std::{env, mem, process};
+use std::{env, mem};
 
 use serde_json::{Value, json};
 
@@ -38,6 +38,8 @@ pub struct Log {
     sink: OnceLock<Option<Mutex<Box<dyn Write + Send>>>>,
     sid: OnceLock<String>,
     next_activity: AtomicU64,
+    // Evaluator diagnostics for which a command entry has no replay record.
+    diagnostic_lines: AtomicU64,
     mismatches: Mutex<Vec<(String, String)>>,
     /// Mismatches a build reported, before `resolve_mismatches` says which of
     /// them are about a fixed-output derivation the client planned.
@@ -127,9 +129,11 @@ impl Out {
     /// Brings the display in line with what is to be shown: starts it, ends it
     /// or redraws it. A new size redraws it too.
     fn sync(&mut self) {
-        let wanted = !self.live().is_empty() && self.w.is_some();
-        let size = self.term().size().filter(|_| wanted);
         let landed = self.landed.take();
+        if self.w.is_none() || (self.region.is_empty() && self.status.is_empty()) {
+            return self.close();
+        }
+        let size = self.term().size();
         match (size, self.display.is_some()) {
             (Some(_), true) => self.paint(&[]),
             (Some((_, rows)), false) => {
@@ -173,6 +177,10 @@ impl Out {
 }
 
 impl Log {
+    pub(crate) fn diagnostic_lines(&self) -> u64 {
+        self.diagnostic_lines.load(Ordering::Relaxed)
+    }
+
     /// Sends every message to `w`.
     pub fn write_to(&self, w: Box<dyn Write + Send>) {
         self.writer().w = Some(w);
@@ -208,7 +216,9 @@ impl Log {
         let mut went = o.partial.clone();
         o.close();
         let r = write();
-        if let (Some(top), Some(size)) = (top, o.term().size()) {
+        if let Some(top) = top
+            && let Some(size) = o.term().size()
+        {
             went.extend_from_slice(bytes);
             o.landed = Some(landing(&went, top, size));
         }
@@ -458,7 +468,7 @@ pub fn show_progress() {
 
 /// logging.cc:Activity: the pid in the high half, a counter below.
 pub fn activity_id() -> u64 {
-    cur().log.next_activity.fetch_add(1, Ordering::Relaxed) + (u64::from(process::id()) << 32)
+    cur().log.next_activity.fetch_add(1, Ordering::Relaxed) + (u64::from(sys::process::id()) << 32)
 }
 
 fn fields(mut v: Value, f: Vec<Value>) -> Value {
@@ -578,6 +588,12 @@ pub fn msg(level: u8, text: &str) {
 
 /// A line that is not an error record.
 pub fn line(text: &str) {
+    cur().log.diagnostic_lines.fetch_add(1, Ordering::Relaxed);
+    evaluation_message(text);
+}
+
+/// A line that a cache hit may drop, so it does not block the cache write.
+pub(crate) fn evaluation_message(text: &str) {
     cur().log.errln(&on_stderr(&format(text)));
 }
 
@@ -726,7 +742,10 @@ impl Report {
             "raw_msg": self.raw,
         });
         let o = v.as_object_mut().expect("an object");
-        o.extend(pos_fields(self.pos.as_deref()));
+        // Nix 2.36 gives the place of a missing attribute as a trace line
+        // ("while evaluating the attribute"), and the error has none
+        let no_pos = classic() && self.code == "missing-attr";
+        o.extend(pos_fields(self.pos.as_deref().filter(|_| !no_pos)));
         if let Some(h) = &self.hint {
             o.insert("hint".into(), h.as_str().into());
         }
@@ -1044,6 +1063,47 @@ pub fn strip_ansi(s: &str) -> String {
     out
 }
 
+/// terminal.cc:eatEscape: the index after the escape sequence at `i`, and
+/// the final byte of a CSI sequence, else 0.
+fn eat_escape(b: &[u8], mut i: usize) -> (usize, u8) {
+    i += 1;
+    match b.get(i) {
+        Some(b'[') => csi(b, i + 1),
+        Some(b']') => {
+            i += 1;
+            while b.get(i).is_some_and(|c| *c != 0x1b && *c != 0x07) {
+                i += 1;
+            }
+            if let Some(v) = b.get(i).copied() {
+                i += 1;
+                if v == 0x1b && b.get(i) == Some(&b'\\') {
+                    i += 1;
+                }
+            }
+            (i, 0)
+        }
+        Some(c) if (0x40..=0x5f).contains(c) => (i + 1, 0),
+        _ => (i, 0),
+    }
+}
+
+/// terminal.cc:stripANSIEscapes: `s` without the sequences that Nix reads
+/// as an escape. A tab and a carriage return stay.
+pub fn strip_escapes(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        match s[i] {
+            0x1b => (i, _) = eat_escape(s, i),
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 /// terminal.cc:filterANSIEscapes, what every line Nix writes to stderr goes
 /// through: only a colour sequence survives, and only when the reader is a
 /// terminal. Cursor movement, a clear screen and an OSC string never do.
@@ -1056,27 +1116,8 @@ pub fn filter_ansi(s: &str, filter_all: bool) -> String {
         match b[i] {
             0x1b => {
                 let start = i;
-                i += 1;
-                let mut last = 0u8;
-                match b.get(i) {
-                    Some(b'[') => {
-                        (i, last) = csi(b, i + 1);
-                    }
-                    Some(b']') => {
-                        i += 1;
-                        while b.get(i).is_some_and(|c| *c != 0x1b && *c != 0x07) {
-                            i += 1;
-                        }
-                        if let Some(v) = b.get(i).copied() {
-                            i += 1;
-                            if v == 0x1b && b.get(i) == Some(&b'\\') {
-                                i += 1;
-                            }
-                        }
-                    }
-                    Some(c) if (0x40..=0x5f).contains(c) => i += 1,
-                    _ => {}
-                }
+                let last;
+                (i, last) = eat_escape(b, i);
                 if !filter_all && last == b'm' {
                     out.push_str(&String::from_utf8_lossy(&b[start..i]));
                 }
@@ -1286,6 +1327,14 @@ mod tests {
     }
 
     #[test]
+    fn escapes_go_and_a_tab_stays() {
+        assert_eq!(
+            strip_escapes(b"a\x1b[31mb\x1b[0m\tc\rd \x1b]8;;u\x07e\x1b]8;;\x1b\\ \x1bMf\x1b"),
+            b"ab\tc\rd e f"
+        );
+    }
+
+    #[test]
     fn ansi_stripping() {
         assert_eq!(strip_ansi("\x1b[1;32mgreen\x1b[0m"), "green");
         assert_eq!(strip_ansi("plain"), "plain");
@@ -1405,7 +1454,7 @@ mod tests {
         let p = vec![1.into(), 2.into(), 1.into(), 0.into()];
         let want = r#"{"action":"result","fields":[1,2,1,0],"id":8,"type":105}"#;
         assert_eq!(result_record(8, RES_PROGRESS, p).to_string(), want);
-        assert_eq!(activity_id() >> 32, u64::from(std::process::id()));
+        assert_eq!(activity_id() >> 32, u64::from(sys::process::id()));
         assert_ne!(activity_id(), activity_id());
     }
 

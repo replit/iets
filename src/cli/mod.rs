@@ -133,10 +133,25 @@ pub fn cache_flag(a: &mut EvalArgs, s: &str, mut next: impl FnMut() -> String) -
 }
 
 pub fn parse_eval_args(argv: &[String]) -> EvalArgs {
+    let (a, overrides) = parse_eval_args_with_overrides(argv);
+    config::Config::load_native(&overrides).unwrap_or_else(|e| session::exit(e.report()));
+    a
+}
+
+fn parse_eval_args_with_overrides(argv: &[String]) -> (EvalArgs, Vec<(String, String)>) {
+    parse_eval_args_with(argv, |_, _, _, _| false)
+}
+
+fn parse_eval_args_with(
+    argv: &[String],
+    mut extra: impl FnMut(usize, &str, &mut dyn FnMut() -> String, &mut EvalFlags) -> bool,
+) -> (EvalArgs, Vec<(String, String)>) {
     let mut a = EvalArgs::new();
+    a.builds = true;
     let mut f = EvalFlags::default();
-    each_arg(argv, |s, next| {
+    help::each_arg_at(argv, |index, s, next| {
         match s {
+            _ if extra(index, s, next, &mut f) => {}
             _ if eval_flag(&mut f, s, || Ok(next())).unwrap_or_else(|e| arg_error(e)) => {}
             "--strict" => a.strict = true,
             "--json" => a.json = true,
@@ -148,6 +163,8 @@ pub fn parse_eval_args(argv: &[String]) -> EvalArgs {
                 set_input(&mut a, Input::Expr(e));
             }
             "--dump-drvs" => a.dump_drvs = Some(next()),
+            // the other commands parse it themselves
+            "--builder" if help::command() == Some("eval") => a.builder = Some(next()),
             "--reference-lock-file" => a.reference_lock_file = Some(next()),
             "--lint" => a.lints.push(parse_lint_flag(&next())),
             "--lint-root" => a.lint_roots.push(next()),
@@ -161,9 +178,12 @@ pub fn parse_eval_args(argv: &[String]) -> EvalArgs {
                 };
                 a.lints.push((s[2..].to_string(), level));
             }
-            // `eval` and `plumbing` write to no store, so it holds for them
+            // `eval`, `plumbing` and `prefetch` write to no store but for
+            // the builds of an import, which Nix refuses in read-only mode
             "--readonly-mode" => {
-                if !matches!(help::command(), Some("eval" | "plumbing" | "prefetch")) {
+                if matches!(help::command(), Some("eval" | "plumbing" | "prefetch")) {
+                    a.builds = false;
+                } else {
                     ignored::flag(
                         s,
                         "this command writes to the store; 'eval' and 'eval-jobs --no-instantiate' do not",
@@ -172,6 +192,14 @@ pub fn parse_eval_args(argv: &[String]) -> EvalArgs {
             }
             "--extra-experimental-features" | "--experimental-features" => {
                 next();
+            }
+            // the settings they alias, as classic mode's `-j` and `--cores`.
+            // Read here, in order, so the value of `--argstr` is not one
+            "-j" | "--max-jobs" if help::command() == Some("build") => {
+                f.overrides.push(setting(s, "max-jobs", next()))
+            }
+            "--cores" if help::command() == Some("build") => {
+                f.overrides.push(setting(s, "cores", next()))
             }
             // a synonym for the positional FILE, in the native namespace
             // only: classic mode's argv stays Nix's
@@ -183,15 +211,20 @@ pub fn parse_eval_args(argv: &[String]) -> EvalArgs {
             _ => set_positional(&mut a, s),
         }
     });
-    // for its warnings, and for the session's copy that the fetcher reads
-    if let Err(e) = config::Config::load_native(&f.overrides) {
-        session::exit(e.report())
-    }
-    ignored::flush();
     (a.includes, a.args, a.pure) = (f.includes, f.args, f.pure);
     a.attrs = f.attrs;
     a.attr = a.attrs.last().cloned();
-    a
+    (a, f.overrides)
+}
+
+/// `SETTING = value` for `flag`, which aliases `SETTING`. The value is checked
+/// as the setting's, an integer or for `max-jobs` also `auto`, so a bad one
+/// stops the run at the flag.
+fn setting(flag: &str, setting: &str, value: String) -> (String, String) {
+    if let Err(e) = config::check_value(setting, &value) {
+        arg_error(format!("{flag}: {e}"))
+    }
+    (setting.into(), value)
 }
 
 /// The input a positional argument (or `-f`) names: a flake reference when

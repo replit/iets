@@ -14,6 +14,7 @@ pub mod path;
 pub mod purity;
 pub mod site;
 
+use std::array;
 use std::collections::HashSet;
 use std::fs;
 use std::hash::BuildHasherDefault;
@@ -21,11 +22,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::env::Env;
-use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, FileInfo, Pos};
+use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos};
 use crate::log::{self, Site};
 use crate::session::Session;
 use crate::syntax::symbol::{FxHashMap, FxHasher};
 use crate::sys;
+use crate::trace::key::Key;
 use crate::{compile, ignored, parallel, project, provenance, settings};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
@@ -156,7 +158,6 @@ registry! {
     ImpureBuiltin: "impure-builtin", Purity, Evaluator, Off, "a `getEnv` call, or a reference to `currentTime`";
     UnhashedFetch: "unhashed-fetch", Purity, Evaluator, Off, "fetchurl, fetchTarball, fetchGit or fetchTree called without a hash, narHash or rev";
     Ifd: "ifd", Purity, Evaluator, Off, "import of a string that carries derivation context";
-    IfdLocalOutput: "ifd-local-output", Purity, Evaluator, Warn, "a read (import, readFile, readDir, ...) of a derivation output that this machine's store already holds, so a machine without it builds it or fails";
     Fod: "fod", Purity, Evaluator, Off, "a fixed-output derivation; the message names the derivation and its hash mode";
     LargeSourceCopy: "large-source-copy", Purity, Evaluator, Off, "a path copy whose NAR exceeds `max-bytes` (default 8 MiB)";
     GitInSource: "git-in-source", Purity, Evaluator, Warn, "a path copy of a directory that contains a `.git` entry";
@@ -388,6 +389,21 @@ impl Config {
         self.levels[id as usize]
     }
 
+    /// Whether each lint can report in the root or any configured input.
+    pub(crate) fn enabled_anywhere(&self) -> allow::Mask {
+        let mut mask = 0;
+        for d in LINTS {
+            if self.level(d.id) != Level::Off
+                || self.inputs.iter().any(|(_, levels)| {
+                    matches!(levels[d.id as usize], Some(Level::Warn | Level::Error))
+                })
+            {
+                mask |= allow::bit(d.id);
+            }
+        }
+        mask
+    }
+
     /// One selector as a source of its own: `all`, `family:NAME`, a lint
     /// name, or a Nix alias.
     pub fn set(&mut self, selector: &str, level: Level) -> Result<(), String> {
@@ -446,13 +462,17 @@ impl Config {
     /// The configuration a file at `w` is compiled under: every level
     /// replaced by its `site_level`.
     pub fn for_where(&self, w: Where) -> Config {
-        let mut c = self.clone();
-        if w != Where::Root && self.scoped() {
-            for d in LINTS {
-                c.levels[d.id as usize] = self.site_level(d.id, w);
-            }
+        Config {
+            levels: self.levels_for_where(w),
+            ..self.clone()
         }
-        c
+    }
+
+    fn levels_for_where(&self, w: Where) -> [Level; N] {
+        if w == Where::Root || !self.scoped() {
+            return self.levels;
+        }
+        array::from_fn(|i| self.site_level(LINTS[i].id, w))
     }
 
     fn apply_inputs(&mut self, t: &toml::Table, origin: &str) -> Result<(), String> {
@@ -618,24 +638,27 @@ impl Config {
         Ok(c)
     }
 
-    /// One byte per lint plus the knobs and the scope: the cache key field.
+    /// The fingerprint of the complete lint configuration.
     pub fn key(&self) -> String {
-        let mut s: String = self.levels.iter().map(|l| level_char(*l)).collect();
-        s.push(':');
-        s.push_str(&self.max_bytes.to_string());
-        s.push(':');
-        s.push_str(self.scope.name());
-        for r in &self.roots {
-            s.push(':');
-            s.push_str(&String::from_utf8_lossy(r));
+        let mut key = Key::new("lint-config");
+        self.add_to_key(&mut key);
+        key.finish()
+    }
+
+    pub(crate) fn add_to_key(&self, key: &mut Key) {
+        key.field("lint-levels", &self.levels.map(|l| level_char(l) as u8));
+        key.field("lint-max-bytes", &self.max_bytes.to_le_bytes());
+        key.field("lint-scope", self.scope.name().as_bytes());
+        for root in &self.roots {
+            key.field("lint-root", root);
         }
         for (name, levels) in &self.inputs {
-            s.push(':');
-            s.push_str(name);
-            s.push('=');
-            s.extend(levels.iter().map(|l| l.map_or('-', level_char)));
+            key.field("lint-input", name.as_bytes());
+            key.field(
+                "lint-input-levels",
+                &levels.map(|l| l.map_or('-', level_char) as u8),
+            );
         }
-        s
     }
 
     /// The compile-time lints only: the IR cache key field. Empty when they
@@ -734,13 +757,34 @@ const FLUSH_AT: usize = 16 << 10;
 
 type SiteSet = HashSet<(LintId, Pos), BuildHasherDefault<FxHasher>>;
 
-struct Emitted {
+pub(crate) struct Finding {
+    /// Positions are local to the file table that produced the finding.
+    sites: Arc<Mutex<Sites>>,
+    id: LintId,
+    pos: Pos,
+    line: String,
+    site: Option<Site>,
+    tree: Option<String>,
+}
+
+#[derive(Default)]
+struct Sites {
     seen: SiteSet,
-    /// One record for each warning, as a cache entry keeps them.
-    records: Vec<String>,
     /// The trees that have their finding of `rev-count`.
     counted: Vec<String>,
+}
+
+#[derive(Default)]
+struct Emitted {
+    /// One record for each warning, as a cache entry keeps them.
+    records: Vec<String>,
     pending: Vec<u8>,
+}
+
+#[derive(Default)]
+struct Shared {
+    sites: Arc<Mutex<Sites>>,
+    emitted: Mutex<Emitted>,
 }
 
 impl Emitted {
@@ -760,9 +804,9 @@ impl Drop for Emitted {
 
 /// The warnings a run emitted. Clones share the emitted set, so every fiber
 /// deduplicates against the same sites.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Lints {
-    shared: Arc<Mutex<Emitted>>,
+    shared: Arc<Shared>,
     /// Sites this fiber saw reported or silenced: a hit skips the shared
     /// lock, and a firing site is evaluated many times more than it is
     /// reported.
@@ -771,39 +815,24 @@ pub struct Lints {
     where_cache: FxHashMap<u32, Where>,
 }
 
-impl Default for Lints {
-    fn default() -> Lints {
-        Lints {
-            shared: Arc::new(Mutex::new(Emitted {
-                seen: SiteSet::default(),
-                records: Vec::new(),
-                counted: Vec::new(),
-                pending: Vec::new(),
-            })),
-            local_seen: SiteSet::default(),
-            where_cache: FxHashMap::default(),
-        }
-    }
-}
-
 impl Lints {
     /// The record of every warning emitted so far, in order.
     pub fn records(&self) -> Vec<String> {
-        self.shared.lock().unwrap().records.clone()
+        self.shared.emitted.lock().unwrap().records.clone()
     }
 
     /// Writes the buffered warnings to stderr. `parallel::try_run` flushes at
     /// the end of every command, `report` before an error, `trace` and
     /// `warn` before their own line, and the last clone on drop.
     pub fn flush(&self) {
-        self.shared.lock().unwrap().flush();
+        self.shared.emitted.lock().unwrap().flush();
     }
 
     fn seen(&mut self, id: LintId, pos: Pos) -> bool {
         if self.local_seen.contains(&(id, pos)) {
             return true;
         }
-        if self.shared.lock().unwrap().seen.contains(&(id, pos)) {
+        if self.shared.sites.lock().unwrap().seen.contains(&(id, pos)) {
             self.local_seen.insert((id, pos));
             return true;
         }
@@ -813,34 +842,38 @@ impl Lints {
     /// A site outside the scope: seen, so no fiber classifies it again.
     fn silence(&mut self, id: LintId, pos: Pos) {
         self.local_seen.insert((id, pos));
-        self.shared.lock().unwrap().seen.insert((id, pos));
+        self.shared.sites.lock().unwrap().seen.insert((id, pos));
     }
 
     /// Records the finding and queues its line; false when another fiber
     /// recorded it first. A finding of `tree` is the one of that tree in the
     /// run, with a site or without; every other finding is the one of its
     /// site.
-    fn record(
-        &mut self,
-        id: LintId,
-        pos: Pos,
-        line: &str,
-        site: Option<Site>,
-        tree: Option<&str>,
-    ) -> bool {
-        let mut g = self.shared.lock().unwrap();
-        let first = match tree {
-            Some(t) => !g.counted.iter().any(|c| c == t),
+    pub(crate) fn record(&mut self, finding: Finding) -> bool {
+        let Finding {
+            sites,
+            id,
+            pos,
+            line,
+            site,
+            tree,
+        } = finding;
+        let mut origin = sites.lock().unwrap();
+        let first = match &tree {
+            Some(t) => !origin.counted.iter().any(|c| c == t),
             None => {
-                self.local_seen.insert((id, pos));
-                g.seen.insert((id, pos))
+                if Arc::ptr_eq(&sites, &self.shared.sites) {
+                    self.local_seen.insert((id, pos));
+                }
+                origin.seen.insert((id, pos))
             }
         };
         if !first {
             return false;
         }
-        g.counted.extend(tree.map(String::from));
-        let (shown, record) = log::lint(line, site);
+        origin.counted.extend(tree);
+        let mut g = self.shared.emitted.lock().unwrap();
+        let (shown, record) = log::lint(&line, site);
         g.pending.extend_from_slice(shown.as_bytes());
         g.pending.push(b'\n');
         g.records.push(record);
@@ -867,7 +900,7 @@ pub fn error(id: LintId, pos: Pos, msg: &str) -> Box<Error> {
 impl Evaluator {
     #[inline]
     pub fn lint_on(&self, id: LintId) -> bool {
-        self.lint_config().level(id) != Level::Off
+        self.lint_enabled & allow::bit(id) != 0
     }
 
     /// Reports a lint site: nothing at `off`, outside the scope, or on a
@@ -875,7 +908,7 @@ impl Evaluator {
     /// (lint, pos) at `warn`, an error `tryEval` does not catch at `error`.
     #[inline]
     pub fn lint(&mut self, id: LintId, pos: Pos, msg: impl FnOnce() -> String) -> EvalResult<()> {
-        if self.lint_config().level(id) == Level::Off {
+        if !self.lint_on(id) {
             return Ok(());
         }
         self.lint_site(id, pos, None, None, msg)
@@ -900,9 +933,9 @@ impl Evaluator {
         if tree.is_none() && self.lints.seen(id, pos) {
             return Ok(());
         }
-        let file = self.file_of(pos);
-        if let Some((f, off)) = file
-            && f.allows().covers(off, id)
+        let file = self.files.index_of(pos);
+        if let Some(f) = file.map(|i| &self.files[i])
+            && f.allows().covers(pos.0 - f.base, id)
         {
             self.lints.silence(id, pos);
             return Ok(());
@@ -930,12 +963,11 @@ impl Evaluator {
 
     /// Where the file of `pos` lies, classified once per file and fiber.
     pub fn where_of(&mut self, pos: Pos) -> Where {
-        let file = self.file_of(pos);
-        self.where_of_file(file)
+        self.where_of_file(self.files.index_of(pos))
     }
 
-    fn where_of_file(&mut self, file: Option<(&'static FileInfo, u32)>) -> Where {
-        let Some((f, _)) = file else {
+    fn where_of_file(&mut self, file: Option<usize>) -> Where {
+        let Some(f) = file.map(|i| &self.files[i]) else {
             return Where::Elsewhere;
         };
         if let Some(w) = self.lints.where_cache.get(&f.base) {
@@ -974,11 +1006,28 @@ impl Evaluator {
 
     /// The lint configuration the file `path` is compiled under.
     pub fn config_for_file(&self, path: &[u8]) -> Config {
-        if !self.lint_config().scoped() {
-            return self.lint_config().clone();
+        self.lint_config().for_where(self.compile_where(path))
+    }
+
+    /// The compiler sees one file. Its levels already include all scope and
+    /// input rules, so it needs neither the roots nor the input overrides.
+    pub(crate) fn compile_lints(&self, path: &[u8]) -> Config {
+        let config = self.lint_config();
+        Config {
+            levels: config.levels_for_where(self.compile_where(path)),
+            max_bytes: config.max_bytes,
+            scope: Scope::All,
+            roots: Vec::new(),
+            inputs: Vec::new(),
         }
-        let w = self.where_of_path(path);
-        self.lint_config().for_where(w)
+    }
+
+    fn compile_where(&self, path: &[u8]) -> Where {
+        if self.lint_config().scoped() {
+            self.where_of_path(path)
+        } else {
+            Where::Root
+        }
     }
 
     /// The lock node name of the flake root or locked input whose tree
@@ -1063,9 +1112,17 @@ impl Evaluator {
         let tree = tree.map(String::from);
         // a helper may reach a site the program never asks for; the
         // finding then waits for the thunk whose value carries it
-        parallel::defer(self, move |ev| {
-            ev.lints.record(id, pos, &line, site, tree.as_deref());
-        });
+        parallel::force::defer_finding(
+            self,
+            Finding {
+                sites: self.lints.shared.sites.clone(),
+                id,
+                pos,
+                line,
+                site,
+                tree,
+            },
+        );
     }
 
     /// The byte span of the site and its edit (`site::finding`), from a
@@ -1296,6 +1353,15 @@ mod tests {
         let mut rooted = c.clone();
         rooted.add_root(b"/r");
         assert_ne!(rooted.key(), c.key());
+    }
+
+    #[test]
+    fn keys_preserve_the_original_root_bytes() {
+        let mut first = Config::default();
+        first.add_root(b"/lib\xff");
+        let mut second = Config::default();
+        second.add_root(b"/lib\xfe");
+        assert_ne!(first.key(), second.key());
     }
 
     #[test]

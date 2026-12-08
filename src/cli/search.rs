@@ -3,7 +3,9 @@
 //! (docs/reference/commands.md).
 
 use std::collections::BTreeMap;
+use std::env;
 use std::ffi::OsString;
+use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::str;
 use std::sync::Arc;
@@ -13,14 +15,15 @@ use crate::api::{self, EvalArgs, Input, cwd, flake, installable, report};
 use crate::builtins::strings::parse_drv_name_bytes;
 use crate::builtins::text::regex::{self, Prog};
 use crate::cli::classic::nix::{global_flag, nix_settings};
-use crate::cli::classic::{Argv, Common, eval_config_with, fallback, lookup_file_arg};
+use crate::cli::classic::{
+    Argv, Common, building, check_file, eval_config_with, fallback, lookup_file_arg,
+};
 use crate::cli::{self, help, render};
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos};
 use crate::parallel::force::{T_ATTRS_WHNF, fanout};
 use crate::runtime::{AttrsObj, Value, Word};
 use crate::sys::{self, OsStringExt};
 use crate::trace::run::Cache;
-use crate::trace::store::Part;
 use crate::{argv, error, log, print};
 use ErrorKind as K;
 
@@ -28,6 +31,18 @@ const NAME: &str = "nix";
 const BOLD: &[u8] = b"\x1b[0;1m";
 const GREEN: &[u8] = b"\x1b[32;1m";
 const NORMAL: &[u8] = b"\x1b[0m";
+
+/// terminal.cc:shouldANSI for standard output, which `nix search` prints its
+/// results to (`Logger::writeStyledToStdout`).
+fn should_ansi() -> bool {
+    let set = |name: &str| env::var_os(name).is_some();
+    if set("NO_COLOR") || set("NOCOLOR") {
+        return false;
+    }
+    set("CLICOLOR_FORCE")
+        || set("FORCE_COLOR")
+        || (io::stdout().is_terminal() && env::var_os("TERM").is_some_and(|t| t != "dumb"))
+}
 
 /// One package: what the index keeps, what the output prints, and what the
 /// regexes match on.
@@ -133,6 +148,9 @@ fn parse(argv: &[String], native: bool) -> Result<Search, String> {
         }
         a.i += 1;
     }
+    if !native {
+        check_file(s.file.as_deref())?;
+    }
     // The first argument is the installable; natively only when it names one,
     // so that `iets search hello` searches nixpkgs.
     let takes = !pos.is_empty()
@@ -167,11 +185,11 @@ fn run(mut s: Search, classic: Option<&[String]>) -> i32 {
             None => error::Error::Unsupported(why).report(),
         }
     };
-    let (cfg, _, _) = match nix_settings(&mut s.c, s.file.is_some(), true) {
+    let (cfg, transport, options) = match nix_settings(&mut s.c, s.file.is_some(), true) {
         Ok(t) => t,
         Err(why) => return bail(why),
     };
-    let ec = eval_config_with(&s.c, &cfg, &s.cache);
+    let ec = building(eval_config_with(&s.c, &cfg, &s.cache), &transport, &options);
     // The cache key names the file, so `<nixpkgs>` and a directory become the
     // file an import would read. The lookup has an evaluator of its own: the
     // run builds its evaluator in `go`.
@@ -185,10 +203,7 @@ fn run(mut s: Search, classic: Option<&[String]>) -> i32 {
     let workers = s.cache.workers;
     let s = Arc::new(s);
     let r = Run::on(ec).workers(workers).cached(&key_args(&s), "search");
-    let index = match r.hit(|c| {
-        c.replay_warnings();
-        decode(&c.part(Part::Result)?)
-    }) {
+    let index = match r.hit_result().as_deref().and_then(decode) {
         Some(index) => index,
         None => {
             let run = Arc::clone(&s);
@@ -233,6 +248,7 @@ fn cursors(ev: &mut Evaluator, s: &Search, cwd: &[u8]) -> EvalResult<Vec<(Word, 
     let attr = s.what.as_deref().unwrap_or("");
     let args = api::auto_args(ev, &s.c.flags.args, cwd)?;
     if s.expr.is_some() || s.file.is_some() {
+        let attr = if attr == "." { "" } else { attr };
         let root = match &s.expr {
             Some(e) => ev.eval_string(e, cwd)?,
             None => ev.eval_file(&argv::bytes(s.file.as_deref().unwrap_or("")), Pos::NONE)?,
@@ -523,6 +539,11 @@ fn show_results(
     let mut out = Vec::new();
     let mut json: BTreeMap<&[u8], &Entry> = BTreeMap::new();
     let mut results = 0;
+    let ansi = should_ansi();
+    let [bold, green, normal] = match ansi {
+        true => [BOLD, GREEN, NORMAL],
+        false => [&b""[..]; 3],
+    };
     for e in index {
         let Some((paths, descs)) = matched(e, res, exclude, s)? else {
             continue;
@@ -535,20 +556,29 @@ fn show_results(
         if results > 1 {
             out.push(b'\n');
         }
-        out.extend_from_slice(b"* ");
-        out.extend_from_slice(BOLD);
-        out.extend_from_slice(&hilite(&e.path, paths, GREEN, BOLD));
-        out.extend_from_slice(NORMAL);
-        if !e.version.is_empty() {
-            out.extend_from_slice(b" (");
-            out.extend_from_slice(&e.version);
-            out.push(b')');
-        }
-        out.push(b'\n');
-        if !e.desc.is_empty() {
-            out.extend_from_slice(b"  ");
-            out.extend_from_slice(&hilite(&e.desc, descs, GREEN, NORMAL));
+        // search.cc:coutStyled: an escape that does not end stops at the
+        // end of its line
+        let mut put = |line: Vec<u8>| {
+            match ansi {
+                true => out.extend_from_slice(&line),
+                false => out.extend_from_slice(&log::strip_escapes(&line)),
+            }
             out.push(b'\n');
+        };
+        let mut line = b"* ".to_vec();
+        line.extend_from_slice(bold);
+        line.extend_from_slice(&hilite(&e.path, paths, green, bold));
+        line.extend_from_slice(normal);
+        if !e.version.is_empty() {
+            line.extend_from_slice(b" (");
+            line.extend_from_slice(&e.version);
+            line.push(b')');
+        }
+        put(line);
+        if !e.desc.is_empty() {
+            let mut line = b"  ".to_vec();
+            line.extend_from_slice(&hilite(&e.desc, descs, green, normal));
+            put(line);
         }
     }
     if s.json {
@@ -607,7 +637,6 @@ fn key_args(s: &Search) -> EvalArgs {
             .iter()
             .map(|(n, k)| (n.clone(), k.clone()))
             .collect();
-    a.includes = s.c.flags.includes.clone();
     a.pure = s.c.flags.pure;
     a.timings = s.timings;
     a.no_tracing_cache = s.cache.no_tracing_cache;

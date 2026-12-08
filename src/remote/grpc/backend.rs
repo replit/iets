@@ -12,8 +12,9 @@
 //! Outputs land in the farm's binary cache, not in a local store, so an
 //! out-link needs them registered locally first (docs/reference/builders.md).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::slice;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
@@ -33,7 +34,7 @@ use crate::remote::worker::{Connection, failed_event};
 use crate::store::drv::Derivation;
 use crate::store::path::StorePath;
 
-use super::build::{self, Objects, Timings};
+use super::build::{self, Limits, Objects, Timings};
 use super::drvwire::{BuildResult, basic_input_srcs};
 use super::sched::Sched;
 use super::{Client, GrpcConfig};
@@ -46,10 +47,11 @@ pub struct Grpc {
     objects: Objects,
     /// The derivations the submitted batches named, for their output paths.
     drvs: BTreeMap<StorePath, Derivation>,
+    limits: Limits,
 }
 
 impl Grpc {
-    pub fn open(cfg: &GrpcConfig) -> Result<Grpc> {
+    pub fn open(cfg: &GrpcConfig, limits: Limits) -> Result<Grpc> {
         let c = Client::open(cfg)?;
         Ok(Grpc {
             t: Timings {
@@ -63,6 +65,7 @@ impl Grpc {
             c,
             objects: Objects::default(),
             drvs: BTreeMap::new(),
+            limits,
         })
     }
 }
@@ -79,6 +82,7 @@ fn build_batch(
     objects: &Objects,
     drvs: &BTreeMap<StorePath, Derivation>,
     batch: &Batch<'_>,
+    limits: Limits,
     on_event: &mut dyn FnMut(Event),
 ) -> Result<HashMap<String, Status>> {
     let mut out: HashMap<String, Status> = batch
@@ -92,7 +96,9 @@ fn build_batch(
         .map(|j| {
             drvs.get_key_value(&j.drv)
                 .map(|(k, _)| (k, j.outputs.as_slice()))
-                .ok_or_else(|| Error::Plan(format!("'{}' is not in the batch's closure", j.drv)))
+                .ok_or_else(|| {
+                    Error::Plan(format!("'{}' is not in the batch's closure", j.drv)).local()
+                })
         })
         .collect::<Result<Vec<_>>>()?;
     let needs = missing_drvs(drvs, &roots, &mut |names| {
@@ -105,11 +111,13 @@ fn build_batch(
         if !needs.contains(drv_path) {
             continue;
         }
+        // nothing was sent yet
         let srcs = basic_input_srcs(drv_path, drv, &|dep, output| {
             build::output_path(drvs, dep, output)
-        })?;
+        })
+        .map_err(Error::local)?;
         index.insert(drv_path, jobs.len());
-        jobs.push(build::Job::new(drv_path.clone(), drv.clone(), srcs));
+        jobs.push(build::Job::new(drv_path.clone(), drv.clone(), srcs, limits));
     }
     t.drvs += jobs.len();
     t.drvs_cached += drvs.len() - jobs.len();
@@ -324,9 +332,11 @@ impl Backend for Grpc {
         batch: &Batch<'_>,
         on_event: &mut dyn FnMut(Event),
     ) -> Result<HashMap<String, Status>> {
-        // The client walks the closure, so it needs all of it.
-        let drvs = (batch.drvs)(true)?;
-        self.drvs.extend(build::drv_table(&drvs)?);
+        // The client walks the closure, so it needs all of it. Read on this
+        // machine, before the farm is asked anything.
+        let drvs = (batch.drvs)(true).map_err(Error::local)?;
+        self.drvs
+            .extend(build::drv_table(&drvs).map_err(Error::local)?);
 
         let t0 = Instant::now();
         let r = build_batch(
@@ -335,6 +345,7 @@ impl Backend for Grpc {
             &self.objects,
             &self.drvs,
             batch,
+            self.limits,
             on_event,
         );
         self.t.common.build += t0.elapsed();
@@ -377,13 +388,24 @@ impl Backend for Grpc {
         Ok(())
     }
 
+    fn references(&mut self, store_path: &str) -> Result<BTreeSet<StorePath>> {
+        let path = StorePath::parse(store_path)?;
+        let infos = build::query_path_infos(&mut self.c, slice::from_ref(&path), &mut self.t)?;
+        let info = (infos.get(&path))
+            .ok_or_else(|| Error::Store(format!("the builder has no '{store_path}'")).local())?;
+        // an answer, so the connection is still good
+        (info.references.iter())
+            .map(|r| StorePath::parse(r).map_err(|e| Error::from(e).local()))
+            .collect()
+    }
+
     fn add_root(&mut self, store_path: &str, link: &Path) -> Result<()> {
-        self.out_links(&[(store_path.to_string(), Some(link.display().to_string()))])
+        self.out_links(&[(store_path.to_string(), Some(link.to_owned()))])
     }
 
     /// The store published the outputs to its cache, so they are copied into
     /// the local store before the symlink that names them.
-    fn out_links(&mut self, links: &[(String, Option<String>)]) -> Result<()> {
+    fn out_links(&mut self, links: &[(String, Option<PathBuf>)]) -> Result<()> {
         if links.is_empty() {
             return Ok(());
         }
