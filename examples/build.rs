@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::env;
 use std::process::{self, ExitCode};
 
-use iets::api::installable::drv_roots;
+use iets::api::installable::derived_roots;
 use iets::api::{self, EvalArgs, Input};
 use iets::build::render::Style;
 use iets::build::upload::PlanUpload;
@@ -61,13 +61,13 @@ fn main() -> ExitCode {
 
 fn eval_and_build(ev: &mut Evaluator, a: EvalArgs, url: String) -> u8 {
     let mut roots = Vec::new();
-    if let Err(e) = api::evaluate(ev, a).and_then(|v| drv_roots(ev, v, &mut roots)) {
+    if let Err(e) = api::evaluate(ev, a).and_then(|v| derived_roots(ev, v, &mut roots)) {
         api::report(ev, &e);
         return 1;
     }
     // `--out` would add wanted outputs; the roots' string context is enough here.
     let requests = api::build::root_outputs(&roots, &[]);
-    let root_paths: Vec<_> = requests.iter().map(|(r, _)| r.clone()).collect();
+    let root_paths: Vec<_> = requests.iter().map(|(r, _)| r.root.clone()).collect();
     let prov = iets::provenance::Provenance::snapshot(ev);
 
     // Every derivation and source this evaluation created, straight from

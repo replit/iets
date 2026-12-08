@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use crate::api;
 use crate::api::Loaded;
 use crate::api::build as apibuild;
-use crate::api::build::Dispatch;
+use crate::api::build::{DerivedPath, Dispatch};
 use crate::api::installable::roots_of;
 use crate::api::render::{Outcomes, Report};
 use crate::argv;
@@ -252,7 +252,7 @@ fn build_once(argv: &[String]) -> i32 {
     cli::run_parallel(run, move |ev, cache| build_eval(ev, &b, all, t0, cache))
 }
 
-type Roots = Vec<(StorePath, Option<String>)>;
+type Roots = Vec<(DerivedPath, Option<String>)>;
 
 /// The roots of every installable, loading each flake once.
 fn resolve_all(ev: &mut Evaluator, all: Vec<EvalArgs>) -> Result<Roots, Box<eval::Error>> {
@@ -360,7 +360,7 @@ fn build_drv_file(b: &BuildArgs, root_arg: &str) -> i32 {
     let prov = Provenance::from_map(SourceMap::from_sources(&sources));
     build_roots(
         b,
-        &[(root, None)],
+        &[(root.into(), None)],
         Inputs {
             drvs: &drvs,
             sources: &sources,
@@ -372,7 +372,7 @@ fn build_drv_file(b: &BuildArgs, root_arg: &str) -> i32 {
 
 fn build_roots(
     b: &BuildArgs,
-    roots: &[(StorePath, Option<String>)],
+    roots: &[(DerivedPath, Option<String>)],
     inputs: Inputs<'_>,
     prov: &Provenance,
 ) -> i32 {
@@ -397,7 +397,7 @@ fn build_roots(
     // roots are several questions, and each one gets its verdict
     opts.keep_going |= b.keep_going || requests.len() > 1;
     let t0 = Instant::now();
-    let root_paths: Vec<StorePath> = requests.iter().map(|(p, _)| p.clone()).collect();
+    let root_paths: Vec<StorePath> = requests.iter().map(|(p, _)| p.root.clone()).collect();
     let plan = match apibuild::plan_with(&root_paths, inputs) {
         Ok(p) => p,
         Err(e) => return e.report(),
@@ -426,9 +426,9 @@ fn build_roots(
         .iter()
         .map(|(r, outputs)| {
             // The bare attribute: the dispatcher adds the position, once.
-            let name = (inputs.drvs.get(r))
+            let name = (inputs.drvs.get(&r.root))
                 .and_then(|i| i.attr.clone())
-                .unwrap_or_else(|| drv_name(&r.to_string()).to_string());
+                .unwrap_or_else(|| drv_name(&r.root.to_string()).to_string());
             Target::new(&name, r.clone(), outputs.clone())
         })
         .collect::<Vec<_>>();
@@ -513,7 +513,7 @@ fn no_output(why: &str) -> i32 {
 /// The stdout contract, checked: why a target put no store path on stdout, or
 /// `None` when every target did. A build that failed reported itself already
 /// and its exit code carries it, so it is not named again here.
-fn silence(outcomes: &[Outcome], requests: &[(StorePath, Vec<String>)]) -> Option<String> {
+fn silence(outcomes: &[Outcome], requests: &[(DerivedPath, Vec<String>)]) -> Option<String> {
     if outcomes.is_empty() {
         return Some("the builder returned no build result".to_string());
     }
@@ -587,7 +587,9 @@ mod tests {
     fn outcome(success: bool, skipped: bool, outputs: &[&str]) -> Outcome {
         Outcome {
             attr: "top".into(),
-            drv: StorePath::parse("/nix/store/00000000000000000000000000000000-top.drv").unwrap(),
+            drv: StorePath::parse("/nix/store/00000000000000000000000000000000-top.drv")
+                .unwrap()
+                .into(),
             success,
             skipped,
             reason: skipped.then(|| "the builder returned no build result".to_string()),
