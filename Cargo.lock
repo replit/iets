@@ -110,7 +110,6 @@ dependencies = [
  "cc",
  "cfg-if",
  "constant_time_eq",
- "cpufeatures",
  "cpufeatures 0.3.1",
 ]
 
@@ -475,10 +474,8 @@ version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
- "block-buffer",
  "block-buffer 0.12.1",
  "const-oid",
- "crypto-common",
  "crypto-common 0.2.2",
 ]
 
@@ -764,7 +761,6 @@ version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
 dependencies = [
- "foldhash",
  "foldhash 0.1.5",
 ]
 
@@ -1083,7 +1079,6 @@ dependencies = [
  "serde_core",
  "serde_json",
  "sha1",
- "sha2",
  "sha2 0.11.3",
  "smallvec",
  "tar",
@@ -1256,7 +1251,6 @@ version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4c7861572250348d13073a9035c6a83f3e583ec9a76a65ce92f338fe1107d8f5"
 dependencies = [
- "sha2",
  "sha2 0.11.3",
 ]
 
@@ -1273,7 +1267,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
 dependencies = [
  "cfg-if",
- "digest",
  "digest 0.11.3",
 ]
 
@@ -1300,7 +1293,6 @@ checksum = "5f98efec8807c63c752b5bd61f862c165c115b0a35685bdcfd9238c7aeb592b7"
 dependencies = [
  "cfg-if",
  "miette-derive",
- "unicode-width",
  "unicode-width 0.1.14",
 ]
 
@@ -1991,9 +1983,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
 dependencies = [
  "cfg-if",
- "cpufeatures",
  "cpufeatures 0.3.1",
- "digest",
  "digest 0.11.3",
 ]
 
@@ -2015,9 +2005,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
- "cpufeatures",
  "cpufeatures 0.3.1",
- "digest",
  "digest 0.11.3",
 ]
 
