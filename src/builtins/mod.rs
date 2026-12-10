@@ -70,7 +70,6 @@ pub fn install(ev: &mut Evaluator) {
     derivation::register(&mut r);
     wasm::register(&mut r);
     if ev.session().env.non_empty("IETS_GO2NIX_RESOLVER").is_some() {
-        ev.trace().mark_uncacheable();
         go2nix::register(&mut r);
     }
 

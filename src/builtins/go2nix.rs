@@ -135,8 +135,26 @@ mod tests {
     }
 
     #[test]
-    fn opt_in_disables_the_tracing_cache_before_any_lookup() {
-        let ev = evaluator(Some(Path::new("/unused")));
+    fn opt_in_keeps_non_go_evaluations_cacheable() {
+        let mut ev = evaluator(Some(Path::new("/unused")));
+        let v = ev
+            .eval_string("builtins ? resolveGoPackages", b"/")
+            .unwrap();
+        assert_eq!(ev.force(v).unwrap(), Word::TRUE);
+        assert!(ev.trace().is_cacheable());
+    }
+
+    #[test]
+    fn calling_resolver_marks_trace_uncacheable() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = helper(dir.path(), r#"printf '{"ok":true}'"#);
+        let mut ev = evaluator(Some(&helper));
+        let src = format!(
+            "(builtins.resolveGoPackages {{ src = {}; }}).ok",
+            sys::internal_string(dir.path())
+        );
+        let v = ev.eval_string(&src, b"/").unwrap();
+        assert_eq!(ev.force(v).unwrap(), Word::TRUE);
         assert!(!ev.trace().is_cacheable());
     }
 
