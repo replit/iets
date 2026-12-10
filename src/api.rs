@@ -667,6 +667,14 @@ fn cache_key(a: &EvalArgs, subcommand: &str, cfg: &EvalConfig, more: &[String]) 
     if config::import_from_derivation(cfg.configured_session()) != (true, false) {
         k.field("built-outputs", b"0");
     }
+    if cfg
+        .configured_session()
+        .env
+        .non_empty("IETS_GO2NIX_RESOLVER")
+        .is_some()
+    {
+        k.flag("go2nix-resolver", true);
+    }
     if needs_cwd {
         k.field("cwd", &cwd);
     }
@@ -724,6 +732,25 @@ mod tests {
             cache_key(&a, "eval", &cfg, &[]).unwrap().finish()
         };
         assert_ne!(key("true"), key("false"));
+    }
+
+    #[test]
+    fn the_cache_key_tracks_go2nix_resolver_opt_in() {
+        let mut a = EvalArgs::new();
+        a.input = Some(Input::Expr("builtins ? resolveGoPackages".into()));
+        let key = |resolver: Option<&str>| {
+            let env = match resolver {
+                Some(path) => Env::isolated().with([("IETS_GO2NIX_RESOLVER", path)]),
+                None => Env::isolated(),
+            };
+            let session = Session::with_env(env);
+            session.nix_conf.set(config::Config::empty()).unwrap();
+            let cfg = EvalConfig::new().session(session);
+            cache_key(&a, "eval", &cfg, &[]).unwrap().finish()
+        };
+        assert_eq!(key(None), key(Some("")));
+        assert_ne!(key(None), key(Some("/a")));
+        assert_eq!(key(Some("/a")), key(Some("/b")));
     }
 
     #[test]

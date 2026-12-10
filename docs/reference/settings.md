@@ -80,9 +80,11 @@ Nix executable, without reevaluating the flake.
 iets materializes the exact filtered source tree before invoking the helper,
 including sources held only in its virtual store. Paths returned by go2nix
 must remain source-relative. Derivation-backed arguments are unsupported:
-this adapter never builds to discover dependencies. Evaluations with the
-adapter enabled do not use the tracing cache, because the resolver may read
-the host's Go module cache and environment.
+this adapter never builds to discover dependencies. Evaluations that call
+`builtins.resolveGoPackages` do not write to the tracing cache, because the
+resolver may read the host's Go module cache and environment. Evaluations that
+do not call it remain cacheable and use a separate cache key from runs without
+the adapter.
 
 The flake's `lib.mkGo2nixResolver pkgs { nix = ...; pluginFile = ...; }`
 packages a helper using an existing plugin-enabled Nix installation.
