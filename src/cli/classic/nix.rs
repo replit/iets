@@ -449,18 +449,26 @@ fn prefetch_inputs_main(argv: &[String], rest: &[String]) -> i32 {
 
 fn dev_env_main(argv: &[String], rest: &[String]) -> i32 {
     let mut pass: Vec<String> = Vec::new();
-    let mut flakes = 0;
+    let mut installable: Option<&str> = None;
     for s in rest {
         if s.starts_with('-') && s != "--json" {
             fallback(NAME, argv, &format!("'{s}' is not implemented"));
         }
-        if !s.starts_with('-') {
-            flakes += 1;
+        if !s.starts_with('-') && installable.replace(s).is_some() {
+            fallback(NAME, argv, "'nix print-dev-env' takes one installable");
         }
         pass.push(s.clone());
     }
-    if flakes > 1 {
-        fallback(NAME, argv, "'nix print-dev-env' takes one installable");
+    let target = installable.unwrap_or(".");
+    if target.contains('^') {
+        fallback(
+            NAME,
+            argv,
+            &format!("the installable '{target}' selects outputs"),
+        );
+    }
+    if let Err(e) = api::flake_ref(target, &cwd()) {
+        fallback(NAME, argv, &e.to_string());
     }
     // no flag reached here, so main.cc's default stands
     pass.push("--pure-eval".into());

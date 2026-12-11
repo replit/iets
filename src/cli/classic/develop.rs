@@ -89,6 +89,16 @@ pub fn main(argv: &[String], rest: &[String]) -> i32 {
     a.includes = d.c.flags.includes.clone();
     a.pure = d.c.flags.pure;
     let installable = d.installable.clone().unwrap_or_else(|| ".".into());
+    if installable.contains('^') {
+        fallback(
+            NAME,
+            argv,
+            &format!("the installable '{installable}' selects outputs"),
+        );
+    }
+    if let Err(e) = crate::api::flake_ref(&installable, &cli::cwd()) {
+        fallback(NAME, argv, &e.to_string());
+    }
     let root = devenv::flake_shell_root(&installable, &transport);
     a.input = Some(Input::Flake(installable));
     let env = match devenv::dev_env(ec, a, transport, options, root) {
