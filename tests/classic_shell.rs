@@ -336,6 +336,54 @@ fn nix_develop() {
     );
 }
 
+#[test]
+fn nix_develop_saved_profile() {
+    let s = store!();
+    let f = Farm::new(&s);
+    let mut c = Checks::default();
+    let r = format!("path:{}", s.pkgs().display());
+    let bash = bash();
+    let bash = bash.to_str().unwrap();
+    // saved profile from `nix print-dev-env --profile` is a store file, not a flake:
+    // both `nix develop <profile>` and `nix print-dev-env <profile>` must fall back
+    let profile = s.dir().join("dev-profile");
+    let profile = profile.to_str().unwrap();
+    let saved = f
+        .ours("nix")
+        .args(["print-dev-env", "--profile", profile, &r])
+        .output()
+        .unwrap();
+    c.check(
+        "nix print-dev-env --profile saves a dev-env profile via fallback",
+        saved.status.success() && Path::new(profile).exists(),
+        stderr(&saved),
+    );
+    let why_dev = f.reason("nix", &["develop", profile, "-c", bash, "-c", "echo $name"]);
+    c.check(
+        "nix develop <profile> falls back to real nix",
+        why_dev.contains("falling back to nix"),
+        why_dev,
+    );
+    let why_env = f.reason("nix", &["print-dev-env", profile]);
+    c.check(
+        "nix print-dev-env <profile> falls back to real nix",
+        why_env.contains("falling back to nix"),
+        why_env,
+    );
+    let entered = f.both("nix", &["develop", profile, "-c", bash, "-c", "echo $name"]);
+    c.check(
+        "nix develop <profile> -c runs in the saved profile",
+        entered.ours.status.success() && entered.ours.stdout == entered.real.stdout,
+        format!(
+            "ours {:?} ({:?}) vs real {:?} ({:?})",
+            stdout(&entered.ours),
+            stderr(&entered.ours),
+            stdout(&entered.real),
+            stderr(&entered.real)
+        ),
+    );
+}
+
 /// The flake's formatter.<system>, built once and kept alive by an out-link
 /// that is also a GC root.
 #[test]
