@@ -58,6 +58,17 @@ pub enum Node {
     Symlink(Vec<u8>),
 }
 
+/// One step of a filtered NAR walk, captured so a cache miss can stream file
+/// payloads without re-running the filter callback.
+pub enum NarOp<'a> {
+    DirStart,
+    DirEnd,
+    Entry(&'a [u8]),
+    EntryEnd,
+    File { at: Blob, exec: bool },
+    Symlink(&'a [u8]),
+}
+
 /// Where a file's bytes are: in the spooled archive, in the side file that
 /// holds the expanded GNU sparse members, or, once the tree is stored, in the
 /// input store's packs under the id of the bytes.
@@ -694,6 +705,41 @@ impl Tree {
         self.write(node, Some(shown), sink, filter)
     }
 
+    /// Walks `node` once under `filter` without reading file payloads,
+    /// returning a content-addressed structural key (when every kept file is a
+    /// `Blob::Object`) and the recorded NAR operations for a cache-miss dump.
+    pub fn plan_filtered<'a>(
+        &'a self,
+        node: &'a Node,
+        shown: Option<&Path>,
+        filter: &mut PathFilter<'_>,
+    ) -> io::Result<(Option<[u8; 32]>, Vec<NarOp<'a>>)> {
+        let mut h = blake3::Hasher::new();
+        h.update(b"iets-nar-tree-v1");
+        let mut ops = Vec::with_capacity(64);
+        let mut cacheable = true;
+        plan_node(node, shown, filter, 0, &mut h, &mut ops, &mut cacheable)?;
+        let key = cacheable.then(|| *h.finalize().as_bytes());
+        Ok((key, ops))
+    }
+
+    /// Streams the NAR bytes for a plan returned by [`Tree::plan_filtered`].
+    pub fn dump_plan(&self, ops: &[NarOp<'_>], sink: &mut dyn Write) -> io::Result<()> {
+        let mut w = TreeWriter::new(sink);
+        w.header()?;
+        for op in ops {
+            match *op {
+                NarOp::DirStart => w.dir()?,
+                NarOp::DirEnd => w.end_dir()?,
+                NarOp::Entry(name) => w.entry(name)?,
+                NarOp::EntryEnd => w.end_entry()?,
+                NarOp::File { at, exec } => w.regular(exec, at.size(), &mut self.blob(&at)?)?,
+                NarOp::Symlink(target) => w.symlink(target)?,
+            }
+        }
+        w.flush()
+    }
+
     fn write(
         &self,
         node: &Node,
@@ -744,6 +790,81 @@ impl Tree {
                 }
                 w.end_dir()
             }
+        }
+    }
+}
+
+fn plan_node<'a>(
+    n: &'a Node,
+    shown: Option<&Path>,
+    filter: &mut PathFilter<'_>,
+    depth: usize,
+    h: &mut blake3::Hasher,
+    ops: &mut Vec<NarOp<'a>>,
+    cacheable: &mut bool,
+) -> io::Result<()> {
+    if depth >= NAR_MAX_DEPTH {
+        return Err(io::Error::other(format!(
+            "the tarball exceeds the maximum NAR directory depth of {NAR_MAX_DEPTH}"
+        )));
+    }
+    match n {
+        Node::File { at, exec } => {
+            ops.push(NarOp::File {
+                at: *at,
+                exec: *exec,
+            });
+            match at {
+                Blob::Object { id, size } => {
+                    h.update(&[1u8, u8::from(*exec)]);
+                    h.update(id);
+                    h.update(&size.to_le_bytes());
+                }
+                Blob::Spool { .. } => {
+                    *cacheable = false;
+                }
+            }
+            Ok(())
+        }
+        Node::Symlink(target) => {
+            ops.push(NarOp::Symlink(target));
+            h.update(&[2u8]);
+            h.update(&(target.len() as u64).to_le_bytes());
+            h.update(target);
+            Ok(())
+        }
+        Node::Dir(d) => {
+            ops.push(NarOp::DirStart);
+            h.update(&[3u8]);
+            for (name, child) in d {
+                let below = match shown {
+                    None => None,
+                    Some(p) => {
+                        let at = p.join(OsStr::from_bytes(name));
+                        if !filter(&at, child.file_type()) {
+                            continue;
+                        }
+                        Some(at)
+                    }
+                };
+                ops.push(NarOp::Entry(name));
+                h.update(&[4u8]);
+                h.update(&(name.len() as u64).to_le_bytes());
+                h.update(name);
+                plan_node(
+                    child,
+                    below.as_deref(),
+                    filter,
+                    depth + 1,
+                    h,
+                    ops,
+                    cacheable,
+                )?;
+                ops.push(NarOp::EntryEnd);
+            }
+            ops.push(NarOp::DirEnd);
+            h.update(&[5u8]);
+            Ok(())
         }
     }
 }

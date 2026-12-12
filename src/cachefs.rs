@@ -66,6 +66,7 @@ const LOCK: &str = "lock";
 const STAMP: &str = "gc-stamp";
 const ENV_KEY: &str = "env-key";
 const PACKS: &str = pack::PACKS;
+const NAR_HASHES: &str = treestore::NAR_HASHES;
 
 /// A cache entry holds what an evaluation read — the bytes of every file and
 /// the answer of every `getEnv` — so it is the user's, not the machine's.
@@ -346,7 +347,8 @@ fn belongs(name: &OsStr, shape: Shape) -> bool {
     ) || is_tmp(name)
         || is_key(name, shape)
         || (matches!(shape, Shape::ShardedFiles) && is_shard(name))
-        || (matches!(shape, Shape::StoreEntries) && name.as_bytes() == PACKS.as_bytes())
+        || (matches!(shape, Shape::StoreEntries)
+            && (name.as_bytes() == PACKS.as_bytes() || name.as_bytes() == NAR_HASHES.as_bytes()))
         || (matches!(shape, Shape::Clones)
             && name
                 .as_bytes()
