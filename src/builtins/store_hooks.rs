@@ -794,7 +794,7 @@ impl SrcPath {
         Some(below(root, &self.rel))
     }
 
-    fn filter(&self) -> Option<&HashSet<PathBuf>> {
+    pub(crate) fn filter(&self) -> Option<&HashSet<PathBuf>> {
         match &self.src {
             Src::Fs { accepted, .. } | Src::Spool { accepted, .. } => accepted.as_deref(),
             Src::Mem(_) => None,

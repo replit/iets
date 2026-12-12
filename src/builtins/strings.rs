@@ -52,15 +52,17 @@ fn substring(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
         pos,
         "while evaluating the second argument (the substring length) passed to builtins.substring",
     )?;
-    if len == 0 {
-        let w = ev.force(args[2])?;
-        if let Some(s) = w.as_string() {
-            return Ok(ev.arena.mk_string_static(b"", s.ctx));
+    let w = ev.force(args[2])?;
+    if let Some(s) = w.as_string() {
+        let Range { start, end } = substring_range(start, len, s.bytes.len());
+        if start == 0 && end == s.bytes.len() {
+            return Ok(w);
         }
+        return Ok(ev.arena.mk_string_static(&s.bytes[start..end], s.ctx));
     }
     let mut ctx = Vec::new();
     let s = ev.coerce_to_string(
-        args[2],
+        w,
         &mut ctx,
         pos,
         "while evaluating the third argument (the string) passed to builtins.substring",

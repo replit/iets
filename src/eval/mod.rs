@@ -366,6 +366,8 @@ pub struct Evaluator {
     sym_strings: SymWords,
     /// Source path -> virtual store path, like Nix's `srcToStore`.
     pub src_to_store: SharedMap<Vec<u8>, &'static [u8]>,
+    /// Unfiltered immutable `/nix/store` directory path -> `builtins.readDir` attrset.
+    pub read_dir_cache: SharedMap<Vec<u8>, Word>,
     /// Every store path this evaluation added or a fetch found on disk: the
     /// paths a pure evaluation may read (eval.cc:allowPath).
     pub known: SharedMap<StorePath, Known>,
@@ -890,6 +892,7 @@ impl EvalConfig {
             fold_arenas,
             sym_strings: SymWords::new(),
             src_to_store: Default::default(),
+            read_dir_cache: Default::default(),
             known: Default::default(),
             input_names: Default::default(),
             project_markers: Default::default(),
