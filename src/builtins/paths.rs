@@ -658,6 +658,29 @@ fn scan_references(bytes: &[u8], refs: BTreeSet<StorePath>) -> BTreeSet<StorePat
 
 fn read_dir(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
     let (at, p, _) = realise_existing(ev, args[0], Some(Follow::Full), pos)?;
+    if !ev.trace().is_on()
+        && at.filter().is_none()
+        && let Some(At::Disk(disk)) = at.at()
+        && store_hooks::is_immutable_store_bytes(ev, &disk)
+    {
+        if let Some(w) = ev.read_dir_cache.get(&disk) {
+            return Ok(w);
+        }
+        let entries = store_hooks::cached_store_dir(&os_path(&disk)).map_err(|e| {
+            if errno::is_not_directory(&e) {
+                Error::boxed(
+                    ErrorKind::Io,
+                    format!("'{}' is not a directory", lossy(&p)),
+                    pos,
+                )
+            } else {
+                io_error(e, "opening directory", &p, pos)
+            }
+        })?;
+        let w = dir_attrs_sorted(ev, &entries, pos)?;
+        ev.read_dir_cache.insert(disk, w);
+        return Ok(w);
+    }
     let listing = at.read_dir(ev).map_err(|(verb, e)| {
         if errno::is_not_directory(&e) {
             Error::boxed(
@@ -672,14 +695,11 @@ fn read_dir(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
     dir_attrs(ev, listing, pos)
 }
 
-fn dir_attrs(
+fn dir_attrs_sorted(
     ev: &mut Evaluator,
-    mut listing: Vec<(Vec<u8>, FileType)>,
+    listing: &[(Vec<u8>, FileType)],
     pos: Pos,
 ) -> EvalResult<Word> {
-    // Nix interns names while iterating SourceAccessor::DirEntries, a std::map.
-    // The assigned symbol IDs can affect the order of a later attrset comparison.
-    listing.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let names = [
         ev.mk_string(FileType::Regular.nix_name().as_bytes()),
         ev.mk_string(FileType::Directory.nix_name().as_bytes()),
@@ -688,9 +708,20 @@ fn dir_attrs(
     ];
     let mut entries = Vec::with_capacity(listing.len());
     for (name, t) in listing {
-        entries.push((ev.sym(&name), Pos::NONE, names[t as usize]));
+        entries.push((ev.sym(name), Pos::NONE, names[*t as usize]));
     }
     ev.mk_attrs(&mut entries, pos)
+}
+
+fn dir_attrs(
+    ev: &mut Evaluator,
+    mut listing: Vec<(Vec<u8>, FileType)>,
+    pos: Pos,
+) -> EvalResult<Word> {
+    // Nix interns names while iterating SourceAccessor::DirEntries, a std::map.
+    // The assigned symbol IDs can affect the order of a later attrset comparison.
+    listing.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    dir_attrs_sorted(ev, &listing, pos)
 }
 
 #[test]

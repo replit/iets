@@ -173,6 +173,50 @@ fn match_(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
     Ok(Word::from_ref(group_list(ev, &groups, s.bytes)))
 }
 
+fn is_plain_literal_regex(re: &[u8]) -> bool {
+    !re.is_empty()
+        && re.len() <= 4096
+        && !re.iter().any(|b| {
+            matches!(
+                b,
+                b'^' | b'$'
+                    | b'.'
+                    | b'['
+                    | b']'
+                    | b'*'
+                    | b'+'
+                    | b'?'
+                    | b'('
+                    | b')'
+                    | b'{'
+                    | b'}'
+                    | b'|'
+                    | b'\\'
+            )
+        })
+}
+
+fn find_literal(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    let first = needle[0];
+    let n = needle.len();
+    if n == 1 {
+        return hay[from..]
+            .iter()
+            .position(|&b| b == first)
+            .map(|i| from + i);
+    }
+    let mut pos = from;
+    while pos + n <= hay.len() {
+        let rel = hay[pos..=hay.len() - n].iter().position(|&b| b == first)?;
+        let at = pos + rel;
+        if &hay[at..at + n] == needle {
+            return Some(at);
+        }
+        pos = at + 1;
+    }
+    None
+}
+
 /// `std::cregex_iterator` order: after an empty match the search resumes one
 /// byte later; after a non-empty match it resumes at the match end, so an
 /// empty match directly after a non-empty one is reported.
@@ -182,6 +226,40 @@ fn split(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
         pos,
         "while evaluating the first argument passed to builtins.split",
     )?;
+    if re == b"$" {
+        let s = ev.force_string(
+            args[1],
+            pos,
+            "while evaluating the second argument passed to builtins.split",
+        )?;
+        let empty_groups = Word::from_ref(ev.arena.alloc_list(0));
+        let prefix = ev.arena.mk_string_static(s.bytes, &[]);
+        let suffix = ev.arena.mk_string_static(b"", &[]);
+        return Ok(ev.mk_list(&[prefix, empty_groups, suffix]));
+    }
+    if is_plain_literal_regex(re) {
+        let s = ev.force_string(
+            args[1],
+            pos,
+            "while evaluating the second argument passed to builtins.split",
+        )?;
+        let hay = s.bytes;
+        let Some(first_hit) = find_literal(hay, re, 0) else {
+            return Ok(ev.mk_list(&[Word::from_ref(s)]));
+        };
+        let empty_groups = Word::from_ref(ev.arena.alloc_list(0));
+        let mut items = Vec::new();
+        let mut prev_end = 0;
+        let mut hit = Some(first_hit);
+        while let Some(start) = hit {
+            items.push(ev.arena.mk_string_static(&hay[prev_end..start], &[]));
+            items.push(empty_groups);
+            prev_end = start + re.len();
+            hit = find_literal(hay, re, prev_end);
+        }
+        items.push(ev.arena.mk_string_static(&hay[prev_end..], &[]));
+        return Ok(ev.mk_list(&items));
+    }
     check_regex(re, pos)?;
     let s = ev.force_string(
         args[1],
