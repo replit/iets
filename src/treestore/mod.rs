@@ -34,7 +34,9 @@
 
 pub mod pack;
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -49,10 +51,14 @@ use crate::session::Session;
 use crate::store::hash::{Hash, HashAlgo, Hasher};
 use crate::store::nar::{FileType, PathFilter};
 use crate::store::path::{IngestionMethod, StorePath, make_fixed_output_path};
-use crate::sys::errno;
+use crate::sys::{errno, fs as sysfs};
 use crate::trace::Obs;
 use std::cmp::Reverse;
 use std::sync::atomic::Ordering::{self, Relaxed};
+
+/// Append-only file under `inputs/` mapping filtered tree structural keys to
+/// their verified SHA-256 NAR hash and size.
+pub const NAR_HASHES: &str = "nar-hashes";
 
 /// The store path a tree with this NAR hash has. The one naming site for a
 /// tree the store holds: `fetchTree`, `fetchTarball` and a copied source all
@@ -144,6 +150,38 @@ impl StoredTree {
         let node = (self.tree.resolve(rel, true)).ok_or_else(errno::not_found)?;
         self.tree.dump_filtered(node, shown, sink, filter)
     }
+
+    /// SHA-256 NAR hash and size of `rel` under `filter`, backed by the
+    /// session's content-addressed NAR hash cache so repeated filtered walks
+    /// across calls, workers, and commits skip reading pack payloads.
+    pub fn nar_hash_filtered(
+        &self,
+        rel: &[u8],
+        shown: Option<&Path>,
+        filter: &mut PathFilter<'_>,
+        aborted: &Cell<bool>,
+    ) -> io::Result<(Hash, u64)> {
+        let node = (self.tree.resolve(rel, true)).ok_or_else(errno::not_found)?;
+        let (key, ops) = self.tree.plan_filtered(node, shown, filter)?;
+        if aborted.get() {
+            let zero = Hash::from_bytes(HashAlgo::Sha256, &[0u8; 32]).expect("32 bytes");
+            return Ok((zero, 0));
+        }
+        let cache = nar_cache();
+        if let Some(k) = key
+            && let Some(hit) = cache.get(&k)
+        {
+            return Ok(hit);
+        }
+        let mut h = Hasher::new(HashAlgo::Sha256);
+        self.tree.dump_plan(&ops, &mut h)?;
+        let size = h.bytes_written();
+        let hash = h.finish();
+        if let Some(k) = key {
+            cache.insert(k, &hash, size);
+        }
+        Ok((hash, size))
+    }
 }
 
 /// `--cache-dir DIR`, else `IETS_CACHE_DIR`, else `$XDG_CACHE_HOME/iets`,
@@ -153,12 +191,147 @@ pub fn locate(override_dir: Option<&str>) -> Option<PathBuf> {
     Some(cachefs::root(override_dir)?.join("inputs"))
 }
 
+/// Fixed record size on disk: 32-byte key + 32-byte sha256 + 8-byte nar_size + 8-byte checksum.
+const NAR_REC_SIZE: usize = 80;
+/// Cap disk growth so long-lived cache directories stay bounded (~838k entries).
+const NAR_CACHE_MAX_BYTES: u64 = 64 << 20;
+
+fn nar_rec_checksum(body: &[u8]) -> [u8; 8] {
+    let h = blake3::hash(body);
+    h.as_bytes()[..8].try_into().expect("eight bytes")
+}
+
+struct NarCacheState {
+    entries: HashMap<[u8; 32], ([u8; 32], u64)>,
+    offset: u64,
+    disk_disabled: bool,
+}
+
+/// Content-addressed cache of `(structural tree key) -> (sha256 NAR hash, NAR size)`
+/// shared across workers through an append-only file under `inputs/`.
+struct NarCache {
+    path: Option<PathBuf>,
+    state: Mutex<NarCacheState>,
+}
+
+impl NarCache {
+    fn open(path: Option<PathBuf>) -> Self {
+        let mut state = NarCacheState {
+            entries: HashMap::new(),
+            offset: 0,
+            disk_disabled: path.is_none(),
+        };
+        if let Some(p) = &path {
+            Self::load_delta(p, &mut state);
+        }
+        Self {
+            path,
+            state: Mutex::new(state),
+        }
+    }
+
+    fn load_delta(path: &Path, state: &mut NarCacheState) {
+        if state.disk_disabled {
+            return;
+        }
+        let (mut f, md) = match cachefs::open_entry(path) {
+            cachefs::Found::File(f, md) => (f, md),
+            cachefs::Found::Missing => return,
+            cachefs::Found::Foreign => {
+                state.disk_disabled = true;
+                return;
+            }
+        };
+        let len = md.len();
+        if len < state.offset {
+            state.offset = 0;
+        }
+        if len < state.offset + NAR_REC_SIZE as u64 {
+            return;
+        }
+        if f.seek(SeekFrom::Start(state.offset)).is_err() {
+            return;
+        }
+        let mut buf = Vec::new();
+        if f.read_to_end(&mut buf).is_err() {
+            return;
+        }
+        let (chunks, _) = buf.as_chunks::<NAR_REC_SIZE>();
+        for chunk in chunks {
+            if nar_rec_checksum(&chunk[..72]) != chunk[72..80] {
+                continue;
+            }
+            let key: [u8; 32] = chunk[0..32].try_into().expect("32 bytes");
+            let hash: [u8; 32] = chunk[32..64].try_into().expect("32 bytes");
+            let size = u64::from_le_bytes(chunk[64..72].try_into().expect("8 bytes"));
+            state.entries.insert(key, (hash, size));
+        }
+        state.offset += (chunks.len() * NAR_REC_SIZE) as u64;
+    }
+
+    fn get(&self, key: &[u8; 32]) -> Option<(Hash, u64)> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(&(raw, size)) = state.entries.get(key) {
+            return Some((
+                Hash::from_bytes(HashAlgo::Sha256, &raw).expect("32 bytes"),
+                size,
+            ));
+        }
+        if let Some(p) = &self.path
+            && !state.disk_disabled
+        {
+            Self::load_delta(p, &mut state);
+            if let Some(&(raw, size)) = state.entries.get(key) {
+                return Some((
+                    Hash::from_bytes(HashAlgo::Sha256, &raw).expect("32 bytes"),
+                    size,
+                ));
+            }
+        }
+        None
+    }
+
+    fn insert(&self, key: [u8; 32], hash: &Hash, size: u64) {
+        if hash.algo != HashAlgo::Sha256 {
+            return;
+        }
+        let Ok(raw): std::result::Result<[u8; 32], _> = hash.bytes().try_into() else {
+            return;
+        };
+        let should_append = {
+            let mut state = self.state.lock().unwrap();
+            let inserted = state.entries.insert(key, (raw, size)).is_none();
+            inserted && !state.disk_disabled && state.offset < NAR_CACHE_MAX_BYTES
+        };
+        if !should_append {
+            return;
+        }
+        let Some(path) = &self.path else {
+            return;
+        };
+        let mut rec = [0u8; NAR_REC_SIZE];
+        rec[0..32].copy_from_slice(&key);
+        rec[32..64].copy_from_slice(&raw);
+        rec[64..72].copy_from_slice(&size.to_le_bytes());
+        let sum = nar_rec_checksum(&rec[..72]);
+        rec[72..80].copy_from_slice(&sum);
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).append(true);
+        sysfs::no_follow(&mut opts);
+        sysfs::create_mode(&mut opts, 0o600);
+        if let Ok(mut f) = opts.open(path) {
+            let _ = f.write_all(&rec);
+        }
+    }
+}
+
 /// The store of one run: where it lives, the trees it opened, and what
 /// opening them cost. The session owns it (`crate::session`).
 #[derive(Default)]
 pub struct Store {
     root: OnceLock<Option<PathBuf>>,
     packs: OnceLock<Option<Arc<pack::Packs>>>,
+    nar_cache: OnceLock<Arc<NarCache>>,
     /// Trees opened, by store path base name. An entry is
     /// content-addressed, so one open serves every read of it; a stored
     /// `None` records a name the store does not hold, so a miss is asked
@@ -193,6 +366,14 @@ fn packs() -> Option<Arc<pack::Packs>> {
         .trees
         .packs
         .get_or_init(|| Some(Arc::new(pack::Packs::open(&root()?.join(pack::PACKS)))))
+        .clone()
+}
+
+fn nar_cache() -> Arc<NarCache> {
+    session()
+        .trees
+        .nar_cache
+        .get_or_init(|| Arc::new(NarCache::open(root().map(|r| r.join(NAR_HASHES)))))
         .clone()
 }
 
@@ -823,5 +1004,106 @@ mod tests {
             r => panic!("{:?}", r.map(|(n, _)| n)),
         }
         fs::remove_dir_all(root.path()).unwrap();
+    }
+
+    #[test]
+    fn nar_hash_filtered_matches_dump_and_uses_cache() {
+        let root = tempdir().unwrap();
+        let a = put_in(
+            root.path(),
+            &[
+                ("keep/a.txt", b"alpha"),
+                ("keep/b.txt", b"beta"),
+                ("drop/c.txt", b"gamma"),
+            ],
+        );
+        let packs = Arc::new(pack::Packs::open(&root.path().join(pack::PACKS)));
+        let stored = open(root.path(), packs, &a).unwrap();
+
+        let mut expected = Hasher::new(HashAlgo::Sha256);
+        stored
+            .dump(b"", Path::new("/s"), &mut expected, &mut |p, _| {
+                !p.starts_with("/s/drop")
+            })
+            .unwrap();
+        let exp_size = expected.bytes_written();
+        let exp_hash = expected.finish();
+
+        let aborted = Cell::new(false);
+        let (h1, s1) = stored
+            .nar_hash_filtered(
+                b"",
+                Some(Path::new("/s")),
+                &mut |p, _| !p.starts_with("/s/drop"),
+                &aborted,
+            )
+            .unwrap();
+        assert_eq!((h1, s1), (exp_hash, exp_size));
+
+        let (h2, s2) = stored
+            .nar_hash_filtered(
+                b"",
+                Some(Path::new("/s")),
+                &mut |p, _| !p.starts_with("/s/drop"),
+                &aborted,
+            )
+            .unwrap();
+        assert_eq!((h2, s2), (exp_hash, exp_size));
+
+        let mut sub_exp = Hasher::new(HashAlgo::Sha256);
+        stored
+            .dump(b"keep", Path::new("/s/keep"), &mut sub_exp, &mut |_, _| {
+                true
+            })
+            .unwrap();
+        let sub_exp_size = sub_exp.bytes_written();
+        let sub_exp_hash = sub_exp.finish();
+        let (hs, ss) = stored
+            .nar_hash_filtered(b"keep", None, &mut |_, _| true, &aborted)
+            .unwrap();
+        assert_eq!((hs, ss), (sub_exp_hash, sub_exp_size));
+    }
+
+    #[test]
+    fn nar_cache_shares_across_readers_and_ignores_corrupt_tail() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(NAR_HASHES);
+        let writer = NarCache::open(Some(path.clone()));
+        let reader = NarCache::open(Some(path.clone()));
+
+        let key = [0x11u8; 32];
+        let hash = hash_bytes(HashAlgo::Sha256, b"nar-payload");
+        assert!(reader.get(&key).is_none());
+
+        writer.insert(key, &hash, 4096);
+        assert_eq!(reader.get(&key), Some((hash, 4096)));
+
+        let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let mut bad = [0x22u8; NAR_REC_SIZE];
+        bad[72..80].fill(0xff);
+        f.write_all(&bad).unwrap();
+        f.write_all(&[0x33u8; 17]).unwrap();
+
+        let fresh = NarCache::open(Some(path));
+        assert_eq!(fresh.get(&key), Some((hash, 4096)));
+        assert!(fresh.get(&[0x22u8; 32]).is_none());
+    }
+
+    #[test]
+    fn cachefs_prepare_recognizes_nar_hashes_file() {
+        let root = tempdir().unwrap();
+        assert!(cachefs::prepare(
+            root.path(),
+            cachefs::Shape::StoreEntries,
+            false
+        ));
+        let cache = NarCache::open(Some(root.path().join(NAR_HASHES)));
+        cache.insert([0x42u8; 32], &hash_bytes(HashAlgo::Sha256, b"x"), 128);
+        assert!(root.path().join(NAR_HASHES).is_file());
+        assert!(cachefs::prepare(
+            root.path(),
+            cachefs::Shape::StoreEntries,
+            false
+        ));
     }
 }

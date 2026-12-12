@@ -34,7 +34,7 @@ use crate::compile::canon_path;
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::lint::{LintId, purity};
 use crate::source::scm;
-use crate::store::hash::{HashAlgo, Hasher};
+use crate::store::hash::HashAlgo;
 use crate::store::nar::{FileType, PathFilter, dump_path, dump_string, nar_hash_filtered};
 use crate::store::path::{StorePath, split_store_path};
 use crate::store::source::{SourceOrigin, Src, SrcPath};
@@ -674,10 +674,19 @@ pub fn copy_path_to_store(
         }
         Some(At::Spool(tree, base)) => {
             treestore::record(ev, &tree, base);
-            let mut h = Hasher::new(HashAlgo::Sha256);
-            at.nar(&mut h).map_err(copy_err)?;
-            let size = h.bytes_written();
-            let hash = h.finish();
+            let has_filter = matches!(
+                at.src,
+                Src::Spool {
+                    accepted: Some(_),
+                    ..
+                }
+            );
+            let in_spool_path = at.in_spool();
+            let shown_opt = has_filter.then_some(in_spool_path.as_path());
+            let aborted = std::cell::Cell::new(false);
+            let (hash, size) = tree
+                .nar_hash_filtered(&at.rel, shown_opt, &mut |p, _| at.accepts(p), &aborted)
+                .map_err(copy_err)?;
             (fixed(&hash)?, at.clone(), hash, size)
         }
         Some(At::Disk(local)) => {

@@ -626,11 +626,13 @@ fn add_path_inner(
         }
         SrcPath::fs(resolved, None)
     };
+    let mut spool_tree: Option<Arc<treestore::StoredTree>> = None;
     let on_disk = match at.at() {
         None => return Err(missing(path)),
         Some(At::Mem(_)) => return Err(store_hooks::recopy_unsupported(path, pos)),
         Some(At::Spool(entry, base)) => {
             treestore::record(ev, &entry, base);
+            spool_tree = Some(entry);
             false
         }
         Some(At::Disk(_)) => true,
@@ -662,65 +664,110 @@ fn add_path_inner(
             hash_bytes(HashAlgo::Sha256, &bytes)
         }
         IngestionMethod::Recursive => {
-            // The observation records `accepted`, which is the dump's own decisions unless
-            // an enclosing tree's `parent` set is the only thing narrowing them: then the
-            // recorded filter is accept-all and only a separate walk matches it.
-            let mut fp = (on_disk && (filter.is_some() || parent.is_none()))
-                .then(|| ev.trace().fp(&resolved))
-                .flatten();
-            let mut err: Option<Box<Error>> = None;
-            let git_lint = on_disk && ev.lint_on(LintId::GitInSource);
-            let mut saw_git = false;
-            let mut f = |p: &Path, t: FileType| -> bool {
-                let keep = if !at.accepts(p) {
-                    false
-                } else if let Some(filter) = filter {
-                    if err.is_some() {
-                        false
-                    } else {
-                        match call_filter(ev, filter, &shown(p), t, pos) {
-                            Ok(b) => {
-                                if b && let Some(a) = &mut accepted {
-                                    a.insert(p.to_path_buf());
-                                }
-                                b
-                            }
-                            Err(e) => {
-                                err = Some(e);
+            if let Some(tree) = spool_tree {
+                if at.rel.is_empty() && filter.is_none() && parent.is_none() {
+                    nar_size = tree.nar_size();
+                    tree.nar_hash()
+                } else {
+                    let mut err: Option<Box<Error>> = None;
+                    let aborted = std::cell::Cell::new(false);
+                    let needs_filter = filter.is_some() || parent.is_some();
+                    let in_spool_path = at.in_spool();
+                    let shown_opt = needs_filter.then_some(in_spool_path.as_path());
+                    let mut f = |p: &Path, t: FileType| -> bool {
+                        if !at.accepts(p) {
+                            false
+                        } else if let Some(filter) = filter {
+                            if err.is_some() {
                                 false
+                            } else {
+                                match call_filter(ev, filter, &shown(p), t, pos) {
+                                    Ok(b) => {
+                                        if b && let Some(a) = &mut accepted {
+                                            a.insert(p.to_path_buf());
+                                        }
+                                        b
+                                    }
+                                    Err(e) => {
+                                        err = Some(e);
+                                        aborted.set(true);
+                                        false
+                                    }
+                                }
+                            }
+                        } else {
+                            true
+                        }
+                    };
+                    let r = tree.nar_hash_filtered(&at.rel, shown_opt, &mut f, &aborted);
+                    if let Some(e) = err {
+                        return Err(e);
+                    }
+                    let (h, sz) = r.map_err(|e| io_error(e, "copying", path, pos))?;
+                    nar_size = sz;
+                    h
+                }
+            } else {
+                // The observation records `accepted`, which is the dump's own decisions unless
+                // an enclosing tree's `parent` set is the only thing narrowing them: then the
+                // recorded filter is accept-all and only a separate walk matches it.
+                let mut fp = (on_disk && (filter.is_some() || parent.is_none()))
+                    .then(|| ev.trace().fp(&resolved))
+                    .flatten();
+                let mut err: Option<Box<Error>> = None;
+                let git_lint = on_disk && ev.lint_on(LintId::GitInSource);
+                let mut saw_git = false;
+                let mut f = |p: &Path, t: FileType| -> bool {
+                    let keep = if !at.accepts(p) {
+                        false
+                    } else if let Some(filter) = filter {
+                        if err.is_some() {
+                            false
+                        } else {
+                            match call_filter(ev, filter, &shown(p), t, pos) {
+                                Ok(b) => {
+                                    if b && let Some(a) = &mut accepted {
+                                        a.insert(p.to_path_buf());
+                                    }
+                                    b
+                                }
+                                Err(e) => {
+                                    err = Some(e);
+                                    false
+                                }
                             }
                         }
+                    } else {
+                        true
+                    };
+                    if let Some(fp) = &mut fp {
+                        fp.entry(p, t, keep);
                     }
-                } else {
-                    true
+                    if keep && git_lint && store_hooks::is_git_entry(&resolved, p) {
+                        saw_git = true;
+                    }
+                    keep
                 };
-                if let Some(fp) = &mut fp {
-                    fp.entry(p, t, keep);
+                let mut h = Hasher::new(HashAlgo::Sha256);
+                let r = at.dump(&mut h, &mut f);
+                if let Some(e) = err {
+                    return Err(e);
                 }
-                if keep && git_lint && store_hooks::is_git_entry(&resolved, p) {
-                    saw_git = true;
+                r.map_err(|e| io_error(e, "copying", path, pos))?;
+                nar_size = h.bytes_written();
+                let h = h.finish();
+                if on_disk {
+                    ev.trace()
+                        .tree(&resolved, trace::hash_to_digest(&h), accepted.as_ref(), fp);
                 }
-                keep
-            };
-            let mut h = Hasher::new(HashAlgo::Sha256);
-            let r = at.dump(&mut h, &mut f);
-            if let Some(e) = err {
-                return Err(e);
+                if saw_git {
+                    purity::git_in_source(ev, path, pos)?;
+                }
+                if on_disk {
+                    purity::large_source_copy(ev, path, nar_size, pos)?;
+                }
+                h
             }
-            r.map_err(|e| io_error(e, "copying", path, pos))?;
-            nar_size = h.bytes_written();
-            let h = h.finish();
-            if on_disk {
-                ev.trace()
-                    .tree(&resolved, trace::hash_to_digest(&h), accepted.as_ref(), fp);
-            }
-            if saw_git {
-                purity::git_in_source(ev, path, pos)?;
-            }
-            if on_disk {
-                purity::large_source_copy(ev, path, nar_size, pos)?;
-            }
-            h
         }
     };
     let sp = make_fixed_output_path(method, &hash, name, &refs).map_err(store_err)?;
