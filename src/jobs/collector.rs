@@ -409,6 +409,49 @@ fn read_line(from: &mut impl BufRead, buf: &mut Vec<u8>) -> Result<bool> {
     Ok(n > 0)
 }
 
+fn attr_group(path: &[String]) -> (&[String], &str) {
+    match path.split_last() {
+        Some((last, parent)) => (parent, last.split('-').next().unwrap_or(last)),
+        None => (&[], ""),
+    }
+}
+
+/// Returns how many contiguous elements to steal from the front of `q`,
+/// snapping the midpoint to the nearest attribute-prefix boundary when `q`
+/// spans more than one group. The second tuple element is `true` when the
+/// split lands on a group boundary (or `q` has only one element).
+fn steal_split(q: &VecDeque<Vec<String>>) -> (usize, bool) {
+    let len = q.len();
+    if len <= 1 {
+        return (len, true);
+    }
+    let mid = len / 2;
+    let g = attr_group(&q[mid]);
+    if attr_group(&q[mid - 1]) != g {
+        return (mid, true);
+    }
+    let mut lo = mid;
+    while lo > 0 && attr_group(&q[lo - 1]) == g {
+        lo -= 1;
+    }
+    let mut hi = mid + 1;
+    while hi < len && attr_group(&q[hi]) == g {
+        hi += 1;
+    }
+    match (lo > 0, hi < len) {
+        (true, true) => {
+            if mid - lo <= hi - mid {
+                (lo, true)
+            } else {
+                (hi, true)
+            }
+        }
+        (true, false) => (lo, true),
+        (false, true) => (hi, true),
+        (false, false) => (mid, false),
+    }
+}
+
 fn next_job(shared: &Shared, worker: usize) -> Option<Vec<String>> {
     let (lock, cv) = shared;
     let mut st = lock.lock().unwrap();
@@ -416,10 +459,31 @@ fn next_job(shared: &Shared, worker: usize) -> Option<Vec<String>> {
         if st.failed.is_some() {
             return None;
         }
-        // Walk our subtree first. A free worker takes the oldest job from the longest queue.
-        let path = st.todo[worker]
-            .pop_back()
-            .or_else(|| st.todo.iter_mut().max_by_key(|q| q.len())?.pop_front());
+        // Walk our subtree first. When empty, steal a contiguous slice from the
+        // longest queue, preferring a prefix-group boundary so sibling attribute
+        // families (such as foo-build/foo-image or suite-*) stay on one worker.
+        let path = st.todo[worker].pop_back().or_else(|| {
+            let mut best: Option<(usize, usize, bool, usize)> = None;
+            for (idx, q) in st.todo.iter().enumerate() {
+                if q.is_empty() {
+                    continue;
+                }
+                let (take, clean) = steal_split(q);
+                let cand = (idx, take, clean, q.len());
+                best = match best {
+                    None => Some(cand),
+                    Some(prev) if (clean, q.len()) > (prev.2, prev.3) => Some(cand),
+                    other => other,
+                };
+            }
+            let (victim_idx, take, _, victim_len) = best?;
+            if victim_len == 1 {
+                return st.todo[victim_idx].pop_front();
+            }
+            let stolen: Vec<Vec<String>> = st.todo[victim_idx].drain(..take).collect();
+            st.todo[worker].extend(stolen);
+            st.todo[worker].pop_back()
+        });
         if let Some(p) = path {
             st.active += 1;
             return Some(p);
@@ -591,5 +655,23 @@ mod tests {
         let sink: Sink = Arc::new(Mutex::new(Box::new(|_| panic!("unexpected job"))));
         let err = worker.drain(&sink).unwrap_err();
         assert!(err.to_string().contains("evaluation worker exited with 23"));
+    }
+
+    #[test]
+    fn steal_split_snaps_to_prefix_boundaries() {
+        let mk = |names: &[&str]| -> VecDeque<Vec<String>> {
+            names
+                .iter()
+                .map(|n| vec!["checks".into(), (*n).into()])
+                .collect()
+        };
+        let q = mk(&[
+            "alpha-2", "alpha-1", "beta-3", "beta-2", "beta-1", "gamma-1",
+        ]);
+        // Midpoint 3 is inside `beta-*`; nearest boundary is index 2 (`alpha-*` | `beta-*`).
+        assert_eq!(steal_split(&q), (2, true));
+
+        let homogeneous = mk(&["beta-4", "beta-3", "beta-2", "beta-1"]);
+        assert_eq!(steal_split(&homogeneous), (2, false));
     }
 }
