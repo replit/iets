@@ -981,6 +981,9 @@ fn add_path_inner(
             hash_bytes(HashAlgo::Sha256, &bytes)
         }
         IngestionMethod::Recursive => {
+            let immutable = on_disk
+                && !ev.trace().is_on()
+                && store_hooks::is_immutable_store_path(ev, &resolved);
             let mut fp = on_disk.then(|| ev.trace().fp(&resolved)).flatten();
             let mut err: Option<Box<Error>> = None;
             let git_lint = on_disk && ev.lint_on(LintId::GitInSource);
@@ -1016,14 +1019,31 @@ fn add_path_inner(
                 }
                 keep
             };
-            let mut h = Hasher::new(HashAlgo::Sha256);
-            let r = at.dump(&mut h, &mut f);
-            if let Some(e) = err {
-                return Err(e);
-            }
-            r.map_err(|e| io_error(e, "copying", path, pos))?;
-            nar_size = h.bytes_written();
-            let h = h.finish();
+            let h = if immutable && filter.is_none() && parent.is_none() && !git_lint {
+                let (h, size) = store_hooks::cached_store_nar_unfiltered(&resolved)
+                    .map_err(|e| io_error(e, "copying", path, pos))?;
+                nar_size = size;
+                h
+            } else if immutable {
+                let scan = store_hooks::scan_immutable_store_tree(&resolved, &mut f);
+                if let Some(e) = err {
+                    return Err(e);
+                }
+                let (key, decisions) = scan.map_err(|e| io_error(e, "copying", path, pos))?;
+                let (h, size) = store_hooks::cached_store_nar_from_scan(&resolved, key, &decisions)
+                    .map_err(|e| io_error(e, "copying", path, pos))?;
+                nar_size = size;
+                h
+            } else {
+                let mut h = Hasher::new(HashAlgo::Sha256);
+                let r = at.dump(&mut h, &mut f);
+                if let Some(e) = err {
+                    return Err(e);
+                }
+                r.map_err(|e| io_error(e, "copying", path, pos))?;
+                nar_size = h.bytes_written();
+                h.finish()
+            };
             if on_disk {
                 let hash = trace::hash_to_digest(&h);
                 match (accepted.as_ref(), parent.as_deref()) {

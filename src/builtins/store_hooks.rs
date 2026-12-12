@@ -32,19 +32,268 @@ use crate::sys::errno;
 use crate::sys::{self, OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::str::from_utf8;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 
+use crate::cachefs;
 use crate::compile::canon_path;
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::lint::{LintId, purity};
+use crate::session::Session;
 use crate::source::scm;
-use crate::store::hash::{HashAlgo, Hasher};
+use crate::store::hash::{Hash, HashAlgo, Hasher};
 use crate::store::locate::references_in;
-use crate::store::nar::{FileType, PathFilter, dump_path, dump_string, nar_hash_filtered};
+use crate::store::nar::{
+    DirEntries, FileType, FsReader, PathFilter, dump_path, dump_path_cached, dump_string,
+    nar_hash_filtered, scan_tree_fingerprint,
+};
 use crate::store::path::{StorePath, split_store_path};
 use crate::store::source::{SourceOrigin, Src, SrcPath};
+use crate::syntax::symbol::FxHashMap;
 use crate::trace::{self, Kind, Obs};
 use crate::treestore::{self, StoredTree};
+
+/// Process-local caches for daemon-validated immutable `/nix/store` paths.
+/// Entries are only consulted and populated when `ev.known` proves the store
+/// path is a real on-disk store path (`origin: None, pulled: None`) and tracing
+/// is off.
+type StoreLinkMap = FxHashMap<Vec<u8>, Option<Vec<u8>>>;
+type StoreNarMap = FxHashMap<[u8; 32], (Hash, u64)>;
+
+static STORE_DIRS: OnceLock<RwLock<FxHashMap<PathBuf, DirEntries>>> = OnceLock::new();
+static STORE_LINKS: OnceLock<RwLock<StoreLinkMap>> = OnceLock::new();
+static STORE_TYPES: OnceLock<RwLock<FxHashMap<PathBuf, FileType>>> = OnceLock::new();
+static STORE_NARS: OnceLock<RwLock<StoreNarMap>> = OnceLock::new();
+
+fn store_dirs() -> &'static RwLock<FxHashMap<PathBuf, DirEntries>> {
+    STORE_DIRS.get_or_init(|| RwLock::new(FxHashMap::default()))
+}
+
+fn store_links() -> &'static RwLock<StoreLinkMap> {
+    STORE_LINKS.get_or_init(|| RwLock::new(FxHashMap::default()))
+}
+
+fn store_types() -> &'static RwLock<FxHashMap<PathBuf, FileType>> {
+    STORE_TYPES.get_or_init(|| RwLock::new(FxHashMap::default()))
+}
+
+fn store_nars() -> &'static RwLock<StoreNarMap> {
+    STORE_NARS.get_or_init(|| RwLock::new(FxHashMap::default()))
+}
+
+const STORE_NAR_VERSION: u8 = 1;
+const STORE_NAR_PAYLOAD_LEN: usize = 1 + 32 + 8;
+
+fn store_nars_root() -> Option<PathBuf> {
+    Session::current()
+        .store_nars_root
+        .get_or_init(|| {
+            let root = cachefs::root(None)?.join("store-nars");
+            cachefs::prepare(&root, cachefs::Shape::ShardedFiles, false).then_some(root)
+        })
+        .clone()
+}
+
+fn store_nar_hex(key: &[u8; 32]) -> String {
+    let mut hex = String::with_capacity(64);
+    for b in key {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn read_store_nar_disk(key: &[u8; 32]) -> Option<(Hash, u64)> {
+    let root = store_nars_root()?;
+    let hex = store_nar_hex(key);
+    let path = root.join(&hex[..2]).join(&hex[2..]);
+    let (mut f, md) = match cachefs::open_entry(&path) {
+        cachefs::Found::File(f, md) => (f, md),
+        cachefs::Found::Missing => return None,
+        cachefs::Found::Foreign => {
+            let _ = fs::remove_file(&path);
+            return None;
+        }
+    };
+    let mut buf = Vec::with_capacity(STORE_NAR_PAYLOAD_LEN + cachefs::SUM);
+    let parsed = (md.len() as usize == STORE_NAR_PAYLOAD_LEN + cachefs::SUM)
+        .then(|| f.read_to_end(&mut buf).ok())
+        .flatten()
+        .filter(|_| {
+            buf.len() == STORE_NAR_PAYLOAD_LEN + cachefs::SUM
+                && buf[0] == STORE_NAR_VERSION
+                && buf[STORE_NAR_PAYLOAD_LEN..]
+                    == cachefs::checksum(&hex, &[&buf[..STORE_NAR_PAYLOAD_LEN]])
+        })
+        .and_then(|_| {
+            let hash = Hash::from_bytes(HashAlgo::Sha256, &buf[1..33]).ok()?;
+            let nar_size = u64::from_le_bytes(buf[33..41].try_into().expect("8 bytes"));
+            Some((hash, nar_size))
+        });
+    match parsed {
+        Some(res) => {
+            cachefs::touch_open(&f, md.modified().ok());
+            Some(res)
+        }
+        None => {
+            drop(f);
+            let _ = fs::remove_file(&path);
+            None
+        }
+    }
+}
+
+fn write_store_nar_disk(key: &[u8; 32], hash: &Hash, nar_size: u64) {
+    let Some(root) = store_nars_root() else {
+        return;
+    };
+    let hex = store_nar_hex(key);
+    let dir = root.join(&hex[..2]);
+    let _ = cachefs::create_dir(&dir);
+    let Some(_lock) = cachefs::write_lock(&root) else {
+        return;
+    };
+    let mut payload = [0u8; STORE_NAR_PAYLOAD_LEN];
+    payload[0] = STORE_NAR_VERSION;
+    payload[1..33].copy_from_slice(hash.bytes());
+    payload[33..41].copy_from_slice(&nar_size.to_le_bytes());
+    let sum = cachefs::checksum(&hex, &[&payload]);
+    let _ = cachefs::write_atomic(&dir, &hex[2..], &[&payload, &sum]);
+}
+
+pub fn scan_immutable_store_tree(
+    path: &Path,
+    filter: &mut PathFilter<'_>,
+) -> io::Result<([u8; 32], Vec<bool>)> {
+    scan_tree_fingerprint(path, filter, &mut ImmutableStoreFs)
+}
+
+pub fn cached_store_nar_from_scan(
+    path: &Path,
+    key: [u8; 32],
+    decisions: &[bool],
+) -> io::Result<(Hash, u64)> {
+    if let Some(&hit) = store_nars().read().unwrap().get(&key) {
+        return Ok(hit);
+    }
+    if let Some(hit) = read_store_nar_disk(&key) {
+        store_nars().write().unwrap().insert(key, hit);
+        return Ok(hit);
+    }
+    let mut iter = decisions.iter().copied();
+    let mut replay = |_: &Path, _: FileType| iter.next().unwrap_or(false);
+    let mut h = Hasher::new(HashAlgo::Sha256);
+    dump_path_cached(path, &mut h, &mut replay, &mut ImmutableStoreFs)?;
+    let size = h.bytes_written();
+    let res = (h.finish(), size);
+    store_nars().write().unwrap().insert(key, res);
+    write_store_nar_disk(&key, &res.0, res.1);
+    Ok(res)
+}
+
+pub fn cached_store_nar_unfiltered(path: &Path) -> io::Result<(Hash, u64)> {
+    let bytes = sys::path_to_internal(path);
+    let mut kh = blake3::Hasher::new();
+    kh.update(b"store-nar-unfiltered-v1\0");
+    kh.update(&(bytes.len() as u64).to_le_bytes());
+    kh.update(&bytes);
+    let key = *kh.finalize().as_bytes();
+    if let Some(&hit) = store_nars().read().unwrap().get(&key) {
+        return Ok(hit);
+    }
+    if let Some(hit) = read_store_nar_disk(&key) {
+        store_nars().write().unwrap().insert(key, hit);
+        return Ok(hit);
+    }
+    let mut h = Hasher::new(HashAlgo::Sha256);
+    dump_path_cached(path, &mut h, &mut |_, _| true, &mut ImmutableStoreFs)?;
+    let size = h.bytes_written();
+    let res = (h.finish(), size);
+    store_nars().write().unwrap().insert(key, res);
+    write_store_nar_disk(&key, &res.0, res.1);
+    Ok(res)
+}
+
+pub fn is_immutable_store_bytes(ev: &Evaluator, path: &[u8]) -> bool {
+    ev.known
+        .under(path)
+        .is_some_and(|(_, k)| k.origin.is_none() && k.pulled.is_none())
+}
+
+pub fn is_immutable_store_path(ev: &Evaluator, path: &Path) -> bool {
+    is_immutable_store_bytes(ev, &sys::path_to_internal(path))
+}
+
+pub fn cached_store_dir(dir: &Path) -> io::Result<DirEntries> {
+    if let Some(entries) = store_dirs().read().unwrap().get(dir).cloned() {
+        return Ok(entries);
+    }
+    let rd = fs::read_dir(dir)?;
+    let mut entries = Vec::new();
+    for e in rd {
+        let e = e?;
+        let ft = match e.file_type() {
+            Ok(ft) => FileType::of(ft),
+            Err(_) => FileType::of(fs::symlink_metadata(e.path())?.file_type()),
+        };
+        entries.push((e.file_name().into_vec(), ft));
+    }
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let entries: DirEntries = entries.into();
+    store_dirs()
+        .write()
+        .unwrap()
+        .insert(dir.to_path_buf(), entries.clone());
+    Ok(entries)
+}
+
+fn cached_store_link(ev: &Evaluator, path: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    if let Some(target) = store_links().read().unwrap().get(path) {
+        return Ok(target.clone());
+    }
+    let target = ev.trace().read_link(path)?;
+    store_links()
+        .write()
+        .unwrap()
+        .insert(path.to_vec(), target.clone());
+    Ok(target)
+}
+
+fn cached_store_type(path: &Path) -> io::Result<FileType> {
+    if let Some(&ft) = store_types().read().unwrap().get(path) {
+        return Ok(ft);
+    }
+    let ft = FileType::of(fs::symlink_metadata(path)?.file_type());
+    store_types()
+        .write()
+        .unwrap()
+        .insert(path.to_path_buf(), ft);
+    Ok(ft)
+}
+
+pub struct ImmutableStoreFs;
+
+impl FsReader for ImmutableStoreFs {
+    fn symlink_type(&mut self, path: &Path) -> io::Result<FileType> {
+        cached_store_type(path)
+    }
+
+    fn read_dir_sorted(&mut self, path: &Path) -> io::Result<DirEntries> {
+        cached_store_dir(path)
+    }
+
+    fn read_link(&mut self, path: &Path) -> io::Result<Vec<u8>> {
+        let key = sys::path_to_internal(path);
+        if let Some(Some(target)) = store_links().read().unwrap().get(&key) {
+            return Ok(target.clone());
+        }
+        let target = sys::path_to_internal(&fs::read_link(path)?);
+        store_links()
+            .write()
+            .unwrap()
+            .insert(key, Some(target.clone()));
+        Ok(target)
+    }
+}
 
 /// Nix reads a copied tree from the store; iets never writes the store, so
 /// a path under a store path this evaluation produced from a local tree
@@ -218,18 +467,30 @@ pub fn resolve_links(ev: &Evaluator, path: &[u8], mode: Follow, pos: Pos) -> Eva
         }
         // the links above the last component are resolved already
         let target = match locate_in(ev, &res) {
-            Some((at, _)) => at.read_link(),
-            None if ev.pure() => ev.trace().read_link(&res).map_err(|e| {
-                Error::boxed(
-                    ErrorKind::Io,
-                    format!(
-                        "resolving '{}': {}",
-                        String::from_utf8_lossy(&res),
-                        crate::error::io_text(&e)
-                    ),
-                    pos,
-                )
-            })?,
+            Some((at, _)) => match at.at() {
+                Some(At::Disk(p)) if !ev.trace().is_on() && is_immutable_store_bytes(ev, &p) => {
+                    cached_store_link(ev, &p).ok().flatten()
+                }
+                _ => at.read_link(),
+            },
+            None if ev.pure() => {
+                let r = if !ev.trace().is_on() && is_immutable_store_bytes(ev, &res) {
+                    cached_store_link(ev, &res)
+                } else {
+                    ev.trace().read_link(&res)
+                };
+                r.map_err(|e| {
+                    Error::boxed(
+                        ErrorKind::Io,
+                        format!(
+                            "resolving '{}': {}",
+                            String::from_utf8_lossy(&res),
+                            crate::error::io_text(&e)
+                        ),
+                        pos,
+                    )
+                })?
+            }
             // Record the link, so a cached result is dropped when it changes.
             // An impure walk skips a link it cannot read. Nothing is recorded
             // for such a link, so the evaluation is not cached.
@@ -237,6 +498,9 @@ pub fn resolve_links(ev: &Evaluator, path: &[u8], mode: Follow, pos: Pos) -> Eva
                 ev.trace().mark_uncacheable();
                 fs_path(&res).read_link()
             }),
+            None if is_immutable_store_bytes(ev, &res) => {
+                cached_store_link(ev, &res).ok().flatten()
+            }
             None => fs_path(&res).read_link(),
         };
         let Some(target) = target else {
@@ -677,6 +941,18 @@ impl SrcPath {
         let notdir = || (STAT, errno::not_a_directory());
         match self.at().ok_or((STAT, enoent()))? {
             At::Disk(p) => {
+                if !ev.trace().is_on() && is_immutable_store_bytes(ev, &p) {
+                    let dir = os(&p);
+                    let entries = cached_store_dir(&dir).map_err(|e| ("opening directory", e))?;
+                    let Some(accepted) = filter else {
+                        return Ok(entries.to_vec());
+                    };
+                    return Ok(entries
+                        .iter()
+                        .filter(|(name, _)| accepted.contains(&dir.join(OsStr::from_bytes(name))))
+                        .cloned()
+                        .collect());
+                }
                 let rd = fs::read_dir(os(&p)).map_err(|e| ("opening directory", e))?;
                 let mut out = Vec::new();
                 let mut listing = Vec::new();
@@ -731,6 +1007,24 @@ impl SrcPath {
                 .dump(&self.rel, &self.in_spool(), sink, filter),
             Src::Mem(b) => dump_string(b, sink),
         }
+    }
+
+    /// Like [`SrcPath::dump`], using the immutable `/nix/store` directory and
+    /// symlink cache when `immutable` is true.
+    pub fn dump_with_immutable(
+        &self,
+        immutable: bool,
+        sink: &mut dyn io::Write,
+        filter: &mut PathFilter<'_>,
+    ) -> io::Result<()> {
+        if let Src::Fs { root, .. } = &self.src {
+            let path = below(root, &self.rel);
+            if immutable {
+                return dump_path_cached(&path, sink, filter, &mut ImmutableStoreFs);
+            }
+            return dump_path(&path, sink, filter);
+        }
+        self.dump(sink, filter)
     }
 
     /// The NAR of the store copy: under the tree's own filter.
@@ -820,8 +1114,17 @@ pub fn copy_path_to_store(
                 }
                 keep
             };
-            let (hash, nar_size) =
-                nar_hash_filtered(&local, HashAlgo::Sha256, &mut filter).map_err(copy_err)?;
+            let (hash, nar_size) = if !ev.trace().is_on() && is_immutable_store_path(ev, &local) {
+                if accepted.is_none() && !git_lint {
+                    cached_store_nar_unfiltered(&local).map_err(copy_err)?
+                } else {
+                    let (key, decisions) =
+                        scan_immutable_store_tree(&local, &mut filter).map_err(copy_err)?;
+                    cached_store_nar_from_scan(&local, key, &decisions).map_err(copy_err)?
+                }
+            } else {
+                nar_hash_filtered(&local, HashAlgo::Sha256, &mut filter).map_err(copy_err)?
+            };
             let digest = trace::hash_to_digest(&hash);
             match accepted.as_deref() {
                 Some(set) => ev.trace().tree_external(&local, digest, set, fp),
