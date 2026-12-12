@@ -514,37 +514,78 @@ fn adopt(ev: &mut Evaluator, sp: &StorePath, entry: &StoredTree) {
     treestore::record(ev, entry, sp.base_name());
 }
 
-/// A directory being built from a revision's entries.
+/// A directory being built from a revision's entries, borrowing each blob's
+/// bytes until we know whether `/nix/store` or the input store already holds
+/// the tree.
 #[derive(Default)]
-struct Building(BTreeMap<Vec<u8>, Built>);
+struct MemDir<'a>(BTreeMap<&'a [u8], MemNode<'a>>);
 
-enum Built {
-    Dir(Building),
-    Leaf(spool::Node),
+enum MemNode<'a> {
+    Dir(MemDir<'a>),
+    File { bytes: &'a [u8], exec: bool },
+    Symlink(&'a [u8]),
 }
 
-impl Building {
-    fn dir(&mut self, parts: &[&[u8]]) -> &mut Building {
+impl<'a> MemDir<'a> {
+    fn dir(&mut self, parts: &[&'a [u8]]) -> &mut MemDir<'a> {
         let Some((first, rest)) = parts.split_first() else {
             return self;
         };
         let next = self
             .0
-            .entry(first.to_vec())
-            .or_insert_with(|| Built::Dir(Building::default()));
-        if let Built::Leaf(_) = next {
-            *next = Built::Dir(Building::default());
+            .entry(first)
+            .or_insert_with(|| MemNode::Dir(MemDir::default()));
+        if !matches!(next, MemNode::Dir(_)) {
+            *next = MemNode::Dir(MemDir::default());
         }
-        let Built::Dir(d) = next else { unreachable!() };
+        let MemNode::Dir(d) = next else {
+            unreachable!()
+        };
         d.dir(rest)
     }
 
-    fn node(self) -> spool::Node {
-        let entries = self.0.into_iter().map(|(name, b)| match b {
-            Built::Dir(d) => (name, d.node()),
-            Built::Leaf(n) => (name, n),
-        });
-        spool::Node::Dir(entries.collect())
+    fn write_nar(&self, w: &mut crate::store::nar::TreeWriter<'_>) -> std::io::Result<()> {
+        w.dir()?;
+        for (name, node) in &self.0 {
+            w.entry(name)?;
+            match node {
+                MemNode::Dir(d) => d.write_nar(w)?,
+                MemNode::File { bytes, exec } => {
+                    let mut slice = *bytes;
+                    w.regular(*exec, bytes.len() as u64, &mut slice)?;
+                }
+                MemNode::Symlink(target) => w.symlink(target)?,
+            }
+            w.end_entry()?;
+        }
+        w.end_dir()
+    }
+
+    fn spool_into(
+        self,
+        w: &mut std::io::BufWriter<std::fs::File>,
+        offset: &mut u64,
+    ) -> std::io::Result<spool::Node> {
+        let mut entries = Vec::with_capacity(self.0.len());
+        for (name, node) in self.0 {
+            let n = match node {
+                MemNode::Dir(d) => d.spool_into(w, offset)?,
+                MemNode::Symlink(target) => spool::Node::Symlink(target.to_vec()),
+                MemNode::File { bytes, exec } => {
+                    w.write_all(bytes)?;
+                    let size = bytes.len() as u64;
+                    let at = spool::Blob::Spool {
+                        offset: *offset,
+                        size,
+                        sparse: false,
+                    };
+                    *offset += size;
+                    spool::Node::File { at, exec }
+                }
+            };
+            entries.push((name.to_vec(), n));
+        }
+        Ok(spool::Node::Dir(entries))
     }
 }
 
@@ -557,10 +598,8 @@ pub fn store_commit(
     pos: Pos,
 ) -> EvalResult<(StorePath, Hash)> {
     let fail = |e: String| Error::boxed(ErrorKind::Io, e, pos);
-    let mut file = spool::scratch().map_err(|e| fail(e.to_string()))?;
-    let mut offset = 0;
-    let mut root = Building::default();
-    for (path, entry) in commit.entries {
+    let mut root = MemDir::default();
+    for (path, entry) in &commit.entries {
         let parts: Vec<&[u8]> = path.split(|&b| b == b'/').collect();
         let (last, dirs) = parts.split_last().expect("a path has a part");
         let node = match entry {
@@ -568,23 +607,70 @@ pub fn store_commit(
                 root.dir(&parts);
                 continue;
             }
-            Entry::Symlink(target) => spool::Node::Symlink(target),
-            Entry::File { bytes, exec } => {
-                file.write_all(&bytes).map_err(|e| fail(e.to_string()))?;
-                let size = bytes.len() as u64;
-                let at = spool::Blob::Spool {
-                    offset,
-                    size,
-                    sparse: false,
-                };
-                offset += size;
-                spool::Node::File { at, exec }
-            }
+            Entry::Symlink(target) => MemNode::Symlink(target),
+            Entry::File { bytes, exec } => MemNode::File { bytes, exec: *exec },
         };
-        root.dir(dirs).0.insert(last.to_vec(), Built::Leaf(node));
+        root.dir(dirs).0.insert(last, node);
     }
-    let tree = spool::Tree::spooled(file, root.node());
-    store_tree(ev, name, tree).map_err(fail)
+    let mut h = Hasher::new(HashAlgo::Sha256);
+    {
+        let mut w = crate::store::nar::TreeWriter::new(&mut h);
+        w.header()
+            .and_then(|()| root.write_nar(&mut w))
+            .and_then(|()| w.flush())
+            .map_err(|e| fail(e.to_string()))?;
+    }
+    let hash = h.finish();
+    let sp = treestore::store_path(name, &hash).map_err(|e| fail(e.to_string()))?;
+    ev.known.lock().entry(sp.clone()).or_default();
+    if valid_in_store(ev, &sp, IngestionMethod::Recursive, &hash) {
+        return Ok((sp, hash));
+    }
+    let entry = match treestore::get(sp.base_name()) {
+        Some(entry) => entry,
+        None => {
+            let file = spool::scratch().map_err(|e| fail(e.to_string()))?;
+            let mut buf = std::io::BufWriter::with_capacity(256 * 1024, file);
+            let mut offset = 0;
+            let node = root
+                .spool_into(&mut buf, &mut offset)
+                .map_err(|e| fail(e.to_string()))?;
+            let file = buf
+                .into_inner()
+                .map_err(|e| fail(e.into_error().to_string()))?;
+            let tree = spool::Tree::spooled(file, node);
+            let staged = treestore::stage(sp.base_name())
+                .ok_or_else(|| fail("iets has no cache directory to hold the tree".into()))?;
+            treestore::put(name, IngestionMethod::Recursive, &hash, staged, tree).map_err(|e| {
+                match e {
+                    Rejected::Io(e) => fail(e.to_string()),
+                    _ => fail("iets cannot keep the tree in the input store".into()),
+                }
+            })?
+        }
+    };
+    adopt(ev, &sp, &entry);
+    Ok((sp, hash))
+}
+
+/// Reuses a tree whose NAR hash is already known when `/nix/store` or the
+/// input store holds it, without materializing or hashing its blobs again.
+pub fn reuse_stored_tree(
+    ev: &mut Evaluator,
+    name: &str,
+    hash: &Hash,
+) -> result::Result<Option<StorePath>, String> {
+    let sp = treestore::store_path(name, hash).map_err(|e| e.to_string())?;
+    if valid_in_store(ev, &sp, IngestionMethod::Recursive, hash) {
+        ev.known.lock().entry(sp.clone()).or_default();
+        return Ok(Some(sp));
+    }
+    if let Some(entry) = treestore::reopen(sp.base_name()) {
+        ev.known.lock().entry(sp.clone()).or_default();
+        adopt(ev, &sp, &entry);
+        return Ok(Some(sp));
+    }
+    Ok(None)
 }
 
 /// Makes `tree` readable at the store path its NAR hash and `name` give:

@@ -54,6 +54,26 @@ fn of_rev(root: &Path, args: &[&str]) -> Result<u64, String> {
     Ok(String::from_utf8_lossy(&out).trim().parse().unwrap_or(0))
 }
 
+/// Returns `(tree_oid, last_modified)` for `rev^{commit}` in `root`, or `None`
+/// when `root` does not have that commit.
+pub fn commit_meta(root: &Path, rev: &str) -> Result<Option<(String, u64)>, String> {
+    let commit = format!("{rev}^{{commit}}");
+    let (code, out) = run(
+        &Trace::default(),
+        root,
+        &["log", "-1", "--format=%T %ct", &commit],
+    )?;
+    if code != 0 {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&out);
+    let Some((tree_oid, ts)) = text.trim().split_once(' ') else {
+        return Ok(None);
+    };
+    let last_modified = ts.parse().unwrap_or(0);
+    Ok(Some((tree_oid.to_string(), last_modified)))
+}
+
 /// git in `root`, with the options of every `trace::Query`.
 fn git_in(root: &Path) -> Command {
     let mut c = Command::new(sys::program(OsStr::new("git")));
