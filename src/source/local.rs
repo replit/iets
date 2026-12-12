@@ -15,8 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{fs, io, mem, thread};
 
+use super::revs;
 use super::scm::{self, Commit, Entry, Scm, Snapshot, git};
-use super::{AttrVal, Attrs, Tree, store_commit};
+use super::{AttrVal, Attrs, Tree, reuse_stored_tree, store_commit};
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos};
 use crate::store::hash::{Hash, HashAlgo};
 use crate::store::nar;
@@ -176,6 +177,64 @@ pub fn commit_tree(
     lfs: bool,
     pos: Pos,
 ) -> EvalResult<Option<Tree>> {
+    let make_tree = |path: StorePath, hash: Hash, last_modified: u64| Tree {
+        path,
+        attrs: Attrs::from([
+            ("type".into(), AttrVal::Str(scm.name().into())),
+            (
+                "url".into(),
+                AttrVal::Str(format!(
+                    "file://{}",
+                    String::from_utf8_lossy(&sys::path_to_internal(root))
+                )),
+            ),
+            ("narHash".into(), AttrVal::Str(hash.to_sri())),
+            ("rev".into(), AttrVal::Str(rev.to_string())),
+            ("lastModified".into(), AttrVal::Int(last_modified)),
+            ("submodules".into(), AttrVal::Bool(submodules.is_some())),
+        ]),
+        subdir: String::new(),
+        counter: Some((scm, root.to_path_buf())),
+    };
+
+    // A plain Git commit's NAR depends only on its tree OID. Caching that
+    // mapping avoids inflating and hashing every blob in every worker when
+    // /nix/store or the input store already holds the tree.
+    let cache_dir = (!export && submodules.is_none() && !lfs && scm.name() == "git")
+        .then(|| revs::dir(None))
+        .flatten();
+    let git_meta = if cache_dir.is_some() {
+        match git::commit_meta(root, rev).map_err(|e| Error::boxed(ErrorKind::Io, e, pos))? {
+            Some(meta) => Some(meta),
+            None => return Ok(None),
+        }
+    } else {
+        None
+    };
+
+    let mut _fetching = None;
+    let mut cache_key = None;
+    if let (Some(dir), Some((tree_oid, last_modified))) = (&cache_dir, &git_meta) {
+        let key = format!("git-tree:{tree_oid}");
+        if let Some((hash, _)) = revs::get(dir, &key, ev.trace())
+            && let Some(path) = reuse_stored_tree(ev, name, &hash)
+                .map_err(|e| Error::boxed(ErrorKind::Io, e, pos))?
+        {
+            return Ok(Some(make_tree(path, hash, *last_modified)));
+        }
+        // Coalesce concurrent workers on a cold cache miss so only one worker
+        // unpacks and hashes the commit tree.
+        let tag = format!("git-tree-{tree_oid}");
+        _fetching = treestore::fetch_lock(&tag, || {});
+        if let Some((hash, _)) = revs::get(dir, &key, ev.trace())
+            && let Some(path) = reuse_stored_tree(ev, name, &hash)
+                .map_err(|e| Error::boxed(ErrorKind::Io, e, pos))?
+        {
+            return Ok(Some(make_tree(path, hash, *last_modified)));
+        }
+        cache_key = Some(key);
+    }
+
     let commit = scm
         .tree_at(ev.trace(), root, rev, export)
         .and_then(|c| match c {
@@ -196,25 +255,10 @@ pub fn commit_tree(
     };
     let last_modified = commit.last_modified;
     let (path, hash) = store_commit(ev, name, commit, pos)?;
-    Ok(Some(Tree {
-        path,
-        attrs: Attrs::from([
-            ("type".into(), AttrVal::Str(scm.name().into())),
-            (
-                "url".into(),
-                AttrVal::Str(format!(
-                    "file://{}",
-                    String::from_utf8_lossy(&sys::path_to_internal(root))
-                )),
-            ),
-            ("narHash".into(), AttrVal::Str(hash.to_sri())),
-            ("rev".into(), AttrVal::Str(rev.to_string())),
-            ("lastModified".into(), AttrVal::Int(last_modified)),
-            ("submodules".into(), AttrVal::Bool(submodules.is_some())),
-        ]),
-        subdir: String::new(),
-        counter: Some((scm, root.to_path_buf())),
-    }))
+    if let (Some(dir), Some(key)) = (&cache_dir, &cache_key) {
+        revs::put(dir, key, &hash, 0);
+    }
+    Ok(Some(make_tree(path, hash, last_modified)))
 }
 
 /// Puts the tree of each submodule of `commit` at its path, fetched in
@@ -526,5 +570,91 @@ mod tests {
         assert_eq!(mtime, want);
         assert_eq!(hash, nar::nar_hash(&d).unwrap());
         assert_eq!(size, nar::nar_size(&d).unwrap());
+    }
+
+    #[test]
+    fn commit_tree_reuses_cached_tree_hash_and_keeps_each_commit_date() {
+        use crate::eval::EvalConfig;
+        use crate::session::Session;
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let cache = dir.path().join("cache");
+        fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str], date: &str| {
+            let out = Command::new("git")
+                .args(["-C"])
+                .arg(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .env("GIT_AUTHOR_DATE", date)
+                .env("GIT_COMMITTER_DATE", date)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {:?}", out.stderr);
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        run_git(&["init", "-q"], "1700000000 +0000");
+        fs::write(repo.join("hello.txt"), b"hello\n").unwrap();
+        run_git(&["add", "hello.txt"], "1700000000 +0000");
+        run_git(&["commit", "-q", "-m", "first"], "1700000000 +0000");
+        let rev1 = run_git(&["rev-parse", "HEAD"], "1700000000 +0000");
+        run_git(
+            &["commit", "-q", "--allow-empty", "-m", "second"],
+            "1700001234 +0000",
+        );
+        let rev2 = run_git(&["rev-parse", "HEAD"], "1700001234 +0000");
+
+        let session = Session::new();
+        let _entered = session.enter();
+        session.set_cache_dir(cache.to_str().unwrap());
+
+        let mut ev1 = EvalConfig::new().session(session.clone()).build();
+        let t1 = commit_tree(
+            &mut ev1,
+            &git::Git,
+            &repo,
+            &rev1,
+            "source",
+            false,
+            None,
+            true,
+            false,
+            Pos::NONE,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            t1.attrs.get("lastModified"),
+            Some(&AttrVal::Int(1700000000))
+        );
+
+        // Second commit shares the same tree OID: hits the revs cache + treestore
+        // and still reports its own commit timestamp.
+        let mut ev2 = EvalConfig::new().session(session.clone()).build();
+        let t2 = commit_tree(
+            &mut ev2,
+            &git::Git,
+            &repo,
+            &rev2,
+            "source",
+            false,
+            None,
+            true,
+            false,
+            Pos::NONE,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(t2.path, t1.path);
+        assert_eq!(t2.attrs.get("narHash"), t1.attrs.get("narHash"));
+        assert_eq!(
+            t2.attrs.get("lastModified"),
+            Some(&AttrVal::Int(1700001234))
+        );
     }
 }
