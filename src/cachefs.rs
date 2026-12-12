@@ -879,6 +879,7 @@ pub fn stores(cache_dir: Option<&str>) -> Vec<(PathBuf, Shape)> {
         v.push((r.join("refs"), Shape::Objects));
         v.push((r.join("revs"), Shape::Objects));
         v.push((r.join("go2nix"), Shape::Objects));
+        v.push((r.join("store-nars"), Shape::ShardedFiles));
     }
     v
 }

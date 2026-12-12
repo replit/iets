@@ -4,6 +4,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use super::hash::{Hash, HashAlgo, Hasher};
 
@@ -324,6 +325,17 @@ pub(crate) fn walk_root(path: &Path) -> &[u8] {
     root
 }
 
+/// Sorted directory entries `(entry_name, file_type)` in NAR byte order.
+pub type DirEntries = Arc<[(Vec<u8>, FileType)]>;
+
+/// Metadata reader for [`dump_path_cached`], allowing immutable `/nix/store`
+/// paths to reuse sorted directory listings and symlink targets across dumps.
+pub trait FsReader {
+    fn symlink_type(&mut self, path: &Path) -> io::Result<FileType>;
+    fn read_dir_sorted(&mut self, path: &Path) -> io::Result<DirEntries>;
+    fn read_link(&mut self, path: &Path) -> io::Result<Vec<u8>>;
+}
+
 /// Mirrors archive.cc:SourceAccessor::dumpPath; writes the NAR of `path` into `sink`.
 pub fn dump_path(path: &Path, sink: &mut dyn Write, filter: &mut PathFilter<'_>) -> io::Result<()> {
     let ft = FileType::of(fs::symlink_metadata(path)?.file_type());
@@ -336,6 +348,174 @@ pub fn dump_path(path: &Path, sink: &mut dyn Write, filter: &mut PathFilter<'_>)
     w.w.header()?;
     w.node(ft, filter, 0)?;
     w.w.flush()
+}
+
+/// Like [`dump_path`], reading directory listings, root type, and symlink
+/// targets through `fs` instead of repeating `readdir`/`sort`/`readlink`
+/// syscalls on immutable store trees.
+pub fn dump_path_cached(
+    path: &Path,
+    sink: &mut dyn Write,
+    filter: &mut PathFilter<'_>,
+    fs: &mut impl FsReader,
+) -> io::Result<()> {
+    let ft = fs.symlink_type(path)?;
+    let mut w = CachedWalk {
+        w: TreeWriter::new(sink),
+        path: walk_root(path).to_vec(),
+        fs,
+    };
+    w.w.header()?;
+    w.node(ft, filter, 0)?;
+    w.w.flush()
+}
+
+struct CachedWalk<'a, F: FsReader> {
+    w: TreeWriter<'a>,
+    path: Vec<u8>,
+    fs: &'a mut F,
+}
+
+impl<F: FsReader> CachedWalk<'_, F> {
+    fn cur(&self) -> &Path {
+        Path::new(OsStr::from_bytes(&self.path))
+    }
+
+    fn node(&mut self, ft: FileType, filter: &mut PathFilter<'_>, depth: usize) -> io::Result<()> {
+        if depth >= NAR_MAX_DEPTH {
+            return Err(io::Error::other(format!(
+                "path '{}' exceeds maximum NAR directory depth of {NAR_MAX_DEPTH}",
+                self.cur().display()
+            )));
+        }
+        match ft {
+            FileType::Regular => {
+                let mut f = fs::File::open(self.cur())?;
+                let st = f.metadata()?;
+                if !st.is_file() {
+                    return Err(io::Error::other(format!(
+                        "file '{}' changed type while being read",
+                        self.cur().display()
+                    )));
+                }
+                self.w.regular(is_executable(&st), st.len(), &mut f)
+            }
+            FileType::Directory => {
+                self.w.dir()?;
+                let entries = self
+                    .fs
+                    .read_dir_sorted(Path::new(OsStr::from_bytes(&self.path)))?;
+                let path_base = self.path.len();
+                for (name, child_ft) in entries.iter() {
+                    self.path.push(b'/');
+                    self.path.extend_from_slice(name);
+                    if filter(self.cur(), *child_ft) {
+                        self.w.entry(name)?;
+                        self.node(*child_ft, filter, depth + 1)?;
+                        self.w.end_entry()?;
+                    }
+                    self.path.truncate(path_base);
+                }
+                self.w.end_dir()
+            }
+            FileType::Symlink => {
+                let target = self
+                    .fs
+                    .read_link(Path::new(OsStr::from_bytes(&self.path)))?;
+                self.w.symlink(&target)
+            }
+            FileType::Unknown => Err(io::Error::other(format!(
+                "file '{}' has an unsupported type",
+                self.cur().display()
+            ))),
+        }
+    }
+}
+
+/// Walks `path` via `fs` calling `filter` in NAR order without opening regular
+/// files, returning a blake3 structural key `(path, root_type, kept_tree)` and
+/// the exact sequence of filter decisions for replay on a cache miss.
+pub fn scan_tree_fingerprint(
+    path: &Path,
+    filter: &mut PathFilter<'_>,
+    fs: &mut impl FsReader,
+) -> io::Result<([u8; 32], Vec<bool>)> {
+    let ft = fs.symlink_type(path)?;
+    let root = walk_root(path);
+    let mut key = blake3::Hasher::new();
+    key.update(b"store-nar-v1\0");
+    key.update(&(root.len() as u64).to_le_bytes());
+    key.update(root);
+    key.update(&[ft_tag(ft)]);
+    let mut s = ScanWalk {
+        path: root.to_vec(),
+        fs,
+        key,
+        decisions: Vec::new(),
+    };
+    s.node(ft, filter, 0)?;
+    Ok((*s.key.finalize().as_bytes(), s.decisions))
+}
+
+fn ft_tag(ft: FileType) -> u8 {
+    match ft {
+        FileType::Regular => b'F',
+        FileType::Directory => b'D',
+        FileType::Symlink => b'L',
+        FileType::Unknown => b'?',
+    }
+}
+
+struct ScanWalk<'a, F: FsReader> {
+    path: Vec<u8>,
+    fs: &'a mut F,
+    key: blake3::Hasher,
+    decisions: Vec<bool>,
+}
+
+impl<F: FsReader> ScanWalk<'_, F> {
+    fn cur(&self) -> &Path {
+        Path::new(OsStr::from_bytes(&self.path))
+    }
+
+    fn node(&mut self, ft: FileType, filter: &mut PathFilter<'_>, depth: usize) -> io::Result<()> {
+        if depth >= NAR_MAX_DEPTH {
+            return Err(io::Error::other(format!(
+                "path '{}' exceeds maximum NAR directory depth of {NAR_MAX_DEPTH}",
+                self.cur().display()
+            )));
+        }
+        match ft {
+            FileType::Regular | FileType::Symlink => Ok(()),
+            FileType::Directory => {
+                self.key.update(b"D");
+                let entries = self
+                    .fs
+                    .read_dir_sorted(Path::new(OsStr::from_bytes(&self.path)))?;
+                let path_base = self.path.len();
+                for (name, child_ft) in entries.iter() {
+                    self.path.push(b'/');
+                    self.path.extend_from_slice(name);
+                    let keep = filter(self.cur(), *child_ft);
+                    self.decisions.push(keep);
+                    if keep {
+                        self.key.update(b"E");
+                        self.key.update(&(name.len() as u32).to_le_bytes());
+                        self.key.update(name);
+                        self.key.update(&[ft_tag(*child_ft)]);
+                        self.node(*child_ft, filter, depth + 1)?;
+                    }
+                    self.path.truncate(path_base);
+                }
+                self.key.update(b"d");
+                Ok(())
+            }
+            FileType::Unknown => Err(io::Error::other(format!(
+                "file '{}' has an unsupported type",
+                self.cur().display()
+            ))),
+        }
+    }
 }
 
 /// The scratch a dump reuses at every level: one path buffer, one arena of entry

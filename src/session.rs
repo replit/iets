@@ -50,6 +50,8 @@ pub struct Session {
     /// The local tree store this run reads fetched trees from
     /// (`crate::treestore`).
     pub trees: treestore::Store,
+    /// `<cache>/store-nars` directory once prepared for this session.
+    pub(crate) store_nars_root: OnceLock<Option<PathBuf>>,
     /// The `eval-jobs` walk of this run (`crate::jobs`).
     pub jobs: Run,
     /// Findings on completed speculative thunks, which live in this session's heap.
