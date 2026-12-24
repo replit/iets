@@ -1,7 +1,7 @@
 #!/usr/bin/env nu
 # Usage: bench/nar.nu [--cold] [--nix] [--tag baseline]
 #
-# Times the NAR paths of src/store/nar.rs against `nix hash path` and
+# Times the NAR paths of crates/store/src/nar.rs against `nix hash path` and
 # `nix-store --dump`. Writes bench/results/nar-<tag>.nuon.
 #
 # --cold drops the page cache before each tree run; it needs root, so it is
@@ -97,7 +97,7 @@ def main [--cold, --nix, --tag: string = "run"] {
   $"\"${($fx.tree)}\"\n" | save -f $expr
   drop-caches $cold
   let t2 = (date now)
-  ^$iets eval --raw --no-tracing-cache $expr | ignore
+  ^$iets eval --raw --no-tracing-cache $expr o> /dev/null
   let ms2 = ((date now) - $t2 | into int) / 1000000
   $rows = ($rows | append { op: "coerce", path: $expr, best_ms: $ms2, mean_ms: $ms2, mbs: 0, case: "tree-coerce" })
 
@@ -106,7 +106,7 @@ def main [--cold, --nix, --tag: string = "run"] {
     for c in [[case, cmd]; ["ref-tree-nix-hash", ["nix" "hash" "path" $fx.tree]] ["ref-bigfile-nix-hash", ["nix" "hash" "path" $fx.big]]] {
       drop-caches $cold
       let t3 = (date now)
-      ^($c.cmd | first) ...($c.cmd | skip 1) | ignore
+      ^($c.cmd | first) ...($c.cmd | skip 1) o> /dev/null
       let ms3 = ((date now) - $t3 | into int) / 1000000
       $rows = ($rows | append { op: "reference", path: "", best_ms: $ms3, mean_ms: $ms3, mbs: 0, case: $c.case })
     }
