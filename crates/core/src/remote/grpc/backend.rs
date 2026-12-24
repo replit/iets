@@ -38,6 +38,7 @@ use crate::store::resolve::{resolve, should_resolve};
 use super::build::{self, Limits, Objects, Timings};
 use super::drvwire::{BuildResult, basic_input_srcs};
 use super::sched::Sched;
+use super::traces::Traces;
 use super::{Client, GrpcConfig};
 
 pub struct Grpc {
@@ -52,11 +53,12 @@ pub struct Grpc {
     /// The output paths that the builds gave, for the derivations that name
     /// none.
     realised: Mutex<Realised>,
+    traces: Traces,
     limits: Limits,
 }
 
 impl Grpc {
-    pub fn open(cfg: &GrpcConfig, limits: Limits) -> Result<Grpc> {
+    pub fn open(cfg: &GrpcConfig, limits: Limits, traces: Traces) -> Result<Grpc> {
         let c = Client::open(cfg)?;
         Ok(Grpc {
             t: Timings {
@@ -71,6 +73,7 @@ impl Grpc {
             objects: Objects::default(),
             drvs: BTreeMap::new(),
             realised: Mutex::default(),
+            traces,
             limits,
         })
     }
@@ -413,6 +416,7 @@ fn build_batch(
     objects: &Objects,
     drvs: &mut BTreeMap<StorePath, Derivation>,
     realised: &Mutex<Realised>,
+    traces: &Traces,
     batch: &Batch<'_>,
     limits: Limits,
     on_event: &mut dyn FnMut(Event),
@@ -545,11 +549,43 @@ fn build_batch(
         };
 
         let client: &Client = c;
+        // What a cache says a floating derivation built, if the farm holds it.
+        let traced = |path: &StorePath, job: &build::Job| -> Result<Option<BuildResult>> {
+            if !job.drv.allow_substitutes() {
+                return Ok(None);
+            }
+            let Some(built) = traces.outputs(&job.drv_path, &job.drv) else {
+                return Ok(None);
+            };
+            let outputs: Vec<StorePath> = (built.iter())
+                .filter(|(name, _)| {
+                    (read.get(path)).is_none_or(|names| names.contains(name.as_str()))
+                })
+                .map(|(_, out)| out.clone())
+                .collect();
+            calls.fetch_add(1, Ordering::Relaxed);
+            if !build::holds(client, &outputs, true)? {
+                return Ok(None);
+            }
+            let res = BuildResult {
+                built_outputs: built,
+                ..already_valid()
+            };
+            record(realised, path, &drvs[path], &job.drv, &res)?;
+            Ok(Some(res))
+        };
         let run = |i: usize, tx: &Sender<Event>, act: &Activity| -> Result<BuildResult> {
             let path = &paths[i];
             let resolved;
             let (job, _resolution) = match &ready[i] {
-                Some(job) => (job, None),
+                Some(job) => {
+                    if known_paths(&job.drv, read.get(path))?.is_none()
+                        && let Some(res) = traced(path, job)?
+                    {
+                        return Ok(res);
+                    }
+                    (job, None)
+                }
                 None => {
                     let drv = {
                         let realised = realised.lock().unwrap();
@@ -571,6 +607,8 @@ fn build_batch(
                             record(realised, path, &drvs[path], &resolved.drv, &res)?;
                             return Ok(res);
                         }
+                    } else if let Some(res) = traced(path, &resolved)? {
+                        return Ok(res);
                     }
                     (&resolved, Some(act))
                 }
@@ -767,6 +805,7 @@ impl Backend for Grpc {
             &self.objects,
             &mut self.drvs,
             &self.realised,
+            &self.traces,
             batch,
             self.limits,
             on_event,

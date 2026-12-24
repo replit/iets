@@ -7,4 +7,5 @@ pub mod derived;
 pub mod drvdiff;
 pub mod locate;
 pub mod narinfo;
+pub mod realisation;
 pub mod source;

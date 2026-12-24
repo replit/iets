@@ -9,6 +9,7 @@ pub mod config;
 pub mod drvwire;
 pub mod health;
 pub mod sched;
+pub mod traces;
 
 // generated: its doc comments are the vendored proto's, `<hash>` and all
 #[allow(clippy::all, clippy::pedantic, rustdoc::all)]
@@ -41,7 +42,8 @@ pub fn open(cfg: &GrpcConfig, options: &Options) -> Result<Box<dyn Backend>> {
         build_timeout: options.build_timeout,
         max_silent_time: options.max_silent_time,
     };
-    Ok(Box::new(backend::Grpc::open(cfg, limits)?))
+    let traces = traces::Traces::new(options);
+    Ok(Box::new(backend::Grpc::open(cfg, limits, traces)?))
 }
 
 impl GrpcConfig {

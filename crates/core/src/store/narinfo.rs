@@ -224,7 +224,7 @@ impl NarInfo {
 
 /// signature.cc:verifyDetached: `sig` is `name:base64`, checked with the key
 /// of that name.
-fn verify(data: &[u8], sig: &str, keys: &[String]) -> bool {
+pub(super) fn verify(data: &[u8], sig: &str, keys: &[String]) -> bool {
     let Some((name, sig)) = sig.split_once(':') else {
         return false;
     };

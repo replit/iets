@@ -53,6 +53,10 @@ pub struct Options {
     pub build_timeout: u64,
     /// The override map: `Config::forwarded`.
     pub overrides: Vec<(String, String)>,
+    /// The caches a gRPC build asks what a content-addressed derivation built,
+    /// and the keys it trusts for the answer.
+    pub substituters: Vec<String>,
+    pub trusted_public_keys: Vec<String>,
 }
 
 impl Default for Options {
@@ -67,6 +71,8 @@ impl Default for Options {
             max_silent_time: 0,
             build_timeout: 0,
             overrides: Vec::new(),
+            substituters: Vec::new(),
+            trusted_public_keys: Vec::new(),
         }
     }
 }
@@ -96,6 +102,8 @@ impl Options {
             max_silent_time: c.int("max-silent-time")?.unwrap_or(0),
             build_timeout: c.int("timeout")?.unwrap_or(0),
             overrides: Vec::new(),
+            substituters: c.list("substituters"),
+            trusted_public_keys: c.trusted_public_keys(),
         })
     }
 }
